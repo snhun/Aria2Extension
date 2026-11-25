@@ -27,6 +27,9 @@ function markHandled(id) {
     for (const [k, ts] of handledIds) {
       if (now - ts > HANDLED_TTL_MS) handledIds.delete(k);
     }
+    while (handledIds.size >= 200) {
+      handledIds.delete(handledIds.keys().next().value);
+    }
   }
   handledIds.set(id, now);
 }
@@ -42,6 +45,7 @@ function isHandled(id) {
 }
 
 function parseExcluded(text = '') {
+  if (typeof text !== 'string' || !text) return [];
   const set = new Set();
   for (const raw of text.split(/\r?\n/)) {
     let s = raw.trim().toLowerCase();
@@ -90,8 +94,8 @@ function ensureConfig() {
 }
 
 function getRpcClient(cfg) {
-  const url = (cfg.rpcUrl || '').trim();
-  const secret = (cfg.rpcSecret || '').trim();
+  const url = typeof cfg.rpcUrl === 'string' ? cfg.rpcUrl.trim() : '';
+  const secret = typeof cfg.rpcSecret === 'string' ? cfg.rpcSecret.trim() : '';
   if (!cachedRpc || cachedRpc.url !== url || cachedRpc.secret !== secret) {
     cachedRpc = new Aria2RPC(url, secret);
   }
@@ -149,7 +153,7 @@ function isExcludedHost(hostname) {
 
 async function buildHeaders(url, referer, forwardCookies, { incognito = false, cookieStoreId = '' } = {}) {
   const headers = [];
-  if (isHttpUrl(referer)) headers.push(`Referer: ${referer}`);
+  if (isHttpUrl(url) && isHttpUrl(referer)) headers.push(`Referer: ${referer}`);
   if (forwardCookies && ext.cookies && isHttpUrl(url)) {
     if (incognito && !cookieStoreId) return headers;
     try {

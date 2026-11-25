@@ -30,8 +30,8 @@ function formatRpcError(err) {
 
 export class Aria2RPC {
   constructor(url, secret = '', timeoutMs = 3500) {
-    this.url = (url || '').trim();
-    this.secret = (secret || '').trim();
+    this.url = typeof url === 'string' ? url.trim() : '';
+    this.secret = typeof secret === 'string' ? secret.trim() : '';
     this.timeoutMs = timeoutMs;
     this._reqSeq = 0;
     this._dashCacheKey = '';
@@ -135,11 +135,12 @@ export class Aria2RPC {
       }
     }
 
+    const stat = results[0]?.[0];
     return {
-      stat: results[0]?.[0] || {},
-      active: results[1]?.[0] || [],
-      waiting: results[2]?.[0] || [],
-      stopped: results[3]?.[0] || []
+      stat: stat && typeof stat === 'object' ? stat : {},
+      active: Array.isArray(results[1]?.[0]) ? results[1][0] : [],
+      waiting: Array.isArray(results[2]?.[0]) ? results[2][0] : [],
+      stopped: Array.isArray(results[3]?.[0]) ? results[3][0] : []
     };
   }
 

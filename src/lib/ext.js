@@ -14,10 +14,11 @@ export const DEFAULT_CONFIG = {
 const SUPPORTED_PROTOCOLS = new Set(['http:', 'https:', 'ftp:', 'magnet:']);
 
 export function isHttpUrl(url) {
-  return /^https?:\/\//i.test((url || '').trim());
+  return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
 }
 
 export function parseSupportedUrl(url) {
+  if (typeof url !== 'string' || !url) return null;
   try {
     const parsed = new URL(url);
     return SUPPORTED_PROTOCOLS.has(parsed.protocol) ? parsed : null;
@@ -31,11 +32,12 @@ export function isSupportedDownloadUrl(url) {
 }
 
 export function isSocksProxy(raw) {
-  return /^socks/i.test((raw || '').trim());
+  return typeof raw === 'string' && /^socks/i.test(raw.trim());
 }
 
 export function normalizeProxy(raw) {
-  const val = (raw || '').trim();
+  if (typeof raw !== 'string') return '';
+  const val = raw.trim();
   if (!val) return '';
   const lower = val.toLowerCase();
   return (lower === 'none' || lower === 'direct') ? '' : val;
@@ -61,8 +63,12 @@ export function applyStorageChanges(targetCfg, changes) {
 }
 
 export async function getConfig() {
-  const data = await ext.storage.local.get(DEFAULT_CONFIG);
-  return { ...DEFAULT_CONFIG, ...data };
+  try {
+    const data = await ext.storage.local.get(DEFAULT_CONFIG);
+    return { ...DEFAULT_CONFIG, ...(data && typeof data === 'object' ? data : null) };
+  } catch {
+    return { ...DEFAULT_CONFIG };
+  }
 }
 
 export async function saveConfig(partial) {

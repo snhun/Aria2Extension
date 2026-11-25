@@ -56,6 +56,7 @@ function initLabels() {
 }
 
 function showToast(msg, isErr = false) {
+  if (isClosing || !dom) return;
   dom.toast.textContent = msg;
   dom.toast.className = isErr ? 'err' : '';
   dom.toast.style.display = 'block';
@@ -116,7 +117,7 @@ async function openProxyModal(ref) {
   dom.proxyInput.placeholder = t('proxyDlgLoading');
   dom.proxyInput.disabled = true;
   dom.proxySaveBtn.disabled = true;
-  dom.proxyDlg.showModal();
+  if (!dom.proxyDlg.open) dom.proxyDlg.showModal();
 
   let loaded = false;
   try {
@@ -331,7 +332,7 @@ async function refreshOnce() {
     currentGids.clear();
     for (const group of groups) {
       for (let i = 0; i < group.length; i++) {
-        currentGids.add(group[i].gid);
+        if (group[i]?.gid) currentGids.add(group[i].gid);
       }
     }
 
@@ -346,6 +347,7 @@ async function refreshOnce() {
     for (const group of groups) {
       for (let i = 0; i < group.length; i++) {
         const item = group[i];
+        if (!item?.gid) continue;
         let ref = taskNodes.get(item.gid);
         if (!ref) {
           ref = createTaskNode(item.gid);
@@ -377,13 +379,13 @@ async function refreshOnce() {
   }
 }
 
-async function unpauseWithRetry(gid) {
+async function unpauseWithRetry(client, gid) {
   const delays = [0, 150, 300];
   let lastErr = null;
   for (const ms of delays) {
     if (ms > 0) await new Promise(r => setTimeout(r, ms));
     try {
-      await rpc.unpause(gid);
+      await client.unpause(gid);
       return;
     } catch (err) {
       lastErr = err;
@@ -441,19 +443,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     target.disabled = true;
+    const activeRpc = rpc;
     try {
       if (act === 'toggle') {
         if (ref.status === 'active' || ref.status === 'waiting') {
-          await rpc.pause(ref.gid);
+          await activeRpc.pause(ref.gid);
         } else if (ref.status === 'paused') {
-          await rpc.unpause(ref.gid);
+          await activeRpc.unpause(ref.gid);
         }
       } else if (act === 'delete') {
         if (STOPPED_STATUSES.has(ref.status)) {
-          await rpc.removeResult(ref.gid);
+          await activeRpc.removeResult(ref.gid);
         } else {
-          await rpc.remove(ref.gid);
-          await rpc.removeResult(ref.gid).catch(() => {});
+          await activeRpc.remove(ref.gid);
+          await activeRpc.removeResult(ref.gid).catch(() => {});
         }
       }
       triggerRefresh(true);
@@ -538,12 +541,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     const proxyVal = normalizeProxy(rawProxy);
     dom.proxyDlg.close();
 
+    const activeRpc = rpc;
     try {
-      await rpc.changeOption(gid, { 'all-proxy': proxyVal });
+      await activeRpc.changeOption(gid, { 'all-proxy': proxyVal });
       if (liveStatus === 'active') {
-        const paused = await rpc.forcePause(gid).then(() => true, () => false);
+        const paused = await activeRpc.forcePause(gid).then(() => true, () => false);
         if (paused) {
-          await unpauseWithRetry(gid);
+          await unpauseWithRetry(activeRpc, gid);
         }
       }
       showToast(proxyVal ? t('toastProxyApplied', proxyVal) : t('toastProxyCleared'));
