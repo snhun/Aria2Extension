@@ -1,0 +1,310 @@
+{
+  "extName": {
+    "message": "Aria2 Download"
+  },
+  "extDesc": {
+    "message": "Lightweight, ad-free, zero-dependency Aria2 download manager and interceptor."
+  },
+  "contextMenuSend": {
+    "message": "Download link with Aria2"
+  },
+  "notifyAdded": {
+    "message": "Task added: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "notifyConnectFailed": {
+    "message": "Aria2 Connection Failed"
+  },
+  "notifyFallbackTitle": {
+    "message": "Aria2 Intercept Fallback"
+  },
+  "notifyFallbackBody": {
+    "message": "Failed to send to Aria2; resumed browser download ($1)",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "errUnknown": {
+    "message": "Unknown error"
+  },
+  "errTimeout": {
+    "message": "Request timed out. Please check if Aria2 is running."
+  },
+  "errNetwork": {
+    "message": "Cannot connect to Aria2 RPC URL. Please verify the service is running."
+  },
+  "errUnauthorized": {
+    "message": "Unauthorized. Please check your RPC secret token."
+  },
+  "errInvalidRpcUrl": {
+    "message": "Invalid RPC URL. Must start with http:// or https://."
+  },
+  "errBadRpcResponse": {
+    "message": "Unexpected RPC response format."
+  },
+  "errSocksProxyUnsupported": {
+    "message": "SOCKS proxy is not supported by Aria2. Please use an HTTP/HTTPS proxy."
+  },
+  "errCode": {
+    "message": "Error code $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "popupConnecting": {
+    "message": "Connecting..."
+  },
+  "popupDisconnected": {
+    "message": "Disconnected"
+  },
+  "popupPurge": {
+    "message": "Clear Done"
+  },
+  "popupPurgeTitle": {
+    "message": "Clear all completed, error, and removed task records"
+  },
+  "popupSettings": {
+    "message": "Settings"
+  },
+  "popupUriPlaceholder": {
+    "message": "Enter HTTP / HTTPS / Magnet URL, press Enter..."
+  },
+  "popupAddBtn": {
+    "message": "Download"
+  },
+  "popupEmpty": {
+    "message": "No active or recent tasks"
+  },
+  "popupRpcFailed": {
+    "message": "RPC connection failed: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "popupGlobalStat": {
+    "message": "↓ $1/s  ↑ $2/s  ($3 active)",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      },
+      "2": {
+        "content": "$2"
+      },
+      "3": {
+        "content": "$3"
+      }
+    }
+  },
+  "statusActive": {
+    "message": "Downloading"
+  },
+  "statusWaiting": {
+    "message": "Waiting"
+  },
+  "statusPaused": {
+    "message": "Paused"
+  },
+  "statusComplete": {
+    "message": "Completed"
+  },
+  "statusError": {
+    "message": "Error"
+  },
+  "statusRemoved": {
+    "message": "Removed"
+  },
+  "btnPause": {
+    "message": "Pause"
+  },
+  "btnResume": {
+    "message": "Resume"
+  },
+  "btnDelete": {
+    "message": "Delete"
+  },
+  "taskProxyTooltip": {
+    "message": "$1 (Click to set task proxy)",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "proxyDlgTitle": {
+    "message": "Task Proxy Settings"
+  },
+  "proxyDlgTaskPrefix": {
+    "message": "Task: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "proxyDlgLoading": {
+    "message": "Loading current proxy..."
+  },
+  "proxyDlgPlaceholder": {
+    "message": "e.g. http://127.0.0.1:7890 (leave blank for direct)"
+  },
+  "proxyDlgHint": {
+    "message": "Supports HTTP/HTTPS proxy only (no socks5://). Changes apply immediately."
+  },
+  "proxyDlgCancel": {
+    "message": "Cancel"
+  },
+  "proxyDlgSave": {
+    "message": "Save & Apply"
+  },
+  "toastProxyNotEditable": {
+    "message": "Proxy can only be changed for downloading, waiting, or paused tasks."
+  },
+  "toastReadOptFailed": {
+    "message": "Failed to read task options: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastActionFailed": {
+    "message": "Action failed: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastDeleteFailed": {
+    "message": "Delete failed: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastPurged": {
+    "message": "Cleared all completed, error, and removed task records."
+  },
+  "toastPurgeFailed": {
+    "message": "Clear failed: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastAdded": {
+    "message": "Added to Aria2 download queue."
+  },
+  "toastAddFailed": {
+    "message": "Failed to add task: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastProxyApplied": {
+    "message": "Task proxy applied: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastProxyCleared": {
+    "message": "Task proxy cleared (switched to direct)."
+  },
+  "toastProxySaveFailed": {
+    "message": "Failed to update proxy: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optionsPageTitle": {
+    "message": "Aria2 Download - Settings"
+  },
+  "optionsHeading": {
+    "message": "Aria2 Download Settings"
+  },
+  "optRpcUrl": {
+    "message": "RPC Endpoint URL"
+  },
+  "optRpcSecret": {
+    "message": "RPC Secret Token"
+  },
+  "optRpcSecretPlaceholder": {
+    "message": "Required if aria2c is configured with rpc-secret"
+  },
+  "optGlobalProxy": {
+    "message": "Global Proxy URL (HTTP / HTTPS)"
+  },
+  "optGlobalProxyPlaceholder": {
+    "message": "e.g. http://127.0.0.1:7890 (leave blank for direct)"
+  },
+  "optGlobalProxyHint": {
+    "message": "Note: Aria2 native all-proxy only supports HTTP/HTTPS proxies, not socks5://."
+  },
+  "optMinSize": {
+    "message": "Minimum Intercept File Size (MB, 0 = intercept all)"
+  },
+  "optPollInterval": {
+    "message": "Popup Refresh Interval (ms, min 500)"
+  },
+  "optExcludedDomains": {
+    "message": "Excluded Domains (one per line)"
+  },
+  "optInterceptEnabled": {
+    "message": "Enable automatic browser download interception"
+  },
+  "optForwardCookies": {
+    "message": "Forward domain cookies (requests optional cookie permission)"
+  },
+  "optCookiePermDenied": {
+    "message": "Cookie permission was not granted; cookie forwarding remains off."
+  },
+  "optSaveBtn": {
+    "message": "Save Settings"
+  },
+  "optTestBtn": {
+    "message": "Test RPC Connection"
+  },
+  "optSaved": {
+    "message": "Settings saved."
+  },
+  "optSaveInvalidUrl": {
+    "message": "Save failed: RPC URL must start with http:// or https://."
+  },
+  "optTesting": {
+    "message": "Testing connection..."
+  },
+  "optTestOk": {
+    "message": "Connected: Aria2 v$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optTestFailed": {
+    "message": "Connection failed: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  }
+}

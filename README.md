@@ -1,0 +1,43 @@
+# Aria2 下载 / Aria2 Download
+
+## 中文简介
+
+**Aria2 下载**是一款轻量、无广告、零第三方前端框架依赖的浏览器扩展，支持 **Chrome / Edge（Chromium MV3）** 与 **Firefox（MV3）**，用于连接并管理本地或远程 Aria2 RPC 下载服务。
+
+扩展采用纯事件驱动后台架构，不向网页注入任何内容脚本（Content Script），闲置期后台资源占用极低；任务弹窗基于增量 DOM 更新、页面可见性感知与 `system.multicall` 合并轮询构建，界面自动跟随系统/浏览器深浅色模式及语言（简体中文 / English）切换。
+
+### 核心特性
+- **智能下载拦截与降级保护**：Chromium 内核下通过 `onDeterminingFilename` 精准保留服务器返回的文件名；若 Aria2 RPC 不可达则自动恢复浏览器原生下载，支持最小拦截体积与排除域名配置。
+- **右键快捷发送**：网页任意链接右键即可发送至 Aria2 下载队列。
+- **灵活代理控制**：支持配置全局 HTTP/HTTPS 代理，或点击弹窗中“下载中 / 等待中 / 已暂停”的任务名称实时修改单任务代理。
+- **轻量任务管理**：支持新建 HTTP / HTTPS / 磁力链接任务、暂停/继续、删除、一键清理已完成/出错/已移除记录，以及 RPC 连接测试与鉴权错误提示。
+- **最小权限与隐私保护**：Cookie 转发默认关闭并采用 `optional_permissions` 按需动态申请，关闭时自动释放；无广告、无遥测。
+
+### 使用前提
+本扩展仅作为浏览器端控制器，使用前需确保本机或远程服务器已运行开启 RPC 功能的 `aria2c` 服务（默认接口：`http://127.0.0.1:6800/jsonrpc`）。
+
+### 构建与发布
+- **GitHub Actions（纯手动触发）**：在仓库 `Actions -> Build Aria2 Download Extension -> Run workflow` 手动运行，输出商店直传格式的 `Aria2-Download-Chromium.zip` 与 `Aria2-Download-Firefox.zip`（`manifest.json` 位于 ZIP 根目录）及 `SHA256SUMS.txt`。
+- **本地构建**：需 Node.js >= 18（无需 `npm install`），执行 `node scripts/build.mjs`。
+
+---
+
+## English Introduction
+
+**Aria2 Download** is a lightweight, ad-free, zero-dependency browser extension supporting **Chrome / Edge (Chromium MV3)** and **Firefox (MV3)** to connect and manage local or remote Aria2 RPC download services.
+
+Built on a pure event-driven Manifest V3 background architecture with no third-party frontend frameworks and no content scripts injected into web pages, it maintains minimal resource usage when idle. The popup uses incremental DOM updates, visibility-aware polling, and batched `system.multicall` RPC requests, while automatically adapting to system/browser dark or light themes and UI language (**English** / **Simplified Chinese**).
+
+### Key Features
+- **Smart Download Interception with Fallback**: Uses `onDeterminingFilename` on Chromium browsers to preserve accurate server-provided filenames; automatically resumes native browser downloads if Aria2 RPC is unreachable. Supports minimum file size thresholds and domain exclusions.
+- **Context Menu Integration**: Right-click any link on a webpage to send it directly to Aria2.
+- **Flexible Proxy Control**: Supports global HTTP/HTTPS proxy settings and real-time per-task proxy editing by clicking any active, waiting, or paused task name in the popup.
+- **Streamlined Task Management**: Add HTTP, HTTPS, or Magnet links, pause/resume, delete, one-click purge completed/error/removed records, plus built-in RPC connection testing and authentication diagnostics.
+- **Privacy-First Optional Permissions**: Domain cookie forwarding is disabled by default and dynamically requests the optional `cookies` permission only when enabled, revoking it when disabled. Zero ads and zero telemetry.
+
+### Prerequisite
+This extension functions strictly as a browser controller and requires a running local or remote `aria2c` instance with RPC enabled (default endpoint: `http://127.0.0.1:6800/jsonrpc`).
+
+### Build & Release
+- **GitHub Actions (Manual Trigger Only)**: Trigger via `Actions -> Build Aria2 Download Extension -> Run workflow` to generate store-ready `Aria2-Download-Chromium.zip`, `Aria2-Download-Firefox.zip` (`manifest.json` at ZIP root), and `SHA256SUMS.txt`.
+- **Local Build**: Requires Node.js >= 18 (zero `npm install` needed); run `node scripts/build.mjs`.

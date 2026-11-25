@@ -1,0 +1,310 @@
+{
+  "extName": {
+    "message": "Aria2 下载"
+  },
+  "extDesc": {
+    "message": "轻量、无广告、零依赖的 Aria2 下载管理与拦截扩展。"
+  },
+  "contextMenuSend": {
+    "message": "使用 Aria2 下载此链接"
+  },
+  "notifyAdded": {
+    "message": "已添加任务：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "notifyConnectFailed": {
+    "message": "Aria2 连接失败"
+  },
+  "notifyFallbackTitle": {
+    "message": "Aria2 拦截已降级"
+  },
+  "notifyFallbackBody": {
+    "message": "无法推送至 Aria2，已恢复浏览器下载（$1）",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "errUnknown": {
+    "message": "未知错误"
+  },
+  "errTimeout": {
+    "message": "请求超时，请检查 Aria2 服务是否正常运行"
+  },
+  "errNetwork": {
+    "message": "无法连接到 Aria2 RPC 地址，请确认服务已启动"
+  },
+  "errUnauthorized": {
+    "message": "鉴权失败，请检查 RPC 密钥是否正确"
+  },
+  "errInvalidRpcUrl": {
+    "message": "RPC 地址格式无效，需以 http:// 或 https:// 开头"
+  },
+  "errBadRpcResponse": {
+    "message": "RPC 返回数据格式异常"
+  },
+  "errSocksProxyUnsupported": {
+    "message": "Aria2 原生不支持 SOCKS 代理，请填写 HTTP/HTTPS 代理地址"
+  },
+  "errCode": {
+    "message": "错误码 $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "popupConnecting": {
+    "message": "正在连接..."
+  },
+  "popupDisconnected": {
+    "message": "未连接"
+  },
+  "popupPurge": {
+    "message": "清理已完成"
+  },
+  "popupPurgeTitle": {
+    "message": "清除所有已完成、出错或已移除的任务记录"
+  },
+  "popupSettings": {
+    "message": "设置"
+  },
+  "popupUriPlaceholder": {
+    "message": "输入 HTTP / HTTPS / 磁力链接，按回车添加..."
+  },
+  "popupAddBtn": {
+    "message": "下载"
+  },
+  "popupEmpty": {
+    "message": "当前暂无下载任务"
+  },
+  "popupRpcFailed": {
+    "message": "RPC 连接失败：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "popupGlobalStat": {
+    "message": "↓ $1/s  ↑ $2/s  ($3 活跃)",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      },
+      "2": {
+        "content": "$2"
+      },
+      "3": {
+        "content": "$3"
+      }
+    }
+  },
+  "statusActive": {
+    "message": "下载中"
+  },
+  "statusWaiting": {
+    "message": "等待中"
+  },
+  "statusPaused": {
+    "message": "已暂停"
+  },
+  "statusComplete": {
+    "message": "已完成"
+  },
+  "statusError": {
+    "message": "下载出错"
+  },
+  "statusRemoved": {
+    "message": "已移除"
+  },
+  "btnPause": {
+    "message": "暂停"
+  },
+  "btnResume": {
+    "message": "继续"
+  },
+  "btnDelete": {
+    "message": "删除"
+  },
+  "taskProxyTooltip": {
+    "message": "$1（点击设置单任务代理）",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "proxyDlgTitle": {
+    "message": "设置单任务代理"
+  },
+  "proxyDlgTaskPrefix": {
+    "message": "任务：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "proxyDlgLoading": {
+    "message": "正在读取当前代理配置..."
+  },
+  "proxyDlgPlaceholder": {
+    "message": "例如 http://127.0.0.1:7890（留空则直连）"
+  },
+  "proxyDlgHint": {
+    "message": "仅支持 HTTP/HTTPS 代理（不支持 socks5://），保存后将立即生效。"
+  },
+  "proxyDlgCancel": {
+    "message": "取消"
+  },
+  "proxyDlgSave": {
+    "message": "保存并生效"
+  },
+  "toastProxyNotEditable": {
+    "message": "仅下载中、等待中或已暂停的任务支持修改代理"
+  },
+  "toastReadOptFailed": {
+    "message": "读取任务配置失败：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastActionFailed": {
+    "message": "操作失败：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastDeleteFailed": {
+    "message": "删除失败：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastPurged": {
+    "message": "已清理所有已完成、出错及已移除的任务记录"
+  },
+  "toastPurgeFailed": {
+    "message": "清理失败：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastAdded": {
+    "message": "已添加到 Aria2 下载队列"
+  },
+  "toastAddFailed": {
+    "message": "添加失败：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastProxyApplied": {
+    "message": "单任务代理已实时生效：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastProxyCleared": {
+    "message": "已取消该任务代理（切换为直连）"
+  },
+  "toastProxySaveFailed": {
+    "message": "修改代理失败：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optionsPageTitle": {
+    "message": "Aria2 下载 - 设置"
+  },
+  "optionsHeading": {
+    "message": "Aria2 下载 设置"
+  },
+  "optRpcUrl": {
+    "message": "RPC 接口地址"
+  },
+  "optRpcSecret": {
+    "message": "RPC 密钥（Secret Token）"
+  },
+  "optRpcSecretPlaceholder": {
+    "message": "若 aria2c 配置了 rpc-secret 则必填"
+  },
+  "optGlobalProxy": {
+    "message": "全局代理地址（HTTP / HTTPS）"
+  },
+  "optGlobalProxyPlaceholder": {
+    "message": "例如 http://127.0.0.1:7890（留空则直连）"
+  },
+  "optGlobalProxyHint": {
+    "message": "注：Aria2 原生 all-proxy 仅支持 HTTP/HTTPS 代理，不支持 socks5:// 协议。"
+  },
+  "optMinSize": {
+    "message": "最小拦截文件体积（MB，0 表示拦截全部）"
+  },
+  "optPollInterval": {
+    "message": "弹窗状态刷新间隔（毫秒，最低 500）"
+  },
+  "optExcludedDomains": {
+    "message": "排除拦截域名（每行一个）"
+  },
+  "optInterceptEnabled": {
+    "message": "启用自动拦截浏览器下载"
+  },
+  "optForwardCookies": {
+    "message": "转发当前域名的 Cookie（勾选时动态申请可选 Cookie 权限）"
+  },
+  "optCookiePermDenied": {
+    "message": "未授予 Cookie 权限，已保持关闭状态"
+  },
+  "optSaveBtn": {
+    "message": "保存设置"
+  },
+  "optTestBtn": {
+    "message": "测试 RPC 连接"
+  },
+  "optSaved": {
+    "message": "配置已保存"
+  },
+  "optSaveInvalidUrl": {
+    "message": "保存失败：RPC 地址需以 http:// 或 https:// 开头"
+  },
+  "optTesting": {
+    "message": "正在测试连接..."
+  },
+  "optTestOk": {
+    "message": "连接成功：Aria2 v$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optTestFailed": {
+    "message": "连接失败：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  }
+}

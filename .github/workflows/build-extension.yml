@@ -1,0 +1,69 @@
+name: Build Aria2 Download Extension
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Build version (leave blank to use src/manifest.base.json)'
+        required: false
+        type: string
+        default: ''
+      create_release:
+        description: 'Publish GitHub Release (creates tag v<version>)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: Resolve version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          CLEAN_INPUT="${INPUT_VERSION#v}"
+          if [[ -n "${CLEAN_INPUT}" ]]; then
+            VERSION="${CLEAN_INPUT}"
+          else
+            VERSION="$(node -p "require('./src/manifest.base.json').version")"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Chromium & Firefox targets
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.version }}
+        run: node scripts/build.mjs
+
+      - name: Package store-ready extension archives
+        run: |
+          mkdir -p release
+          (cd dist/Aria2-Download-Chromium && zip -qr "../../release/Aria2-Download-Chromium.zip" .)
+          (cd dist/Aria2-Download-Firefox && zip -qr "../../release/Aria2-Download-Firefox.zip" .)
+          (cd release && sha256sum * > SHA256SUMS.txt)
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: Aria2-Download-v${{ steps.ver.outputs.version }}
+          path: release/*
+
+      - name: Create GitHub Release (optional manual toggle)
+        if: ${{ inputs.create_release == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.ver.outputs.version }}"
+          gh release create "${TAG}" release/* --generate-notes

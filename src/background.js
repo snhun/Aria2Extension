@@ -1,0 +1,195 @@
+import { ext, getConfig } from './lib/ext.js';
+import { t } from './lib/i18n.js';
+import { Aria2RPC } from './lib/rpc.js';
+
+let cachedCfg = null;
+let cfgPromise = null;
+let excludedList = [];
+
+// 惰性过期去重表（替代 15 秒 setTimeout，避免阻止 MV3 Service Worker 快速休眠）
+const handledIds = new Map();
+const HANDLED_TTL_MS = 15000;
+
+function markHandled(id) {
+  const now = Date.now();
+  if (handledIds.size >= 20) {
+    for (const [k, ts] of handledIds) {
+      if (now - ts > HANDLED_TTL_MS) handledIds.delete(k);
+    }
+  }
+  handledIds.set(id, now);
+}
+
+function isHandled(id) {
+  const ts = handledIds.get(id);
+  if (!ts) return false;
+  if (Date.now() - ts > HANDLED_TTL_MS) {
+    handledIds.delete(id);
+    return false;
+  }
+  return true;
+}
+
+function parseExcluded(text = '') {
+  return text.split(/\r?\n/).map(s => s.trim().toLowerCase()).filter(Boolean);
+}
+
+function ensureConfig() {
+  if (cachedCfg) return Promise.resolve(cachedCfg);
+  if (!cfgPromise) {
+    cfgPromise = getConfig()
+      .then((cfg) => {
+        cachedCfg = cfg;
+        excludedList = parseExcluded(cfg.excludedDomains);
+        return cfg;
+      })
+      .finally(() => {
+        cfgPromise = null;
+      });
+  }
+  return cfgPromise;
+}
+
+ext.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (!cachedCfg) return;
+  for (const [k, { newValue }] of Object.entries(changes)) {
+    cachedCfg[k] = newValue;
+  }
+  if (changes.excludedDomains) {
+    excludedList = parseExcluded(cachedCfg.excludedDomains);
+  }
+});
+
+ensureConfig().catch(() => {});
+
+async function setupContextMenu() {
+  try {
+    await ext.contextMenus.removeAll();
+  } catch {}
+  try {
+    ext.contextMenus.create({
+      id: 'send-to-aria2',
+      title: t('contextMenuSend'),
+      contexts: ['link']
+    });
+  } catch {}
+}
+
+ext.runtime.onInstalled.addListener(setupContextMenu);
+ext.runtime.onStartup?.addListener(setupContextMenu);
+
+function isExcludedUrl(urlStr) {
+  try {
+    const { protocol, hostname } = new URL(urlStr);
+    if (!['http:', 'https:', 'ftp:', 'magnet:'].includes(protocol)) return true;
+    const host = hostname.toLowerCase();
+    return excludedList.some(domain => host === domain || host.endsWith(`.${domain}`));
+  } catch {
+    return true;
+  }
+}
+
+async function buildHeaders(url, referer, forwardCookies) {
+  const headers = [];
+  if (referer) headers.push(`Referer: ${referer}`);
+  if (forwardCookies && ext.cookies && /^https?:\/\//i.test(url)) {
+    try {
+      const hasPerm = await ext.permissions.contains({ permissions: ['cookies'] });
+      if (hasPerm) {
+        const cookies = await ext.cookies.getAll({ url });
+        if (cookies.length) {
+          headers.push(`Cookie: ${cookies.map(c => `${c.name}=${c.value}`).join('; ')}`);
+        }
+      }
+    } catch {}
+  }
+  return headers;
+}
+
+function notify(title, message) {
+  ext.notifications.create({
+    type: 'basic',
+    iconUrl: ext.runtime.getURL('icons/icon128.png'),
+    title,
+    message
+  });
+}
+
+async function dispatchToAria2(url, { filename = '', referer = '' } = {}) {
+  const cfg = await ensureConfig();
+  const rpc = new Aria2RPC(cfg.rpcUrl, cfg.rpcSecret);
+  const options = {};
+  if (filename) options.out = filename;
+
+  const globalProxy = (cfg.globalProxy || '').trim();
+  if (globalProxy && !['none', 'direct'].includes(globalProxy.toLowerCase())) {
+    options['all-proxy'] = globalProxy;
+  }
+
+  const headers = await buildHeaders(url, referer, cfg.forwardCookies);
+  if (headers.length) options.header = headers;
+
+  await rpc.addUri(url, options);
+  notify(t('extName'), t('notifyAdded', filename || url.slice(0, 60)));
+}
+
+ext.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId !== 'send-to-aria2' || !info.linkUrl) return;
+  try {
+    await dispatchToAria2(info.linkUrl, { referer: tab?.url || '' });
+  } catch (err) {
+    notify(t('notifyConnectFailed'), err.message);
+  }
+});
+
+function extractFilename(pathStr) {
+  if (!pathStr) return '';
+  return pathStr.split(/[\\/]/).pop() || '';
+}
+
+async function interceptDownload(item, suggestedName = '') {
+  if (!item || isHandled(item.id)) return;
+  if (item.state && item.state !== 'in_progress') return;
+
+  const cfg = await ensureConfig();
+  if (!cfg.interceptEnabled) return;
+
+  const targetUrl = item.finalUrl || item.url;
+  if (!targetUrl || isExcludedUrl(targetUrl)) return;
+
+  const minBytes = (Number(cfg.minSizeMB) || 0) * 1024 * 1024;
+  if (item.fileSize > 0 && item.fileSize < minBytes) return;
+
+  markHandled(item.id);
+
+  try {
+    await ext.downloads.pause(item.id);
+  } catch {}
+
+  try {
+    const filename = extractFilename(suggestedName || item.filename);
+    await dispatchToAria2(targetUrl, {
+      filename,
+      referer: item.referrer || ''
+    });
+    await ext.downloads.cancel(item.id).catch(() => {});
+    await ext.downloads.erase({ id: item.id }).catch(() => {});
+  } catch (err) {
+    await ext.downloads.resume(item.id).catch(() => {});
+    notify(t('notifyFallbackTitle'), t('notifyFallbackBody', err.message));
+  }
+}
+
+if (ext.downloads.onDeterminingFilename) {
+  ext.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    if (!cachedCfg || cachedCfg.interceptEnabled) {
+      interceptDownload(item, item.filename);
+    }
+    suggest();
+  });
+} else {
+  ext.downloads.onCreated.addListener((item) => {
+    interceptDownload(item);
+  });
+}
