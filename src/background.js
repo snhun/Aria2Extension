@@ -51,8 +51,10 @@ function ensureConfig() {
 }
 
 function getRpcClient(cfg) {
-  if (!cachedRpc || cachedRpc.url !== (cfg.rpcUrl || '').trim() || cachedRpc.secret !== (cfg.rpcSecret || '').trim()) {
-    cachedRpc = new Aria2RPC(cfg.rpcUrl, cfg.rpcSecret);
+  const url = (cfg.rpcUrl || '').trim();
+  const secret = (cfg.rpcSecret || '').trim();
+  if (!cachedRpc || cachedRpc.url !== url || cachedRpc.secret !== secret) {
+    cachedRpc = new Aria2RPC(url, secret);
   }
   return cachedRpc;
 }
@@ -168,12 +170,11 @@ function shouldInterceptSync(item, cfg) {
   return !(item.fileSize > 0 && item.fileSize < minBytes);
 }
 
-async function interceptDownload(item, suggestedName = '', holdSuggest = false) {
-  if (!item || isHandled(item.id)) return;
-  if (item.state && item.state !== 'in_progress') return;
-
-  const cfg = await ensureConfig();
-  if (!shouldInterceptSync(item, cfg)) return;
+async function interceptDownload(item, suggestedName = '', holdSuggest = false, prechecked = false) {
+  if (!prechecked) {
+    const cfg = await ensureConfig();
+    if (!shouldInterceptSync(item, cfg)) return;
+  }
 
   markHandled(item.id);
   const targetUrl = item.finalUrl || item.url;
@@ -200,21 +201,20 @@ async function interceptDownload(item, suggestedName = '', holdSuggest = false) 
   }
 }
 
-// Chromium：利用 return true 暂挂 suggest() 直至 RPC 确认并取消原生下载，
-// 有效阻断“另存为”对话框与下载气泡闪现；不满足拦截条件时同步放行零延迟。
 if (ext.downloads.onDeterminingFilename) {
   ext.downloads.onDeterminingFilename.addListener((item, suggest) => {
-    if (cachedCfg && !shouldInterceptSync(item, cachedCfg)) {
+    const warmChecked = Boolean(cachedCfg);
+    if (warmChecked && !shouldInterceptSync(item, cachedCfg)) {
       suggest();
       return;
     }
-    interceptDownload(item, item.filename, true).finally(() => {
+    interceptDownload(item, item.filename, true, warmChecked).finally(() => {
       try { suggest(); } catch {}
     });
     return true;
   });
 } else {
   ext.downloads.onCreated.addListener((item) => {
-    interceptDownload(item, '', false);
+    interceptDownload(item, '', false, false);
   });
 }

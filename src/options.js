@@ -5,14 +5,17 @@ import { Aria2RPC } from './lib/rpc.js';
 const fields = ['rpcUrl', 'rpcSecret', 'globalProxy', 'minSizeMB', 'pollIntervalMs', 'excludedDomains'];
 const checks = ['interceptEnabled', 'forwardCookies'];
 
+let msgEl = null;
+
 function setMsg(text, isErr = false) {
-  const el = document.getElementById('msg');
-  el.textContent = text;
-  el.style.color = isErr ? 'var(--danger)' : 'var(--ok)';
+  msgEl.textContent = text;
+  msgEl.style.color = isErr ? 'var(--danger)' : 'var(--ok)';
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
   applyI18n();
+  msgEl = document.getElementById('msg');
+
   const cfg = await getConfig();
   const els = Object.fromEntries(
     [...fields, ...checks].map(k => [k, document.getElementById(k)])
@@ -47,6 +50,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const testBtn = document.getElementById('testBtn');
 
   saveBtn.onclick = async () => {
+    if (saveBtn.disabled) return;
     const next = {};
     fields.forEach(k => { next[k] = els[k].value.trim(); });
     checks.forEach(k => { next[k] = els[k].checked; });
@@ -57,22 +61,28 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (/^socks/i.test(next.globalProxy)) {
       return setMsg(t('errSocksProxyUnsupported'), true);
     }
-    next.globalProxy = normalizeProxy(next.globalProxy);
-    els.globalProxy.value = next.globalProxy;
 
-    if (!next.forwardCookies && ext.permissions?.remove) {
-      try {
-        await ext.permissions.remove({ permissions: ['cookies'] });
-      } catch {}
+    saveBtn.disabled = true;
+    try {
+      next.globalProxy = normalizeProxy(next.globalProxy);
+      els.globalProxy.value = next.globalProxy;
+
+      if (!next.forwardCookies && ext.permissions?.remove) {
+        try {
+          await ext.permissions.remove({ permissions: ['cookies'] });
+        } catch {}
+      }
+
+      next.minSizeMB = Math.max(0, Number(next.minSizeMB) || 0);
+      next.pollIntervalMs = Math.max(500, Number(next.pollIntervalMs) || 1500);
+      els.minSizeMB.value = next.minSizeMB;
+      els.pollIntervalMs.value = next.pollIntervalMs;
+
+      await saveConfig(next);
+      setMsg(t('optSaved'));
+    } finally {
+      saveBtn.disabled = false;
     }
-
-    next.minSizeMB = Math.max(0, Number(next.minSizeMB) || 0);
-    next.pollIntervalMs = Math.max(500, Number(next.pollIntervalMs) || 1500);
-    els.minSizeMB.value = next.minSizeMB;
-    els.pollIntervalMs.value = next.pollIntervalMs;
-
-    await saveConfig(next);
-    setMsg(t('optSaved'));
   };
 
   testBtn.onclick = async () => {

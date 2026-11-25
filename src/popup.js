@@ -22,6 +22,8 @@ let isPolling = false;
 let needImmediateRefresh = false;
 let editingTask = null;
 let lastMessageKey = '';
+let lastStatText = '';
+let lastStatOffline = null;
 let dom = null;
 
 function showToast(msg, isErr = false) {
@@ -58,7 +60,7 @@ async function openProxyModal(ref) {
     return;
   }
   const targetGid = ref.gid;
-  editingTask = { gid: targetGid, status: ref.status, name: ref.nameEl.textContent };
+  editingTask = { gid: targetGid, status: ref.status, name: ref.name };
   dom.proxyTaskName.textContent = t('proxyDlgTaskPrefix', editingTask.name);
   dom.proxyErr.style.display = 'none';
   dom.proxyErr.textContent = '';
@@ -119,7 +121,10 @@ function createTaskNode(gid) {
   actions.append(toggleBtn, delBtn);
   card.append(head, meta, bar, actions);
 
-  return { gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, delBtn, status: '' };
+  return {
+    gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn,
+    status: '', name: '', sizeText: '', speedText: '', widthStr: ''
+  };
 }
 
 function updateTaskNode(ref, task) {
@@ -129,10 +134,13 @@ function updateTaskNode(ref, task) {
 
   const name = getTaskName(task);
   const isEditable = EDITABLE_STATUSES.has(task.status);
-  const nameChanged = ref.nameEl.textContent !== name;
+  const nameChanged = ref.name !== name;
   const statusChanged = ref.status !== task.status;
 
-  if (nameChanged) ref.nameEl.textContent = name;
+  if (nameChanged) {
+    ref.name = name;
+    ref.nameEl.textContent = name;
+  }
   if (nameChanged || statusChanged) {
     ref.nameEl.title = isEditable ? t('taskProxyTooltip', name) : name;
   }
@@ -156,13 +164,22 @@ function updateTaskNode(ref, task) {
   }
 
   const sizeText = `${formatBytes(done)} / ${formatBytes(total)} (${pct.toFixed(1)}%)`;
-  if (ref.sizeEl.textContent !== sizeText) ref.sizeEl.textContent = sizeText;
+  if (ref.sizeText !== sizeText) {
+    ref.sizeText = sizeText;
+    ref.sizeEl.textContent = sizeText;
+  }
 
   const speedText = task.status === 'active' ? `↓ ${formatBytes(task.downloadSpeed)}/s` : '';
-  if (ref.speedEl.textContent !== speedText) ref.speedEl.textContent = speedText;
+  if (ref.speedText !== speedText) {
+    ref.speedText = speedText;
+    ref.speedEl.textContent = speedText;
+  }
 
   const widthStr = `${pct.toFixed(1)}%`;
-  if (ref.fillEl.style.width !== widthStr) ref.fillEl.style.width = widthStr;
+  if (ref.widthStr !== widthStr) {
+    ref.widthStr = widthStr;
+    ref.fillEl.style.width = widthStr;
+  }
 }
 
 function showMessageState(text, isErr = false) {
@@ -177,9 +194,14 @@ function showMessageState(text, isErr = false) {
 }
 
 function setStatText(text, isOffline = false) {
-  const cls = isOffline ? 'stats offline' : 'stats';
-  if (dom.stat.className !== cls) dom.stat.className = cls;
-  if (dom.stat.textContent !== text) dom.stat.textContent = text;
+  if (lastStatOffline !== isOffline) {
+    lastStatOffline = isOffline;
+    dom.stat.className = isOffline ? 'stats offline' : 'stats';
+  }
+  if (lastStatText !== text) {
+    lastStatText = text;
+    dom.stat.textContent = text;
+  }
 }
 
 function scheduleNext() {
@@ -223,7 +245,11 @@ async function refreshOnce() {
       dom.list.replaceChildren();
     }
 
-    const currentGids = new Set(all.map(item => item.gid));
+    const currentGids = new Set();
+    for (let i = 0; i < all.length; i++) {
+      currentGids.add(all[i].gid);
+    }
+
     for (const [gid, ref] of taskNodes.entries()) {
       if (!currentGids.has(gid)) {
         ref.card.remove();
@@ -231,7 +257,8 @@ async function refreshOnce() {
       }
     }
 
-    all.forEach((item, idx) => {
+    for (let idx = 0; idx < all.length; idx++) {
+      const item = all[idx];
       let ref = taskNodes.get(item.gid);
       if (!ref) {
         ref = createTaskNode(item.gid);
@@ -242,7 +269,7 @@ async function refreshOnce() {
       if (currentAtIdx !== ref.card) {
         dom.list.insertBefore(ref.card, currentAtIdx || null);
       }
-    });
+    }
   } catch (err) {
     setStatText(t('popupDisconnected'), true);
     showMessageState(t('popupRpcFailed', err.message), true);
@@ -278,7 +305,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   currentCfg = await getConfig();
   rpc = new Aria2RPC(currentCfg.rpcUrl, currentCfg.rpcSecret);
 
-  // 单一事件委托处理全部任务卡片交互，消除每张卡片的闭包与监听器分配
   dom.list.addEventListener('click', async (e) => {
     const target = e.target.closest('[data-act]');
     if (!target || target.disabled) return;

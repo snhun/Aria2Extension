@@ -1,4 +1,4 @@
-name: Build Aria2 Download
+name: Build Aria2Extension
 
 on:
   workflow_dispatch:
@@ -65,4 +65,24 @@ jobs:
         if: ${{ inputs.create_release == true }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v${{ steps.ver.outputs.version }}" release/* --generate-notes
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          cat <<EOF > release-notes.md
+          ## Aria2 下载 / Aria2 Download v${VER}
+
+          ### 中文简介
+          - 轻量、无广告、零第三方前端依赖的 Aria2 RPC 浏览器扩展（Manifest V3），支持 Chrome / Edge 与 Firefox。
+          - 支持智能下载拦截与异常降级、右键发送、全局及单任务实时代理切换、一键清理已完成记录与可选 Cookie 转发权限。
+          - 自动适配系统深浅色主题及中/英文语言环境。
+
+          ### English Summary
+          - Lightweight, ad-free, zero-dependency Aria2 RPC extension (Manifest V3) for Chrome / Edge and Firefox.
+          - Supports smart download interception with fallback, context menu sending, global and real-time per-task proxy switching, one-click completed purge, and optional Cookie forwarding.
+          - Automatically adapts to system dark/light themes and English / Simplified Chinese UI.
+
+          ### 附件说明 / Assets
+          - \`Aria2-Download-Chromium.zip\`: Chrome / Edge 商店及本地加载包
+          - \`Aria2-Download-Firefox.zip\`: Firefox AMO 及本地加载包（含 \`data_collection_permissions\`）
+          - \`SHA256SUMS.txt\`: 产物校验文件
+          EOF
+          gh release create "v${VER}" release/* --title "v${VER}" --notes-file release-notes.md
