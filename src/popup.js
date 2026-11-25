@@ -1,7 +1,18 @@
-import { ext, getConfig, normalizeProxy } from './lib/ext.js';
+import {
+  ext,
+  getConfig,
+  normalizeProxy,
+  isSupportedDownloadUrl,
+  isSocksProxy,
+  clampPollInterval,
+  applyStorageChanges
+} from './lib/ext.js';
 import { t, applyI18n } from './lib/i18n.js';
 import { Aria2RPC } from './lib/rpc.js';
 
+const BYTE_UNITS = ['KB', 'MB', 'GB', 'TB'];
+const EDITABLE_STATUSES = new Set(['active', 'waiting', 'paused']);
+const STOPPED_STATUSES = new Set(['complete', 'error', 'removed']);
 const STATUS_KEY = {
   active: 'statusActive',
   waiting: 'statusWaiting',
@@ -11,20 +22,38 @@ const STATUS_KEY = {
   removed: 'statusRemoved'
 };
 
-const EDITABLE_STATUSES = new Set(['active', 'waiting', 'paused']);
 const taskNodes = new Map();
+const currentGids = new Set();
+let labels = null;
 
 let rpc = null;
 let currentCfg = null;
 let pollTimer = null;
 let toastTimer = null;
+let pollAbort = null;
+let modalAbort = null;
 let isPolling = false;
+let isClosing = false;
 let needImmediateRefresh = false;
+let consecutiveFails = 0;
 let editingTask = null;
 let lastMessageKey = '';
 let lastStatText = '';
 let lastStatOffline = null;
 let dom = null;
+
+function initLabels() {
+  const statusText = {};
+  for (const [k, msgKey] of Object.entries(STATUS_KEY)) {
+    statusText[k] = t(msgKey);
+  }
+  labels = {
+    statusText,
+    btnPause: t('btnPause'),
+    btnResume: t('btnResume'),
+    btnDelete: t('btnDelete')
+  };
+}
 
 function showToast(msg, isErr = false) {
   dom.toast.textContent = msg;
@@ -35,22 +64,36 @@ function showToast(msg, isErr = false) {
 }
 
 function formatBytes(bytes) {
-  const n = Number(bytes) || 0;
-  if (n < 1024) return `${n} B`;
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let v = n / 1024, i = 0;
-  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-  return `${v.toFixed(1)} ${units[i]}`;
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${Math.round(n)} B`;
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < BYTE_UNITS.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(1)} ${BYTE_UNITS[i]}`;
 }
 
 function getTaskName(task) {
   if (task.bittorrent?.info?.name) return task.bittorrent.info.name;
-  const path = task.files?.[0]?.path || task.files?.[0]?.uris?.[0]?.uri || task.gid;
-  const base = path.split(/[\\/]/).pop() || task.gid;
+  const filePath = task.files?.[0]?.path;
+  if (filePath) {
+    return filePath.split(/[\\/]/).pop() || task.gid;
+  }
+  const uri = (task.files?.[0]?.uris?.[0]?.uri || '').split(/[?#]/)[0];
+  const base = uri.split(/[\\/]/).pop() || task.gid;
   try {
     return decodeURIComponent(base);
   } catch {
     return base;
+  }
+}
+
+function abortModalFetch() {
+  if (modalAbort) {
+    modalAbort.abort();
+    modalAbort = null;
   }
 }
 
@@ -59,6 +102,10 @@ async function openProxyModal(ref) {
     showToast(t('toastProxyNotEditable'), true);
     return;
   }
+  abortModalFetch();
+  const controller = new AbortController();
+  modalAbort = controller;
+
   const targetGid = ref.gid;
   editingTask = { gid: targetGid, status: ref.status, name: ref.name };
   dom.proxyTaskName.textContent = t('proxyDlgTaskPrefix', editingTask.name);
@@ -67,18 +114,28 @@ async function openProxyModal(ref) {
 
   dom.proxyInput.value = '';
   dom.proxyInput.placeholder = t('proxyDlgLoading');
+  dom.proxyInput.disabled = true;
+  dom.proxySaveBtn.disabled = true;
   dom.proxyDlg.showModal();
 
+  let loaded = false;
   try {
-    const opts = await rpc.getOption(targetGid);
-    if (editingTask?.gid !== targetGid) return;
+    const opts = await rpc.getOption(targetGid, controller.signal);
+    if (controller.signal.aborted || editingTask?.gid !== targetGid) return;
     dom.proxyInput.value = opts?.['all-proxy'] || '';
-    dom.proxyInput.placeholder = t('proxyDlgPlaceholder');
-    dom.proxyInput.focus();
+    loaded = true;
   } catch (err) {
-    if (editingTask?.gid !== targetGid) return;
-    dom.proxyInput.placeholder = t('proxyDlgPlaceholder');
-    showToast(t('toastReadOptFailed', err.message), true);
+    if (controller.signal.aborted || editingTask?.gid !== targetGid) return;
+    dom.proxyErr.textContent = t('toastReadOptFailed', err.message);
+    dom.proxyErr.style.display = 'block';
+  } finally {
+    if (modalAbort === controller) modalAbort = null;
+    if (!controller.signal.aborted && editingTask?.gid === targetGid) {
+      dom.proxyInput.placeholder = t('proxyDlgPlaceholder');
+      dom.proxyInput.disabled = false;
+      dom.proxySaveBtn.disabled = false;
+      if (loaded) dom.proxyInput.focus();
+    }
   }
 }
 
@@ -116,54 +173,59 @@ function createTaskNode(gid) {
   const delBtn = document.createElement('button');
   delBtn.className = 'danger';
   delBtn.dataset.act = 'delete';
-  delBtn.textContent = t('btnDelete');
+  delBtn.textContent = labels.btnDelete;
 
   actions.append(toggleBtn, delBtn);
   card.append(head, meta, bar, actions);
 
   return {
     gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn,
-    status: '', name: '', sizeText: '', speedText: '', widthStr: ''
+    status: '', name: '', isEditable: null, sizeText: '', speedText: '', widthStr: ''
   };
 }
 
 function updateTaskNode(ref, task) {
   const total = Number(task.totalLength) || 0;
   const done = Number(task.completedLength) || 0;
-  const pct = total > 0 ? Math.min(100, (done / total) * 100) : (task.status === 'complete' ? 100 : 0);
+  const pct = total > 0 ? Math.max(0, Math.min(100, (done / total) * 100)) : (task.status === 'complete' ? 100 : 0);
+  const pctStr = pct.toFixed(1);
 
   const name = getTaskName(task);
   const isEditable = EDITABLE_STATUSES.has(task.status);
   const nameChanged = ref.name !== name;
+  const editableChanged = ref.isEditable !== isEditable;
   const statusChanged = ref.status !== task.status;
 
   if (nameChanged) {
     ref.name = name;
     ref.nameEl.textContent = name;
   }
-  if (nameChanged || statusChanged) {
+  if (nameChanged || editableChanged) {
+    ref.isEditable = isEditable;
     ref.nameEl.title = isEditable ? t('taskProxyTooltip', name) : name;
+    ref.nameEl.className = isEditable ? 'name editable' : 'name';
   }
 
   if (statusChanged) {
     ref.status = task.status;
-    ref.nameEl.className = isEditable ? 'name editable' : 'name';
     ref.badgeEl.className = `badge ${task.status}`;
-    ref.badgeEl.textContent = STATUS_KEY[task.status] ? t(STATUS_KEY[task.status]) : task.status;
+    ref.badgeEl.textContent = labels.statusText[task.status] || task.status;
     ref.fillEl.className = `fill ${task.status}`;
 
-    if (task.status === 'active') {
+    if (task.status === 'active' || task.status === 'waiting') {
       ref.toggleBtn.style.display = '';
-      ref.toggleBtn.textContent = t('btnPause');
-    } else if (task.status === 'paused' || task.status === 'waiting') {
+      ref.toggleBtn.textContent = labels.btnPause;
+    } else if (task.status === 'paused') {
       ref.toggleBtn.style.display = '';
-      ref.toggleBtn.textContent = t('btnResume');
+      ref.toggleBtn.textContent = labels.btnResume;
     } else {
       ref.toggleBtn.style.display = 'none';
     }
   }
 
-  const sizeText = `${formatBytes(done)} / ${formatBytes(total)} (${pct.toFixed(1)}%)`;
+  const sizeText = total > 0
+    ? `${formatBytes(done)} / ${formatBytes(total)} (${pctStr}%)`
+    : (done > 0 ? formatBytes(done) : '0 B');
   if (ref.sizeText !== sizeText) {
     ref.sizeText = sizeText;
     ref.sizeEl.textContent = sizeText;
@@ -175,7 +237,7 @@ function updateTaskNode(ref, task) {
     ref.speedEl.textContent = speedText;
   }
 
-  const widthStr = `${pct.toFixed(1)}%`;
+  const widthStr = `${pctStr}%`;
   if (ref.widthStr !== widthStr) {
     ref.widthStr = widthStr;
     ref.fillEl.style.width = widthStr;
@@ -204,14 +266,28 @@ function setStatText(text, isOffline = false) {
   }
 }
 
-function scheduleNext() {
-  clearTimeout(pollTimer);
-  if (document.hidden) return;
-  const interval = Math.max(500, Number(currentCfg?.pollIntervalMs) || 1500);
-  pollTimer = setTimeout(refreshOnce, interval);
+function abortInFlightPoll() {
+  if (pollAbort) {
+    pollAbort.abort();
+    pollAbort = null;
+  }
 }
 
-function triggerRefresh() {
+function scheduleNext() {
+  clearTimeout(pollTimer);
+  if (isClosing || document.hidden || !rpc) return;
+  const base = clampPollInterval(currentCfg?.pollIntervalMs);
+  let delay = base;
+  if (consecutiveFails > 0) {
+    const multiplier = Math.min(4, 1 << Math.min(consecutiveFails, 2));
+    delay = Math.max(base, Math.min(10000, base * multiplier));
+  }
+  pollTimer = setTimeout(refreshOnce, delay);
+}
+
+function triggerRefresh(resetBackoff = true) {
+  if (isClosing || !rpc || !dom) return;
+  if (resetBackoff) consecutiveFails = 0;
   clearTimeout(pollTimer);
   if (isPolling) {
     needImmediateRefresh = true;
@@ -221,21 +297,27 @@ function triggerRefresh() {
 }
 
 async function refreshOnce() {
-  if (isPolling || document.hidden) return;
+  if (isClosing || isPolling || document.hidden || !rpc || !dom) return;
   isPolling = true;
   needImmediateRefresh = false;
   clearTimeout(pollTimer);
 
+  const controller = new AbortController();
+  pollAbort = controller;
+
   try {
-    const { stat, active, waiting, stopped } = await rpc.fetchDashboard();
+    const { stat, active, waiting, stopped } = await rpc.fetchDashboard(20, 30, controller.signal);
+    if (isClosing || controller.signal.aborted) return;
+
+    consecutiveFails = 0;
     setStatText(t('popupGlobalStat', [
       formatBytes(stat.downloadSpeed),
       formatBytes(stat.uploadSpeed),
       String(stat.numActive || 0)
     ]), false);
 
-    const all = [...active, ...waiting, ...stopped];
-    if (!all.length) {
+    const totalTasks = active.length + waiting.length + stopped.length;
+    if (!totalTasks) {
       showMessageState(t('popupEmpty'));
       return;
     }
@@ -245,9 +327,12 @@ async function refreshOnce() {
       dom.list.replaceChildren();
     }
 
-    const currentGids = new Set();
-    for (let i = 0; i < all.length; i++) {
-      currentGids.add(all[i].gid);
+    const groups = [active, waiting, stopped];
+    currentGids.clear();
+    for (const group of groups) {
+      for (let i = 0; i < group.length; i++) {
+        currentGids.add(group[i].gid);
+      }
     }
 
     for (const [gid, ref] of taskNodes.entries()) {
@@ -257,35 +342,59 @@ async function refreshOnce() {
       }
     }
 
-    for (let idx = 0; idx < all.length; idx++) {
-      const item = all[idx];
-      let ref = taskNodes.get(item.gid);
-      if (!ref) {
-        ref = createTaskNode(item.gid);
-        taskNodes.set(item.gid, ref);
-      }
-      updateTaskNode(ref, item);
-      const currentAtIdx = dom.list.children[idx];
-      if (currentAtIdx !== ref.card) {
-        dom.list.insertBefore(ref.card, currentAtIdx || null);
+    let cursor = dom.list.firstElementChild;
+    for (const group of groups) {
+      for (let i = 0; i < group.length; i++) {
+        const item = group[i];
+        let ref = taskNodes.get(item.gid);
+        if (!ref) {
+          ref = createTaskNode(item.gid);
+          taskNodes.set(item.gid, ref);
+        }
+        updateTaskNode(ref, item);
+        if (cursor !== ref.card) {
+          dom.list.insertBefore(ref.card, cursor);
+        }
+        cursor = ref.card.nextElementSibling;
       }
     }
   } catch (err) {
+    if (isClosing || (err?.name === 'AbortError' && controller.signal.aborted)) return;
+    consecutiveFails++;
     setStatText(t('popupDisconnected'), true);
     showMessageState(t('popupRpcFailed', err.message), true);
   } finally {
+    if (pollAbort === controller) pollAbort = null;
     isPolling = false;
-    if (needImmediateRefresh) {
-      needImmediateRefresh = false;
-      refreshOnce();
-    } else {
-      scheduleNext();
+    if (!isClosing) {
+      if (needImmediateRefresh) {
+        needImmediateRefresh = false;
+        refreshOnce();
+      } else {
+        scheduleNext();
+      }
     }
   }
 }
 
+async function unpauseWithRetry(gid) {
+  const delays = [0, 150, 300];
+  let lastErr = null;
+  for (const ms of delays) {
+    if (ms > 0) await new Promise(r => setTimeout(r, ms));
+    try {
+      await rpc.unpause(gid);
+      return;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   applyI18n();
+  initLabels();
   dom = {
     stat: document.getElementById('globalStat'),
     list: document.getElementById('list'),
@@ -303,7 +412,20 @@ document.addEventListener('DOMContentLoaded', async () => {
   };
 
   currentCfg = await getConfig();
+  if (isClosing) return;
   rpc = new Aria2RPC(currentCfg.rpcUrl, currentCfg.rpcSecret);
+
+  ext.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !currentCfg) return;
+    applyStorageChanges(currentCfg, changes);
+    if (changes.rpcUrl || changes.rpcSecret) {
+      abortInFlightPoll();
+      rpc = new Aria2RPC(currentCfg.rpcUrl, currentCfg.rpcSecret);
+      triggerRefresh(true);
+    } else if (changes.pollIntervalMs && !isPolling) {
+      scheduleNext();
+    }
+  });
 
   dom.list.addEventListener('click', async (e) => {
     const target = e.target.closest('[data-act]');
@@ -321,23 +443,24 @@ document.addEventListener('DOMContentLoaded', async () => {
     target.disabled = true;
     try {
       if (act === 'toggle') {
-        if (ref.status === 'active') await rpc.pause(ref.gid);
-        else await rpc.unpause(ref.gid);
-        triggerRefresh();
+        if (ref.status === 'active' || ref.status === 'waiting') {
+          await rpc.pause(ref.gid);
+        } else if (ref.status === 'paused') {
+          await rpc.unpause(ref.gid);
+        }
       } else if (act === 'delete') {
-        if (['complete', 'error', 'removed'].includes(ref.status)) {
+        if (STOPPED_STATUSES.has(ref.status)) {
           await rpc.removeResult(ref.gid);
         } else {
           await rpc.remove(ref.gid);
           await rpc.removeResult(ref.gid).catch(() => {});
         }
-        triggerRefresh();
       }
+      triggerRefresh(true);
     } catch (err) {
       showToast(t(act === 'delete' ? 'toastDeleteFailed' : 'toastActionFailed', err.message), true);
-      if (act === 'delete') target.disabled = false;
     } finally {
-      if (act === 'toggle') target.disabled = false;
+      target.disabled = false;
     }
   });
 
@@ -348,7 +471,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
       await rpc.purgeDownloadResult();
       showToast(t('toastPurged'));
-      triggerRefresh();
+      triggerRefresh(true);
     } catch (err) {
       showToast(t('toastPurgeFailed', err.message), true);
     } finally {
@@ -359,6 +482,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   async function submitUri() {
     const url = dom.uriInput.value.trim();
     if (!url || dom.addBtn.disabled) return;
+    if (!isSupportedDownloadUrl(url)) {
+      showToast(t('errUnsupportedUrl'), true);
+      return;
+    }
     dom.addBtn.disabled = true;
 
     const options = {};
@@ -369,7 +496,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       await rpc.addUri(url, options);
       dom.uriInput.value = '';
       showToast(t('toastAdded'));
-      triggerRefresh();
+      triggerRefresh(true);
     } catch (err) {
       showToast(t('toastAddFailed', err.message), true);
     } finally {
@@ -378,22 +505,28 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
   dom.addBtn.onclick = submitUri;
   dom.uriInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') submitUri();
+    if (e.key === 'Enter' && !e.isComposing) submitUri();
   });
 
-  dom.proxyDlg.addEventListener('cancel', () => {
+  dom.proxyDlg.addEventListener('close', () => {
+    abortModalFetch();
     editingTask = null;
   });
 
   dom.proxyCancelBtn.onclick = () => {
-    editingTask = null;
     dom.proxyDlg.close();
   };
 
+  dom.proxyInput.addEventListener('input', () => {
+    if (dom.proxyErr.style.display === 'block') {
+      dom.proxyErr.style.display = 'none';
+    }
+  });
+
   async function saveTaskProxy() {
-    if (!editingTask) return dom.proxyDlg.close();
+    if (!editingTask || dom.proxySaveBtn.disabled) return;
     const rawProxy = dom.proxyInput.value.trim();
-    if (/^socks/i.test(rawProxy)) {
+    if (isSocksProxy(rawProxy)) {
       dom.proxyErr.textContent = t('errSocksProxyUnsupported');
       dom.proxyErr.style.display = 'block';
       return;
@@ -403,36 +536,45 @@ document.addEventListener('DOMContentLoaded', async () => {
     const { gid, status } = editingTask;
     const liveStatus = taskNodes.get(gid)?.status || status;
     const proxyVal = normalizeProxy(rawProxy);
-    editingTask = null;
     dom.proxyDlg.close();
 
     try {
       await rpc.changeOption(gid, { 'all-proxy': proxyVal });
       if (liveStatus === 'active') {
-        await rpc.pause(gid).catch(() => {});
-        await new Promise(r => setTimeout(r, 150));
-        await rpc.unpause(gid).catch(() => {});
+        const paused = await rpc.forcePause(gid).then(() => true, () => false);
+        if (paused) {
+          await unpauseWithRetry(gid);
+        }
       }
       showToast(proxyVal ? t('toastProxyApplied', proxyVal) : t('toastProxyCleared'));
-      triggerRefresh();
+      triggerRefresh(true);
     } catch (err) {
       showToast(t('toastProxySaveFailed', err.message), true);
     }
   }
   dom.proxySaveBtn.onclick = saveTaskProxy;
   dom.proxyInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') saveTaskProxy();
+    if (e.key === 'Enter' && !e.isComposing) saveTaskProxy();
   });
 
   refreshOnce();
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) clearTimeout(pollTimer);
-  else triggerRefresh();
+  if (document.hidden) {
+    needImmediateRefresh = false;
+    clearTimeout(pollTimer);
+    abortInFlightPoll();
+  } else {
+    triggerRefresh(true);
+  }
 });
 
 window.addEventListener('pagehide', () => {
+  isClosing = true;
+  needImmediateRefresh = false;
   clearTimeout(pollTimer);
   clearTimeout(toastTimer);
+  abortInFlightPoll();
+  abortModalFetch();
 });

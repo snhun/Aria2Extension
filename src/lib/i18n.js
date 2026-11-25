@@ -14,13 +14,10 @@ export function applyI18n(root = document) {
     if (uiLang) document.documentElement.lang = uiLang;
   } catch {}
 
-  for (const el of root.querySelectorAll('[data-i18n]')) {
-    el.textContent = t(el.dataset.i18n);
-  }
-  for (const el of root.querySelectorAll('[data-i18n-placeholder]')) {
-    el.placeholder = t(el.dataset.i18nPlaceholder);
-  }
-  for (const el of root.querySelectorAll('[data-i18n-title]')) {
-    el.title = t(el.dataset.i18nTitle);
+  for (const el of root.querySelectorAll('[data-i18n],[data-i18n-placeholder],[data-i18n-title]')) {
+    const { i18n, i18nPlaceholder, i18nTitle } = el.dataset;
+    if (i18n) el.textContent = t(i18n);
+    if (i18nPlaceholder) el.placeholder = t(i18nPlaceholder);
+    if (i18nTitle) el.title = t(i18nTitle);
   }
 }

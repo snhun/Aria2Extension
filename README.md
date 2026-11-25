@@ -17,7 +17,7 @@
 本扩展仅作为浏览器端控制器，使用前需确保本机或远程服务器已运行开启 RPC 功能的 `aria2c` 服务（默认接口：`http://127.0.0.1:6800/jsonrpc`）。
 
 ### 构建与发布
-- **GitHub Actions（纯手动触发）**：在仓库 `Actions -> Build Aria2 Download Extension -> Run workflow` 手动运行，输出商店直传格式的 `Aria2-Download-Chromium.zip` 与 `Aria2-Download-Firefox.zip`（`manifest.json` 位于 ZIP 根目录）及 `SHA256SUMS.txt`。
+- **GitHub Actions（纯手动触发）**：在仓库 `Actions -> Build Aria2Extension -> Run workflow` 手动运行，输出商店直传格式的 `Aria2-Download-Chromium.zip` 与 `Aria2-Download-Firefox.zip`（`manifest.json` 位于 ZIP 根目录）及 `SHA256SUMS.txt`。
 - **本地构建**：需 Node.js >= 18（无需 `npm install`），执行 `node scripts/build.mjs`。
 
 ---
@@ -39,5 +39,5 @@ Built on a pure event-driven Manifest V3 background architecture with no third-p
 This extension functions strictly as a browser controller and requires a running local or remote `aria2c` instance with RPC enabled (default endpoint: `http://127.0.0.1:6800/jsonrpc`).
 
 ### Build & Release
-- **GitHub Actions (Manual Trigger Only)**: Trigger via `Actions -> Build Aria2 Download Extension -> Run workflow` to generate store-ready `Aria2-Download-Chromium.zip`, `Aria2-Download-Firefox.zip` (`manifest.json` at ZIP root), and `SHA256SUMS.txt`.
+- **GitHub Actions (Manual Trigger Only)**: Trigger via `Actions -> Build Aria2Extension -> Run workflow` to generate store-ready `Aria2-Download-Chromium.zip`, `Aria2-Download-Firefox.zip` (`manifest.json` at ZIP root), and `SHA256SUMS.txt`.
 - **Local Build**: Requires Node.js >= 18 (zero `npm install` needed); run `node scripts/build.mjs`.

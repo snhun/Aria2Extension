@@ -11,10 +11,53 @@ export const DEFAULT_CONFIG = {
   excludedDomains: 'localhost\n127.0.0.1'
 };
 
+const SUPPORTED_PROTOCOLS = new Set(['http:', 'https:', 'ftp:', 'magnet:']);
+
+export function isHttpUrl(url) {
+  return /^https?:\/\//i.test((url || '').trim());
+}
+
+export function parseSupportedUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return SUPPORTED_PROTOCOLS.has(parsed.protocol) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isSupportedDownloadUrl(url) {
+  return parseSupportedUrl(url) !== null;
+}
+
+export function isSocksProxy(raw) {
+  return /^socks/i.test((raw || '').trim());
+}
+
 export function normalizeProxy(raw) {
   const val = (raw || '').trim();
-  if (!val || ['none', 'direct'].includes(val.toLowerCase())) return '';
-  return val;
+  if (!val) return '';
+  const lower = val.toLowerCase();
+  return (lower === 'none' || lower === 'direct') ? '' : val;
+}
+
+export function clampPollInterval(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0
+    ? Math.max(500, Math.round(n))
+    : DEFAULT_CONFIG.pollIntervalMs;
+}
+
+export function applyStorageChanges(targetCfg, changes) {
+  for (const [k, { newValue }] of Object.entries(changes)) {
+    if (newValue !== undefined) {
+      targetCfg[k] = newValue;
+    } else if (Object.hasOwn(DEFAULT_CONFIG, k)) {
+      targetCfg[k] = DEFAULT_CONFIG[k];
+    } else {
+      delete targetCfg[k];
+    }
+  }
 }
 
 export async function getConfig() {

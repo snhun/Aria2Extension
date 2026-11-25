@@ -306,5 +306,8 @@
         "content": "$1"
       }
     }
+  },
+  "errUnsupportedUrl": {
+    "message": "不支持的链接协议，仅支持 HTTP、HTTPS、FTP 与磁力链接"
   }
 }

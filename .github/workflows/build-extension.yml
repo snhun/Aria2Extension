@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version (e.g. 1.0.0)'
-        required: false
+        description: 'Release version (e.g. 1.0.0)'
+        required: true
         type: string
         default: '1.0.0'
       create_release:
@@ -34,9 +34,9 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          CLEAN="$(echo "${INPUT_VERSION}" | xargs)"
-          CLEAN="${CLEAN#v}"
-          VERSION="${CLEAN:-$(node -p "require('./src/manifest.base.json').version")}"
+          CLEAN="${INPUT_VERSION#"${INPUT_VERSION%%[![:space:]]*}"}"
+          CLEAN="${CLEAN%"${CLEAN##*[![:space:]]}"}"
+          VERSION="${CLEAN#[vV]}"
           if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
             echo "::error::Invalid version format: ${VERSION}"
             exit 1
@@ -53,7 +53,7 @@ jobs:
           mkdir -p release
           (cd dist/Aria2-Download-Chromium && zip -qr "../../release/Aria2-Download-Chromium.zip" .)
           (cd dist/Aria2-Download-Firefox && zip -qr "../../release/Aria2-Download-Firefox.zip" .)
-          (cd release && sha256sum * > SHA256SUMS.txt)
+          (cd release && sha256sum *.zip > SHA256SUMS.txt)
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v6
@@ -68,21 +68,8 @@ jobs:
           VER: ${{ steps.ver.outputs.version }}
         run: |
           cat <<EOF > release-notes.md
-          ## Aria2 下载 / Aria2 Download v${VER}
+          Aria2 下载 / Aria2 Download v${VER} 正式发布。本版本提供适用于 Chrome / Edge 与 Firefox 的零依赖轻量级 Aria2 RPC 浏览器扩展，支持智能下载拦截与异常降级、右键快捷发送、全局与单任务实时代理切换、一键清理已完成任务以及按需申请的可选 Cookie 转发权限，界面自动适配系统深浅色模式及中英文语言环境。
 
-          ### 中文简介
-          - 轻量、无广告、零第三方前端依赖的 Aria2 RPC 浏览器扩展（Manifest V3），支持 Chrome / Edge 与 Firefox。
-          - 支持智能下载拦截与异常降级、右键发送、全局及单任务实时代理切换、一键清理已完成记录与可选 Cookie 转发权限。
-          - 自动适配系统深浅色主题及中/英文语言环境。
-
-          ### English Summary
-          - Lightweight, ad-free, zero-dependency Aria2 RPC extension (Manifest V3) for Chrome / Edge and Firefox.
-          - Supports smart download interception with fallback, context menu sending, global and real-time per-task proxy switching, one-click completed purge, and optional Cookie forwarding.
-          - Automatically adapts to system dark/light themes and English / Simplified Chinese UI.
-
-          ### 附件说明 / Assets
-          - \`Aria2-Download-Chromium.zip\`: Chrome / Edge 商店及本地加载包
-          - \`Aria2-Download-Firefox.zip\`: Firefox AMO 及本地加载包（含 \`data_collection_permissions\`）
-          - \`SHA256SUMS.txt\`: 产物校验文件
+          Aria2 Download v${VER} is now available. This lightweight, ad-free, zero-dependency Manifest V3 extension for Chrome / Edge and Firefox supports smart download interception with native fallback, context-menu sending, global and real-time per-task proxy switching, one-click completed task cleanup, and optional cookie forwarding, with automatic dark/light theme and English / Simplified Chinese localization.
           EOF
-          gh release create "v${VER}" release/* --title "v${VER}" --notes-file release-notes.md
+          gh release create "v${VER}" release/* --title "Aria2 下载 / Aria2 Download v${VER}" --notes-file release-notes.md

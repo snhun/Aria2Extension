@@ -306,5 +306,8 @@
         "content": "$1"
       }
     }
+  },
+  "errUnsupportedUrl": {
+    "message": "Unsupported link protocol. Only HTTP, HTTPS, FTP, and Magnet links are supported."
   }
 }

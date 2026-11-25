@@ -3,45 +3,12 @@
 <head>
   <meta charset="UTF-8">
   <title data-i18n="optionsPageTitle">Aria2 Download - Settings</title>
+  <link rel="stylesheet" href="theme.css">
   <style>
-    :root {
-      color-scheme: light dark;
-      --bg: #f8fafc;
-      --surface: #ffffff;
-      --surface-hover: #f1f5f9;
-      --border: #e2e8f0;
-      --text: #0f172a;
-      --muted: #64748b;
-      --accent: #2563eb;
-      --btn-primary-bg: #2563eb;
-      --btn-primary-hover: #1d4ed8;
-      --btn-primary-fg: #ffffff;
-      --ok: #16a34a;
-      --danger: #dc2626;
-    }
-    @media (prefers-color-scheme: dark) {
-      :root {
-        --bg: #0b1120;
-        --surface: #1e293b;
-        --surface-hover: #273549;
-        --border: #334155;
-        --text: #f1f5f9;
-        --muted: #94a3b8;
-        --accent: #38bdf8;
-        --btn-primary-bg: #38bdf8;
-        --btn-primary-hover: #7dd3fc;
-        --btn-primary-fg: #0b1120;
-        --ok: #4ade80;
-        --danger: #f87171;
-      }
-    }
-    * { box-sizing: border-box; }
     body {
-      margin: 0;
       padding: 32px 16px;
-      background: var(--bg);
-      color: var(--text);
-      font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.6;
     }
     .card {
       max-width: 560px;
@@ -63,17 +30,10 @@
     label { display: block; margin-top: 14px; font-weight: 600; font-size: 13px; }
     .hint { font-size: 12px; color: var(--muted); font-weight: 400; margin-top: 3px; }
     input[type="text"], input[type="password"], input[type="number"], textarea {
-      width: 100%;
       padding: 8px 10px;
       margin-top: 5px;
-      background: var(--bg);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      outline: none;
       font-size: 13px;
     }
-    input:focus, textarea:focus { border-color: var(--accent); }
     .row { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 13px; cursor: pointer; }
     .btns { display: flex; align-items: center; gap: 10px; margin-top: 22px; }
     button {
@@ -81,18 +41,14 @@
       background: var(--btn-primary-bg);
       color: var(--btn-primary-fg);
       border: 1px solid var(--btn-primary-bg);
-      border-radius: 6px;
-      cursor: pointer;
       font-size: 13px;
       font-weight: 600;
-      transition: background-color 0.15s, border-color 0.15s, color 0.15s;
     }
     button:hover:not(:disabled) {
       background: var(--btn-primary-hover);
       border-color: var(--btn-primary-hover);
       color: var(--btn-primary-fg);
     }
-    button:disabled { opacity: 0.6; cursor: not-allowed; }
     button.sec {
       background: transparent;
       color: var(--text);
@@ -128,7 +84,7 @@
     </label>
 
     <label><span data-i18n="optMinSize">Minimum Intercept File Size (MB)</span>
-      <input id="minSizeMB" type="number" min="0" />
+      <input id="minSizeMB" type="number" min="0" step="any" />
     </label>
 
     <label><span data-i18n="optPollInterval">Popup Refresh Interval (ms)</span>

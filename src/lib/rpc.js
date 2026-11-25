@@ -1,6 +1,6 @@
+import { isHttpUrl } from './ext.js';
 import { t } from './i18n.js';
 
-// 仅请求单任务卡片实际渲染所需字段，移除冗余的 uploadSpeed
 const TASK_KEYS = [
   'gid',
   'status',
@@ -34,70 +34,98 @@ export class Aria2RPC {
     this.secret = (secret || '').trim();
     this.timeoutMs = timeoutMs;
     this._reqSeq = 0;
+    this._dashCacheKey = '';
+    this._dashCalls = null;
   }
 
   _withToken(params = []) {
     return this.secret ? [`token:${this.secret}`, ...params] : params;
   }
 
-  async call(method, params = []) {
-    if (!/^https?:\/\//i.test(this.url)) {
+  async call(method, params = [], signal = null) {
+    if (!isHttpUrl(this.url)) {
       throw new RpcError(t('errInvalidRpcUrl'));
+    }
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
+
+    const onExternalAbort = () => controller.abort();
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     try {
       const payload = {
         jsonrpc: '2.0',
-        id: `${Date.now().toString(36)}-${++this._reqSeq}`,
+        id: String(++this._reqSeq),
         method,
         params: method === 'system.multicall' ? params : this._withToken(params)
       };
 
       const res = await fetch(this.url, {
         method: 'POST',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
         signal: controller.signal
       });
 
       if (!res.ok) {
-        let detail = `HTTP ${res.status}`;
+        let detail = res.status === 401 ? 'Unauthorized' : `HTTP ${res.status}`;
         try {
           const errJson = await res.json();
-          if (errJson?.error?.message) detail = errJson.error.message;
+          if (errJson?.error?.message) {
+            detail = errJson.error.message;
+          } else if (errJson?.error?.code !== undefined) {
+            detail = t('errCode', String(errJson.error.code));
+          }
         } catch {}
         throw new RpcError(formatRpcError(detail));
       }
 
       const json = await res.json();
+      if (!json || typeof json !== 'object') {
+        throw new RpcError(t('errBadRpcResponse'));
+      }
       if (json.error) {
         throw new RpcError(formatRpcError(json.error.message || t('errCode', String(json.error.code))));
       }
       return json.result;
     } catch (err) {
+      if (err?.name === 'AbortError' && !timedOut && signal?.aborted) {
+        throw err;
+      }
       throw err?.isFormatted ? err : new RpcError(formatRpcError(err));
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onExternalAbort);
     }
   }
 
-  getVersion() {
-    return this.call('aria2.getVersion', []);
+  getVersion(signal = null) {
+    return this.call('aria2.getVersion', [], signal);
   }
 
-  async fetchDashboard(maxWaiting = 20, maxStopped = 30) {
-    const calls = [
-      { methodName: 'aria2.getGlobalStat', params: this._withToken([]) },
-      { methodName: 'aria2.tellActive', params: this._withToken([TASK_KEYS]) },
-      { methodName: 'aria2.tellWaiting', params: this._withToken([0, maxWaiting, TASK_KEYS]) },
-      { methodName: 'aria2.tellStopped', params: this._withToken([0, maxStopped, TASK_KEYS]) }
-    ];
-    const results = await this.call('system.multicall', [calls]);
+  async fetchDashboard(maxWaiting = 20, maxStopped = 30, signal = null) {
+    const cacheKey = `${maxWaiting}:${maxStopped}`;
+    if (this._dashCacheKey !== cacheKey || !this._dashCalls) {
+      this._dashCacheKey = cacheKey;
+      this._dashCalls = [
+        { methodName: 'aria2.getGlobalStat', params: this._withToken([]) },
+        { methodName: 'aria2.tellActive', params: this._withToken([TASK_KEYS]) },
+        { methodName: 'aria2.tellWaiting', params: this._withToken([0, maxWaiting, TASK_KEYS]) },
+        { methodName: 'aria2.tellStopped', params: this._withToken([0, maxStopped, TASK_KEYS]) }
+      ];
+    }
+    const results = await this.call('system.multicall', [this._dashCalls], signal);
 
-    if (!Array.isArray(results)) {
+    if (!Array.isArray(results) || results.length < 4) {
       throw new RpcError(t('errBadRpcResponse'));
     }
 
@@ -119,9 +147,10 @@ export class Aria2RPC {
     return this.call('aria2.addUri', [Array.isArray(uris) ? uris : [uris], options]);
   }
 
-  getOption(gid) { return this.call('aria2.getOption', [gid]); }
+  getOption(gid, signal = null) { return this.call('aria2.getOption', [gid], signal); }
   changeOption(gid, options) { return this.call('aria2.changeOption', [gid, options]); }
   pause(gid) { return this.call('aria2.pause', [gid]); }
+  forcePause(gid) { return this.call('aria2.forcePause', [gid]); }
   unpause(gid) { return this.call('aria2.unpause', [gid]); }
   remove(gid) { return this.call('aria2.forceRemove', [gid]); }
   removeResult(gid) { return this.call('aria2.removeDownloadResult', [gid]); }
