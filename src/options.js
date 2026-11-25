@@ -1,4 +1,4 @@
-import { ext, getConfig, saveConfig } from './lib/ext.js';
+import { ext, getConfig, saveConfig, normalizeProxy } from './lib/ext.js';
 import { t, applyI18n } from './lib/i18n.js';
 import { Aria2RPC } from './lib/rpc.js';
 
@@ -14,10 +14,14 @@ function setMsg(text, isErr = false) {
 document.addEventListener('DOMContentLoaded', async () => {
   applyI18n();
   const cfg = await getConfig();
-  fields.forEach(k => { document.getElementById(k).value = cfg[k] ?? ''; });
-  checks.forEach(k => { document.getElementById(k).checked = Boolean(cfg[k]); });
+  const els = Object.fromEntries(
+    [...fields, ...checks].map(k => [k, document.getElementById(k)])
+  );
 
-  const cookieCheck = document.getElementById('forwardCookies');
+  fields.forEach(k => { els[k].value = cfg[k] ?? ''; });
+  checks.forEach(k => { els[k].checked = Boolean(cfg[k]); });
+
+  const cookieCheck = els.forwardCookies;
   if (cookieCheck.checked && ext.permissions?.contains) {
     try {
       const hasPerm = await ext.permissions.contains({ permissions: ['cookies'] });
@@ -44,8 +48,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   saveBtn.onclick = async () => {
     const next = {};
-    fields.forEach(k => { next[k] = document.getElementById(k).value.trim(); });
-    checks.forEach(k => { next[k] = document.getElementById(k).checked; });
+    fields.forEach(k => { next[k] = els[k].value.trim(); });
+    checks.forEach(k => { next[k] = els[k].checked; });
 
     if (!/^https?:\/\//i.test(next.rpcUrl)) {
       return setMsg(t('optSaveInvalidUrl'), true);
@@ -53,6 +57,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (/^socks/i.test(next.globalProxy)) {
       return setMsg(t('errSocksProxyUnsupported'), true);
     }
+    next.globalProxy = normalizeProxy(next.globalProxy);
+    els.globalProxy.value = next.globalProxy;
 
     if (!next.forwardCookies && ext.permissions?.remove) {
       try {
@@ -62,20 +68,18 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     next.minSizeMB = Math.max(0, Number(next.minSizeMB) || 0);
     next.pollIntervalMs = Math.max(500, Number(next.pollIntervalMs) || 1500);
-    document.getElementById('minSizeMB').value = next.minSizeMB;
-    document.getElementById('pollIntervalMs').value = next.pollIntervalMs;
+    els.minSizeMB.value = next.minSizeMB;
+    els.pollIntervalMs.value = next.pollIntervalMs;
 
     await saveConfig(next);
     setMsg(t('optSaved'));
   };
 
   testBtn.onclick = async () => {
-    const url = document.getElementById('rpcUrl').value.trim();
-    const secret = document.getElementById('rpcSecret').value.trim();
     testBtn.disabled = true;
     setMsg(t('optTesting'));
     try {
-      const rpc = new Aria2RPC(url, secret);
+      const rpc = new Aria2RPC(els.rpcUrl.value.trim(), els.rpcSecret.value.trim());
       const ver = await rpc.getVersion();
       setMsg(t('optTestOk', ver.version));
     } catch (err) {

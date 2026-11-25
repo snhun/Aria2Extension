@@ -1,4 +1,4 @@
-import { ext, getConfig } from './lib/ext.js';
+import { ext, getConfig, normalizeProxy } from './lib/ext.js';
 import { t, applyI18n } from './lib/i18n.js';
 import { Aria2RPC } from './lib/rpc.js';
 
@@ -21,8 +21,7 @@ let toastTimer = null;
 let isPolling = false;
 let needImmediateRefresh = false;
 let editingTask = null;
-
-// 缓存高频访问的 DOM 节点，避免轮询周期重复查询
+let lastMessageKey = '';
 let dom = null;
 
 function showToast(msg, isErr = false) {
@@ -70,7 +69,6 @@ async function openProxyModal(ref) {
 
   try {
     const opts = await rpc.getOption(targetGid);
-    // 防止用户快速切换弹窗时旧请求覆盖新任务的输入框
     if (editingTask?.gid !== targetGid) return;
     dom.proxyInput.value = opts?.['all-proxy'] || '';
     dom.proxyInput.placeholder = t('proxyDlgPlaceholder');
@@ -85,11 +83,13 @@ async function openProxyModal(ref) {
 function createTaskNode(gid) {
   const card = document.createElement('div');
   card.className = 'task';
+  card.dataset.gid = gid;
 
   const head = document.createElement('div');
   head.className = 'task-head';
   const nameEl = document.createElement('span');
   nameEl.className = 'name';
+  nameEl.dataset.act = 'proxy';
   const badgeEl = document.createElement('span');
   badgeEl.className = 'badge';
   head.append(nameEl, badgeEl);
@@ -110,47 +110,16 @@ function createTaskNode(gid) {
   actions.className = 'actions';
 
   const toggleBtn = document.createElement('button');
+  toggleBtn.dataset.act = 'toggle';
   const delBtn = document.createElement('button');
   delBtn.className = 'danger';
+  delBtn.dataset.act = 'delete';
   delBtn.textContent = t('btnDelete');
 
   actions.append(toggleBtn, delBtn);
   card.append(head, meta, bar, actions);
 
-  const ref = { gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, delBtn, status: '' };
-
-  nameEl.onclick = () => openProxyModal(ref);
-
-  toggleBtn.onclick = async () => {
-    toggleBtn.disabled = true;
-    try {
-      if (ref.status === 'active') await rpc.pause(gid);
-      else await rpc.unpause(gid);
-      triggerRefresh();
-    } catch (e) {
-      showToast(t('toastActionFailed', e.message), true);
-    } finally {
-      toggleBtn.disabled = false;
-    }
-  };
-
-  delBtn.onclick = async () => {
-    delBtn.disabled = true;
-    try {
-      if (['complete', 'error', 'removed'].includes(ref.status)) {
-        await rpc.removeResult(gid);
-      } else {
-        await rpc.remove(gid);
-        await rpc.removeResult(gid).catch(() => {});
-      }
-      triggerRefresh();
-    } catch (e) {
-      showToast(t('toastDeleteFailed', e.message), true);
-      delBtn.disabled = false;
-    }
-  };
-
-  return ref;
+  return { gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, delBtn, status: '' };
 }
 
 function updateTaskNode(ref, task) {
@@ -197,11 +166,20 @@ function updateTaskNode(ref, task) {
 }
 
 function showMessageState(text, isErr = false) {
+  const key = `${isErr ? 1 : 0}:${text}`;
+  if (lastMessageKey === key && taskNodes.size === 0) return;
+  lastMessageKey = key;
   taskNodes.clear();
   const box = document.createElement('div');
   box.className = isErr ? 'empty err' : 'empty';
   box.textContent = text;
   dom.list.replaceChildren(box);
+}
+
+function setStatText(text, isOffline = false) {
+  const cls = isOffline ? 'stats offline' : 'stats';
+  if (dom.stat.className !== cls) dom.stat.className = cls;
+  if (dom.stat.textContent !== text) dom.stat.textContent = text;
 }
 
 function scheduleNext() {
@@ -228,12 +206,11 @@ async function refreshOnce() {
 
   try {
     const { stat, active, waiting, stopped } = await rpc.fetchDashboard();
-    dom.stat.className = 'stats';
-    dom.stat.textContent = t('popupGlobalStat', [
+    setStatText(t('popupGlobalStat', [
       formatBytes(stat.downloadSpeed),
       formatBytes(stat.uploadSpeed),
       String(stat.numActive || 0)
-    ]);
+    ]), false);
 
     const all = [...active, ...waiting, ...stopped];
     if (!all.length) {
@@ -241,7 +218,8 @@ async function refreshOnce() {
       return;
     }
 
-    if (dom.list.firstElementChild?.classList.contains('empty')) {
+    if (lastMessageKey) {
+      lastMessageKey = '';
       dom.list.replaceChildren();
     }
 
@@ -266,8 +244,7 @@ async function refreshOnce() {
       }
     });
   } catch (err) {
-    dom.stat.className = 'stats offline';
-    dom.stat.textContent = t('popupDisconnected');
+    setStatText(t('popupDisconnected'), true);
     showMessageState(t('popupRpcFailed', err.message), true);
   } finally {
     isPolling = false;
@@ -301,6 +278,43 @@ document.addEventListener('DOMContentLoaded', async () => {
   currentCfg = await getConfig();
   rpc = new Aria2RPC(currentCfg.rpcUrl, currentCfg.rpcSecret);
 
+  // 单一事件委托处理全部任务卡片交互，消除每张卡片的闭包与监听器分配
+  dom.list.addEventListener('click', async (e) => {
+    const target = e.target.closest('[data-act]');
+    if (!target || target.disabled) return;
+    const card = target.closest('.task');
+    const ref = card ? taskNodes.get(card.dataset.gid) : null;
+    if (!ref) return;
+
+    const act = target.dataset.act;
+    if (act === 'proxy') {
+      openProxyModal(ref);
+      return;
+    }
+
+    target.disabled = true;
+    try {
+      if (act === 'toggle') {
+        if (ref.status === 'active') await rpc.pause(ref.gid);
+        else await rpc.unpause(ref.gid);
+        triggerRefresh();
+      } else if (act === 'delete') {
+        if (['complete', 'error', 'removed'].includes(ref.status)) {
+          await rpc.removeResult(ref.gid);
+        } else {
+          await rpc.remove(ref.gid);
+          await rpc.removeResult(ref.gid).catch(() => {});
+        }
+        triggerRefresh();
+      }
+    } catch (err) {
+      showToast(t(act === 'delete' ? 'toastDeleteFailed' : 'toastActionFailed', err.message), true);
+      if (act === 'delete') target.disabled = false;
+    } finally {
+      if (act === 'toggle') target.disabled = false;
+    }
+  });
+
   dom.openOptions.onclick = () => ext.runtime.openOptionsPage();
 
   dom.purgeBtn.onclick = async () => {
@@ -322,9 +336,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     dom.addBtn.disabled = true;
 
     const options = {};
-    if (currentCfg.globalProxy?.trim()) {
-      options['all-proxy'] = currentCfg.globalProxy.trim();
-    }
+    const globalProxy = normalizeProxy(currentCfg.globalProxy);
+    if (globalProxy) options['all-proxy'] = globalProxy;
 
     try {
       await rpc.addUri(url, options);
@@ -362,13 +375,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     dom.proxyErr.style.display = 'none';
 
     const { gid, status } = editingTask;
-    const proxyVal = ['none', 'direct'].includes(rawProxy.toLowerCase()) ? '' : rawProxy;
+    const liveStatus = taskNodes.get(gid)?.status || status;
+    const proxyVal = normalizeProxy(rawProxy);
     editingTask = null;
     dom.proxyDlg.close();
 
     try {
       await rpc.changeOption(gid, { 'all-proxy': proxyVal });
-      if (status === 'active') {
+      if (liveStatus === 'active') {
         await rpc.pause(gid).catch(() => {});
         await new Promise(r => setTimeout(r, 150));
         await rpc.unpause(gid).catch(() => {});

@@ -1,18 +1,18 @@
-name: Build Aria2 Download Extension
+name: Build Aria2 Download
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Build version (leave blank to use src/manifest.base.json)'
+        description: 'Version (e.g. 1.0.0)'
         required: false
         type: string
-        default: ''
+        default: '1.0.0'
       create_release:
-        description: 'Publish GitHub Release (creates tag v<version>)'
+        description: 'Create GitHub Release'
         required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -21,7 +21,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v5
 
       - name: Setup Node.js
@@ -34,36 +34,35 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          CLEAN_INPUT="${INPUT_VERSION#v}"
-          if [[ -n "${CLEAN_INPUT}" ]]; then
-            VERSION="${CLEAN_INPUT}"
-          else
-            VERSION="$(node -p "require('./src/manifest.base.json').version")"
+          CLEAN="$(echo "${INPUT_VERSION}" | xargs)"
+          CLEAN="${CLEAN#v}"
+          VERSION="${CLEAN:-$(node -p "require('./src/manifest.base.json').version")}"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Invalid version format: ${VERSION}"
+            exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Build Chromium & Firefox targets
+      - name: Build
         env:
           BUILD_VERSION: ${{ steps.ver.outputs.version }}
         run: node scripts/build.mjs
 
-      - name: Package store-ready extension archives
+      - name: Package
         run: |
           mkdir -p release
           (cd dist/Aria2-Download-Chromium && zip -qr "../../release/Aria2-Download-Chromium.zip" .)
           (cd dist/Aria2-Download-Firefox && zip -qr "../../release/Aria2-Download-Firefox.zip" .)
           (cd release && sha256sum * > SHA256SUMS.txt)
 
-      - name: Upload workflow artifacts
+      - name: Upload artifacts
         uses: actions/upload-artifact@v6
         with:
           name: Aria2-Download-v${{ steps.ver.outputs.version }}
           path: release/*
 
-      - name: Create GitHub Release (optional manual toggle)
+      - name: Publish release
         if: ${{ inputs.create_release == true }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="v${{ steps.ver.outputs.version }}"
-          gh release create "${TAG}" release/* --generate-notes
+        run: gh release create "v${{ steps.ver.outputs.version }}" release/* --generate-notes

@@ -1,12 +1,12 @@
 import { t } from './i18n.js';
 
+// 仅请求单任务卡片实际渲染所需字段，移除冗余的 uploadSpeed
 const TASK_KEYS = [
   'gid',
   'status',
   'totalLength',
   'completedLength',
   'downloadSpeed',
-  'uploadSpeed',
   'files',
   'bittorrent'
 ];
@@ -20,15 +20,16 @@ class RpcError extends Error {
 
 function formatRpcError(err) {
   if (err?.isFormatted) return err.message;
-  const msg = typeof err === 'string' ? err : (err?.message || t('errUnknown'));
   if (err?.name === 'AbortError') return t('errTimeout');
+  if (err instanceof SyntaxError) return t('errBadRpcResponse');
+  const msg = typeof err === 'string' ? err : (err?.message || t('errUnknown'));
   if (/failed to fetch|networkerror|load failed/i.test(msg)) return t('errNetwork');
   if (/unauthorized/i.test(msg)) return t('errUnauthorized');
   return msg;
 }
 
 export class Aria2RPC {
-  constructor(url, secret = '', timeoutMs = 4000) {
+  constructor(url, secret = '', timeoutMs = 3500) {
     this.url = (url || '').trim();
     this.secret = (secret || '').trim();
     this.timeoutMs = timeoutMs;

@@ -1,12 +1,12 @@
-import { ext, getConfig } from './lib/ext.js';
+import { ext, getConfig, normalizeProxy } from './lib/ext.js';
 import { t } from './lib/i18n.js';
 import { Aria2RPC } from './lib/rpc.js';
 
 let cachedCfg = null;
 let cfgPromise = null;
+let cachedRpc = null;
 let excludedList = [];
 
-// 惰性过期去重表（替代 15 秒 setTimeout，避免阻止 MV3 Service Worker 快速休眠）
 const handledIds = new Map();
 const HANDLED_TTL_MS = 15000;
 
@@ -50,14 +50,27 @@ function ensureConfig() {
   return cfgPromise;
 }
 
+function getRpcClient(cfg) {
+  if (!cachedRpc || cachedRpc.url !== (cfg.rpcUrl || '').trim() || cachedRpc.secret !== (cfg.rpcSecret || '').trim()) {
+    cachedRpc = new Aria2RPC(cfg.rpcUrl, cfg.rpcSecret);
+  }
+  return cachedRpc;
+}
+
 ext.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (!cachedCfg) return;
+  if (!cachedCfg) {
+    cfgPromise = null;
+    return;
+  }
   for (const [k, { newValue }] of Object.entries(changes)) {
     cachedCfg[k] = newValue;
   }
   if (changes.excludedDomains) {
     excludedList = parseExcluded(cachedCfg.excludedDomains);
+  }
+  if (changes.rpcUrl || changes.rpcSecret) {
+    cachedRpc = null;
   }
 });
 
@@ -118,14 +131,12 @@ function notify(title, message) {
 
 async function dispatchToAria2(url, { filename = '', referer = '' } = {}) {
   const cfg = await ensureConfig();
-  const rpc = new Aria2RPC(cfg.rpcUrl, cfg.rpcSecret);
+  const rpc = getRpcClient(cfg);
   const options = {};
   if (filename) options.out = filename;
 
-  const globalProxy = (cfg.globalProxy || '').trim();
-  if (globalProxy && !['none', 'direct'].includes(globalProxy.toLowerCase())) {
-    options['all-proxy'] = globalProxy;
-  }
+  const globalProxy = normalizeProxy(cfg.globalProxy);
+  if (globalProxy) options['all-proxy'] = globalProxy;
 
   const headers = await buildHeaders(url, referer, cfg.forwardCookies);
   if (headers.length) options.header = headers;
@@ -148,24 +159,30 @@ function extractFilename(pathStr) {
   return pathStr.split(/[\\/]/).pop() || '';
 }
 
-async function interceptDownload(item, suggestedName = '') {
+function shouldInterceptSync(item, cfg) {
+  if (!item || !cfg?.interceptEnabled || isHandled(item.id)) return false;
+  if (item.state && item.state !== 'in_progress') return false;
+  const targetUrl = item.finalUrl || item.url;
+  if (!targetUrl || isExcludedUrl(targetUrl)) return false;
+  const minBytes = (Number(cfg.minSizeMB) || 0) * 1024 * 1024;
+  return !(item.fileSize > 0 && item.fileSize < minBytes);
+}
+
+async function interceptDownload(item, suggestedName = '', holdSuggest = false) {
   if (!item || isHandled(item.id)) return;
   if (item.state && item.state !== 'in_progress') return;
 
   const cfg = await ensureConfig();
-  if (!cfg.interceptEnabled) return;
-
-  const targetUrl = item.finalUrl || item.url;
-  if (!targetUrl || isExcludedUrl(targetUrl)) return;
-
-  const minBytes = (Number(cfg.minSizeMB) || 0) * 1024 * 1024;
-  if (item.fileSize > 0 && item.fileSize < minBytes) return;
+  if (!shouldInterceptSync(item, cfg)) return;
 
   markHandled(item.id);
+  const targetUrl = item.finalUrl || item.url;
 
-  try {
-    await ext.downloads.pause(item.id);
-  } catch {}
+  if (!holdSuggest) {
+    try {
+      await ext.downloads.pause(item.id);
+    } catch {}
+  }
 
   try {
     const filename = extractFilename(suggestedName || item.filename);
@@ -176,20 +193,28 @@ async function interceptDownload(item, suggestedName = '') {
     await ext.downloads.cancel(item.id).catch(() => {});
     await ext.downloads.erase({ id: item.id }).catch(() => {});
   } catch (err) {
-    await ext.downloads.resume(item.id).catch(() => {});
+    if (!holdSuggest) {
+      await ext.downloads.resume(item.id).catch(() => {});
+    }
     notify(t('notifyFallbackTitle'), t('notifyFallbackBody', err.message));
   }
 }
 
+// Chromium：利用 return true 暂挂 suggest() 直至 RPC 确认并取消原生下载，
+// 有效阻断“另存为”对话框与下载气泡闪现；不满足拦截条件时同步放行零延迟。
 if (ext.downloads.onDeterminingFilename) {
   ext.downloads.onDeterminingFilename.addListener((item, suggest) => {
-    if (!cachedCfg || cachedCfg.interceptEnabled) {
-      interceptDownload(item, item.filename);
+    if (cachedCfg && !shouldInterceptSync(item, cachedCfg)) {
+      suggest();
+      return;
     }
-    suggest();
+    interceptDownload(item, item.filename, true).finally(() => {
+      try { suggest(); } catch {}
+    });
+    return true;
   });
 } else {
   ext.downloads.onCreated.addListener((item) => {
-    interceptDownload(item);
+    interceptDownload(item, '', false);
   });
 }

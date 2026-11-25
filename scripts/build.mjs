@@ -5,10 +5,13 @@ const ROOT = process.cwd();
 const SRC_DIR = path.join(ROOT, 'src');
 const DIST_DIR = path.join(ROOT, 'dist');
 
-const rawVersion = (process.env.BUILD_VERSION || '').replace(/^v/, '').trim();
+const rawVersion = (process.env.BUILD_VERSION || '').replace(/^v/i, '').trim();
 const baseManifest = JSON.parse(fs.readFileSync(path.join(SRC_DIR, 'manifest.base.json'), 'utf8'));
 
-if (rawVersion && /^\d+\.\d+\.\d+(\.\d+)?$/.test(rawVersion)) {
+if (rawVersion) {
+  if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(rawVersion)) {
+    throw new Error(`Invalid BUILD_VERSION: ${rawVersion}`);
+  }
   baseManifest.version = rawVersion;
 }
 
