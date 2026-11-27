@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 1.0.0)'
+        description: '版本号，如 1.0.0'
         required: true
         type: string
         default: '1.0.0'
       create_release:
-        description: 'Create GitHub Release'
+        description: '同时创建 GitHub Release'
         required: false
         type: boolean
         default: true
@@ -72,12 +72,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VER: ${{ steps.ver.outputs.version }}
         run: |
-          printf '%s\n\n%s\n' \
-            "Aria2 下载 / Aria2 Download v${VER} 正式发布。本版本提供适用于 Chrome / Edge 与 Firefox 的零依赖轻量级 Aria2 RPC 浏览器扩展，支持智能下载拦截与异常降级、右键快捷发送、全局与单任务实时代理切换、一键清理已完成任务以及按需申请的可选 Cookie 转发权限，界面自动适配系统深浅色模式及中英文语言环境。" \
-            "Aria2 Download v${VER} is now available. This lightweight, ad-free, zero-dependency Manifest V3 extension for Chrome / Edge and Firefox supports smart download interception with native fallback, context-menu sending, global and real-time per-task proxy switching, one-click completed task cleanup, and optional cookie forwarding, with automatic dark/light theme and English / Simplified Chinese localization." \
-            > release-notes.md
           if gh release view "v${VER}" >/dev/null 2>&1; then
             echo "::error::Release v${VER} already exists."
             exit 1
           fi
+          cat > release-notes.md <<EOF
+          ## Aria2 下载 v${VER}
+
+          轻量、无广告、零依赖的浏览器扩展，用于连接并管理本地或远程 Aria2 RPC 下载服务，支持 Chrome / Edge 与 Firefox。
+
+          **核心特性**
+
+          - 智能下载拦截，RPC 不可达时自动降级回浏览器下载
+          - 右键快捷发送链接至 Aria2
+          - 全局代理与单任务实时代理切换
+          - 任务暂停 / 继续 / 删除，一键清理已完成记录
+          - 可选 Cookie 转发，按需授权，默认关闭
+
+          **使用前提**
+
+          本机或远程需已运行开启 RPC 的 aria2c（默认 http://127.0.0.1:6800/jsonrpc）。详细说明见仓库 README。
+          EOF
           gh release create "v${VER}" release/* --title "Aria2 下载 / Aria2 Download v${VER}" --notes-file release-notes.md

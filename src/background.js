@@ -257,10 +257,17 @@ async function handleApplyTaskProxy({ gid, proxy, needReconnect }) {
 
   let resumed = true;
   if (needReconnect) {
-    // aria2 may already have queued the pause itself (active groups get
-    // pause-requested when options are applied), so resume unconditionally.
-    await rpc.forcePause(gid).catch(() => {});
-    resumed = await resumeAfterPause(rpc, gid);
+    // The popup decides `needReconnect` from its last poll, which may be stale:
+    // the task might have paused, completed or been removed meanwhile. Confirm
+    // with aria2 so we never resume a deliberately paused task (and never
+    // report a bogus "could not resume" for a task that simply finished).
+    const live = await rpc.getStatus(gid).catch(() => null);
+    if (live?.status === 'active') {
+      // aria2 may already have queued the pause itself (active groups get
+      // pause-requested when options are applied), so resume unconditionally.
+      await rpc.forcePause(gid).catch(() => {});
+      resumed = await resumeAfterPause(rpc, gid);
+    }
   }
   return { proxy: check.value, resumed };
 }
@@ -303,8 +310,11 @@ function shouldInterceptSync(item, parsedUrl, cfg) {
   // cfg comes from normalizeConfig(), so minSizeMB is already a clamped number.
   const minBytes = cfg.minSizeMB * 1024 * 1024;
   if (minBytes <= 0) return true;
-  const size = item.fileSize > 0 ? item.fileSize : (item.totalBytes > 0 ? item.totalBytes : -1);
-  return !(size > 0 && size < minBytes);
+  // `totalBytes` is how much was *received*, not the file size, so it must not
+  // be used as a fallback here: an unknown size always intercepts.
+  const fileSize = Number(item.fileSize);
+  const known = Number.isFinite(fileSize) && fileSize > 0;
+  return !(known && fileSize < minBytes);
 }
 
 async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecked = false) {

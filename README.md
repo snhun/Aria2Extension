@@ -1,10 +1,14 @@
 # Aria2 下载 / Aria2 Download
 
+> 轻量、无广告、零依赖的浏览器扩展，用于连接并管理本地或远程 Aria2 RPC 下载服务，支持 Chrome / Edge 与 Firefox。
+>
+> A lightweight, ad-free, zero-dependency browser extension for managing local or remote Aria2 RPC download services, on Chrome / Edge and Firefox.
+
 ## 中文简介
 
 **Aria2 下载**是一款轻量、无广告、零第三方前端框架依赖的浏览器扩展，支持 **Chrome / Edge（Chromium MV3）** 与 **Firefox（MV3）**，用于连接并管理本地或远程 Aria2 RPC 下载服务。
 
-扩展采用纯事件驱动后台架构，不向网页注入任何内容脚本（Content Script），闲置期后台资源占用极低；任务弹窗基于增量 DOM 更新、页面可见性感知与 `system.multicall` 合并轮询构建，界面自动跟随系统/浏览器深浅色模式及语言（简体中文 / English）切换。
+纯事件驱动后台架构，不注入任何内容脚本，闲置期几乎不占资源；弹窗采用增量 DOM 更新、页面可见性感知与 `system.multicall` 合并轮询，界面自动跟随深浅色模式与中英文语言。
 
 ### 核心特性
 - **智能下载拦截与降级保护**：Chromium 内核下通过 `onDeterminingFilename` 精准保留服务器返回的文件名；若 Aria2 RPC 不可达则自动恢复浏览器原生下载，支持最小拦截体积与排除域名配置。
@@ -20,13 +24,16 @@
 - **GitHub Actions（纯手动触发）**：在仓库 `Actions -> Build Aria2Extension -> Run workflow` 手动运行，输出商店直传格式的 `Aria2-Download-Chromium.zip` 与 `Aria2-Download-Firefox.zip`（`manifest.json` 位于 ZIP 根目录）及 `SHA256SUMS.txt`。
 - **本地构建**：需 Node.js >= 18（无需 `npm install`），执行 `node scripts/build.mjs`。
 
+### 许可证
+本项目基于 MIT 许可证开源，详见 [LICENSE](LICENSE)。
+
 ---
 
 ## English Introduction
 
 **Aria2 Download** is a lightweight, ad-free, zero-dependency browser extension supporting **Chrome / Edge (Chromium MV3)** and **Firefox (MV3)** to connect and manage local or remote Aria2 RPC download services.
 
-Built on a pure event-driven Manifest V3 background architecture with no third-party frontend frameworks and no content scripts injected into web pages, it maintains minimal resource usage when idle. The popup uses incremental DOM updates, visibility-aware polling, and batched `system.multicall` RPC requests, while automatically adapting to system/browser dark or light themes and UI language (**English** / **Simplified Chinese**).
+A pure event-driven Manifest V3 background, no content scripts and no third-party framework, so it costs almost nothing when idle. The popup uses incremental DOM updates, visibility-aware polling and batched `system.multicall` requests, and follows the system light/dark theme and UI language.
 
 ### Key Features
 - **Smart Download Interception with Fallback**: Uses `onDeterminingFilename` on Chromium browsers to preserve accurate server-provided filenames; automatically resumes native browser downloads if Aria2 RPC is unreachable. Supports minimum file size thresholds and domain exclusions.
@@ -41,3 +48,6 @@ This extension functions strictly as a browser controller and requires a running
 ### Build & Release
 - **GitHub Actions (Manual Trigger Only)**: Trigger via `Actions -> Build Aria2Extension -> Run workflow` to generate store-ready `Aria2-Download-Chromium.zip`, `Aria2-Download-Firefox.zip` (`manifest.json` at ZIP root), and `SHA256SUMS.txt`.
 - **Local Build**: Requires Node.js >= 18 (zero `npm install` needed); run `node scripts/build.mjs`.
+
+### License
+Released under the [MIT License](LICENSE).

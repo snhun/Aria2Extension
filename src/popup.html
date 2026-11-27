@@ -32,6 +32,7 @@
       color: var(--accent);
       font-weight: 600;
       font-size: 12px;
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -125,6 +126,10 @@
       margin-bottom: 5px;
     }
     .name {
+      /* flex item: without min-width:0 the ellipsis never kicks in and a long
+         unbreakable filename pushes the badge out of the card. */
+      flex: 1 1 auto;
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;

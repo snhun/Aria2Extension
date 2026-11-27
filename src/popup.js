@@ -69,8 +69,14 @@ function showToast(msg, isErr = false) {
   toastTimer = setTimeout(() => { dom.toast.style.display = 'none'; }, 2800);
 }
 
+/** Aria2 sends numbers as strings; anything unexpected becomes an empty string. */
+function text(value) {
+  return typeof value === 'string' ? value : '';
+}
+
 function formatBytes(bytes) {
-  const n = Math.max(0, Number(bytes) || 0);
+  const raw = Number(bytes);
+  const n = Number.isFinite(raw) && raw > 0 ? raw : 0;
   if (n < 1024) return `${Math.round(n)} B`;
   let v = n / 1024;
   let i = 0;
@@ -91,12 +97,14 @@ function magnetDisplayName(uri) {
 }
 
 function getTaskName(task) {
-  const btName = task.bittorrent?.info?.name?.trim();
+  // Every field below comes from the RPC peer, so never trust its type: an
+  // unexpected shape must degrade the label, not blow up the whole list.
+  const btName = text(task.bittorrent?.info?.name).trim();
   if (btName) return btName;
 
   const file = task.files?.[0];
-  const filePath = file?.path || '';
-  const rawUri = file?.uris?.[0]?.uri || '';
+  const filePath = text(file?.path);
+  const rawUri = text(file?.uris?.[0]?.uri);
 
   // aria2 reports a placeholder path ("[METADATA]<infohash>") while it is still
   // fetching torrent metadata; fall through to the magnet display name.
@@ -122,7 +130,7 @@ function getTaskName(task) {
 /** Cheap fingerprint of every task field `getTaskName` depends on. */
 function taskNameSignature(task) {
   const file = task.files?.[0];
-  return `${task.bittorrent?.info?.name || ''}\u0000${file?.path || ''}\u0000${file?.uris?.[0]?.uri || ''}`;
+  return `${text(task.bittorrent?.info?.name)}\u0000${text(file?.path)}\u0000${text(file?.uris?.[0]?.uri)}`;
 }
 
 function abortModalFetch() {
@@ -240,10 +248,11 @@ function updateTaskNode(ref, task) {
   const nameSig = taskNameSignature(task);
   const name = nameSig === ref.nameSig ? ref.name : getTaskName(task);
   ref.nameSig = nameSig;
-  const isEditable = EDITABLE_STATUSES.has(task.status);
+  const status = text(task.status);
+  const isEditable = EDITABLE_STATUSES.has(status);
   const nameChanged = ref.name !== name;
   const editableChanged = ref.isEditable !== isEditable;
-  const statusChanged = ref.status !== task.status;
+  const statusChanged = ref.status !== status;
 
   if (nameChanged) {
     ref.name = name;
@@ -267,15 +276,15 @@ function updateTaskNode(ref, task) {
   }
 
   if (statusChanged) {
-    ref.status = task.status;
-    ref.badgeEl.className = `badge ${task.status}`;
-    ref.badgeEl.textContent = labels.statusText[task.status] || task.status;
-    ref.fillEl.className = `fill ${task.status}`;
+    ref.status = status;
+    ref.badgeEl.className = `badge ${status}`;
+    ref.badgeEl.textContent = labels.statusText[status] || status;
+    ref.fillEl.className = `fill ${status}`;
 
-    if (task.status === 'active' || task.status === 'waiting') {
+    if (status === 'active' || status === 'waiting') {
       ref.toggleBtn.style.display = '';
       ref.toggleBtn.textContent = labels.btnPause;
-    } else if (task.status === 'paused') {
+    } else if (status === 'paused') {
       ref.toggleBtn.style.display = '';
       ref.toggleBtn.textContent = labels.btnResume;
     } else {
@@ -288,11 +297,13 @@ function updateTaskNode(ref, task) {
   if (statusChanged || ref.rawTotal !== rawTotal || ref.rawDone !== rawDone) {
     ref.rawTotal = rawTotal;
     ref.rawDone = rawDone;
-    const total = Number(rawTotal) || 0;
-    const done = Number(rawDone) || 0;
+    const totalNum = Number(rawTotal);
+    const doneNum = Number(rawDone);
+    const total = Number.isFinite(totalNum) && totalNum > 0 ? totalNum : 0;
+    const done = Number.isFinite(doneNum) && doneNum > 0 ? doneNum : 0;
     const pct = total > 0
       ? Math.max(0, Math.min(100, (done / total) * 100))
-      : (task.status === 'complete' ? 100 : 0);
+      : (status === 'complete' ? 100 : 0);
     const pctStr = pct.toFixed(1);
 
     const sizeText = total > 0
@@ -310,7 +321,7 @@ function updateTaskNode(ref, task) {
     }
   }
 
-  const rawSpeed = task.status === 'active' ? String(task.downloadSpeed ?? '0') : '';
+  const rawSpeed = status === 'active' ? String(task.downloadSpeed ?? '0') : '';
   if (ref.rawSpeed !== rawSpeed) {
     ref.rawSpeed = rawSpeed;
     const speedText = rawSpeed ? `↓ ${formatBytes(rawSpeed)}/s` : '';
@@ -443,7 +454,14 @@ async function refreshOnce() {
         ref = createTaskNode(item.gid);
         taskNodes.set(item.gid, ref);
       }
-      updateTaskNode(ref, item);
+      try {
+        updateTaskNode(ref, item);
+      } catch {
+        // One malformed task must not take down the whole list.
+        ref.name = ref.gid;
+        ref.nameSig = null;
+        ref.nameEl.textContent = ref.gid;
+      }
       if (cursor !== ref.card) {
         dom.list.insertBefore(ref.card, cursor);
       }

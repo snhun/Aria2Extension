@@ -215,6 +215,7 @@ export class Aria2RPC {
   }
 
   getOption(gid, signal = null) { return this.call('aria2.getOption', [gid], signal); }
+  getStatus(gid, keys = ['status'], signal = null) { return this.call('aria2.tellStatus', [gid, keys], signal); }
   changeOption(gid, options) { return this.call('aria2.changeOption', [gid, options]); }
   pause(gid) { return this.call('aria2.pause', [gid]); }
   forcePause(gid) { return this.call('aria2.forcePause', [gid]); }
