@@ -185,7 +185,7 @@ async function openProxyModal(ref) {
   }
 
   const targetGid = ref.gid;
-  editingTask = { gid: targetGid, status: ref.status, name: ref.name, mode };
+  editingTask = { gid: targetGid, name: ref.name };
   dom.proxyTaskName.textContent = t('proxyDlgTaskPrefix', editingTask.name);
   dom.proxyErr.style.display = 'none';
   dom.proxyErr.textContent = '';
@@ -281,7 +281,7 @@ function createTaskNode(gid) {
 
   return {
     gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, retryBtn, delBtn,
-    status: '', name: '', nameSig: null, isEditable: null,
+    status: '', name: '', nameSig: null,
     rawTotal: null, rawDone: null, rawSpeed: null,
     sizeText: '', speedText: '', scaleStr: '0.0000', errorMessage: '',
     uris: [], retryOut: '', canRetry: null, proxyMode: 'none'
@@ -298,15 +298,17 @@ function updateTaskNode(ref, task) {
   // only offered for single-file downloads: replaying a multi-file torrent's
   // web seed would silently download just the first file.
   const files = Array.isArray(task.files) ? task.files : [];
-  const uris = (Array.isArray(files[0]?.uris) ? files[0].uris : [])
-    .map((entry) => text(entry?.uri))
-    .filter(Boolean);
+  const singleFile = status === 'error' && files.length === 1;
+  const uris = singleFile && Array.isArray(files[0]?.uris)
+    ? files[0].uris.map((entry) => text(entry?.uri)).filter(Boolean)
+    : [];
   const filePath = text(files[0]?.path);
   ref.uris = uris;
-  const canRetry = status === 'error' && files.length === 1 && uris.length > 0;
+  const canRetry = uris.length > 0;
   // live = edit the running task through aria2.changeOption;
   // retry = re-queue the failed task through the chosen proxy.
   const proxyMode = EDITABLE_STATUSES.has(status) ? 'live' : (canRetry ? 'retry' : 'none');
+  const modeChanged = ref.proxyMode !== proxyMode;
   ref.proxyMode = proxyMode;
   if (canRetry) {
     ref.retryOut = (filePath && !filePath.startsWith('[METADATA]')) ? extractFilename(filePath) : '';
@@ -320,15 +322,13 @@ function updateTaskNode(ref, task) {
 
   const isEditable = proxyMode !== 'none';
   const nameChanged = ref.name !== name;
-  const editableChanged = ref.isEditable !== isEditable;
   const statusChanged = ref.status !== status;
 
   if (nameChanged) {
     ref.name = name;
     ref.nameEl.textContent = name;
   }
-  if (nameChanged || editableChanged) {
-    ref.isEditable = isEditable;
+  if (nameChanged || modeChanged) {
     ref.nameEl.title = isEditable
       ? t(proxyMode === 'retry' ? 'taskProxyRetryTooltip' : 'taskProxyTooltip', name)
       : name;
@@ -415,6 +415,7 @@ function showMessageState(text, isErr = false, onActivate = null) {
   lastMessageKey = key;
   taskNodes.clear();
   busyGids.clear();
+  if (dom.listFooter) dom.listFooter.remove();
   const box = document.createElement('div');
   box.className = isErr ? 'empty err' : 'empty';
   box.textContent = text;
@@ -432,6 +433,21 @@ function showMessageState(text, isErr = false, onActivate = null) {
     });
   }
   dom.list.replaceChildren(box);
+}
+
+/** aria2 may hold far more tasks than one page; say so instead of hiding them. */
+function setListFooter(hidden) {
+  if (!dom) return;
+  if (!dom.listFooter) {
+    dom.listFooter = document.createElement('div');
+    dom.listFooter.className = 'list-footer';
+  }
+  if (hidden <= 0) {
+    dom.listFooter.remove();
+    return;
+  }
+  dom.listFooter.textContent = t('popupMoreTasks', String(hidden));
+  if (!dom.listFooter.isConnected) dom.list.append(dom.listFooter);
 }
 
 function setPauseAllMode(mode) {
@@ -503,6 +519,10 @@ async function refreshOnce() {
     const hasPausedTasks = waiting.some(item => item?.status === 'paused');
     setPauseAllMode(hasRunningTasks ? 'pause' : (hasPausedTasks ? 'resume' : 'idle'));
 
+    const totalWaiting = Number(stat.numWaiting) || 0;
+    const totalStopped = Number(stat.numStopped) || 0;
+    const hidden = Math.max(0, totalWaiting - waiting.length) + Math.max(0, totalStopped - stopped.length);
+
     const dlText = formatBytes(stat.downloadSpeed ?? '0');
     const ulText = formatBytes(stat.uploadSpeed ?? '0');
     const numActive = String(stat.numActive || 0);
@@ -566,6 +586,7 @@ async function refreshOnce() {
       }
       cursor = ref.card.nextElementSibling;
     }
+    setListFooter(hidden);
   } catch (err) {
     if (isClosing || (err?.name === 'AbortError' && controller.signal.aborted)) return;
     consecutiveFails++;
@@ -656,7 +677,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (!target) return;
     const card = target.closest('.task');
     const ref = card ? taskNodes.get(card.dataset.gid) : null;
-    if (!ref || !ref.isEditable) return;
+    if (!ref || ref.proxyMode === 'none') return;
     e.preventDefault();
     openProxyModal(ref);
   });

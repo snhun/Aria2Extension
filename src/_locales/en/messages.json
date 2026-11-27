@@ -86,6 +86,14 @@
   "popupAddBtn": {
     "message": "Download"
   },
+  "popupMoreTasks": {
+    "message": "$1 more task(s) — the popup shows the first 20 of each list.",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
   "popupEmpty": {
     "message": "No active or recent tasks"
   },

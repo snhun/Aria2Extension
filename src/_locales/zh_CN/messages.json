@@ -86,6 +86,14 @@
   "popupAddBtn": {
     "message": "下载"
   },
+  "popupMoreTasks": {
+    "message": "还有 $1 个任务未显示（每类最多显示 20 条）",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
   "popupEmpty": {
     "message": "当前暂无下载任务"
   },
