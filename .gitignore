@@ -1,7 +1,7 @@
 # Build output
 dist/
 release/
-release-notes.md
+/release-notes.md
 *.zip
 *.crx
 *.xpi
