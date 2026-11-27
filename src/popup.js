@@ -45,6 +45,7 @@ let lastMessageKey = '';
 let lastStatKey = '';
 let lastStatOffline = null;
 let storageChangedDuringInit = false;
+let pauseAllMode = '';
 let dom = null;
 
 function initLabels() {
@@ -56,6 +57,7 @@ function initLabels() {
     statusText,
     btnPause: t('btnPause'),
     btnResume: t('btnResume'),
+    btnRetry: t('btnRetry'),
     btnDelete: t('btnDelete')
   };
 }
@@ -149,6 +151,7 @@ function setCardBusy(gid, busy) {
   const ref = taskNodes.get(gid);
   if (ref) {
     ref.toggleBtn.disabled = busy;
+    ref.retryBtn.disabled = busy;
     ref.delBtn.disabled = busy;
   }
 }
@@ -227,20 +230,26 @@ function createTaskNode(gid) {
   const toggleBtn = document.createElement('button');
   toggleBtn.type = 'button';
   toggleBtn.dataset.act = 'toggle';
+  const retryBtn = document.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.dataset.act = 'retry';
+  retryBtn.textContent = labels.btnRetry;
+  retryBtn.style.display = 'none';
   const delBtn = document.createElement('button');
   delBtn.type = 'button';
   delBtn.className = 'danger';
   delBtn.dataset.act = 'delete';
   delBtn.textContent = labels.btnDelete;
 
-  actions.append(toggleBtn, delBtn);
+  actions.append(toggleBtn, retryBtn, delBtn);
   card.append(head, meta, bar, actions);
 
   return {
-    gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, delBtn,
+    gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, retryBtn, delBtn,
     status: '', name: '', nameSig: null, isEditable: null,
     rawTotal: null, rawDone: null, rawSpeed: null,
-    sizeText: '', speedText: '', scaleStr: '0.0000'
+    sizeText: '', speedText: '', scaleStr: '0.0000',
+    uri: '', retryOut: '', canRetry: null
   };
 }
 
@@ -290,6 +299,21 @@ function updateTaskNode(ref, task) {
     } else {
       ref.toggleBtn.style.display = 'none';
     }
+  }
+
+  // Retry needs the original URI; aria2 keeps it in files[0].uris for stopped
+  // tasks too, so a failed download can be re-queued with one click.
+  const files = Array.isArray(task.files) ? task.files : [];
+  const uri = text(files[0]?.uris?.[0]?.uri);
+  const filePath = text(files[0]?.path);
+  ref.uri = uri;
+  ref.retryOut = (files.length === 1 && filePath && !filePath.startsWith('[METADATA]'))
+    ? extractFilename(filePath)
+    : '';
+  const canRetry = status === 'error' && uri !== '';
+  if (ref.canRetry !== canRetry) {
+    ref.canRetry = canRetry;
+    ref.retryBtn.style.display = canRetry ? '' : 'none';
   }
 
   const rawTotal = String(task.totalLength ?? '0');
@@ -342,6 +366,13 @@ function showMessageState(text, isErr = false) {
   box.className = isErr ? 'empty err' : 'empty';
   box.textContent = text;
   dom.list.replaceChildren(box);
+}
+
+function setPauseAllMode(mode) {
+  if (pauseAllMode === mode || !dom) return;
+  pauseAllMode = mode;
+  dom.pauseAllBtn.disabled = mode === 'idle';
+  dom.pauseAllBtn.textContent = mode === 'resume' ? t('popupResumeAll') : t('popupPauseAll');
 }
 
 function setStatDisplay(key, textFactory, isOffline = false) {
@@ -403,6 +434,8 @@ async function refreshOnce() {
     consecutiveFails = 0;
     // Aria2 tellWaiting includes paused tasks; only active or truly waiting tasks need fast polling.
     hasRunningTasks = active.length > 0 || waiting.some(item => item?.status === 'waiting');
+    const hasPausedTasks = waiting.some(item => item?.status === 'paused');
+    setPauseAllMode(hasRunningTasks ? 'pause' : (hasPausedTasks ? 'resume' : 'idle'));
 
     const dlText = formatBytes(stat.downloadSpeed ?? '0');
     const ulText = formatBytes(stat.uploadSpeed ?? '0');
@@ -471,6 +504,7 @@ async function refreshOnce() {
     if (isClosing || (err?.name === 'AbortError' && controller.signal.aborted)) return;
     consecutiveFails++;
     setStatDisplay('offline', () => t('popupDisconnected'), true);
+    setPauseAllMode('idle');
     showMessageState(t('popupRpcFailed', getErrorMessage(err, t('errUnknown'))), true);
   } finally {
     if (pollAbort === controller) pollAbort = null;
@@ -525,6 +559,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     toast: document.getElementById('toast'),
     uriInput: document.getElementById('uriInput'),
     addBtn: document.getElementById('addBtn'),
+    pauseAllBtn: document.getElementById('pauseAllBtn'),
     purgeBtn: document.getElementById('purgeBtn'),
     openOptions: document.getElementById('openOptions'),
     proxyDlg: document.getElementById('proxyDialog'),
@@ -571,10 +606,18 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     if (!rpc || busyGids.has(ref.gid)) return;
-    setCardBusy(ref.gid, true);
     const activeRpc = rpc;
+    setCardBusy(ref.gid, true);
     try {
-      if (act === 'toggle') {
+      if (act === 'retry') {
+        if (!ref.uri) return;
+        const options = {};
+        const globalProxy = getSafeProxy(currentCfg.globalProxy);
+        if (globalProxy) options['all-proxy'] = globalProxy;
+        if (ref.retryOut) options.out = ref.retryOut;
+        await activeRpc.addUri(ref.uri, options);
+        showToast(t('toastRetried'));
+      } else if (act === 'toggle') {
         if (ref.status === 'active' || ref.status === 'waiting') {
           await activeRpc.pause(ref.gid);
         } else if (ref.status === 'paused') {
@@ -598,9 +641,29 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       triggerRefresh(true);
     } catch (err) {
-      showToast(t(act === 'delete' ? 'toastDeleteFailed' : 'toastActionFailed', getErrorMessage(err, t('errUnknown'))), true);
+      const key = act === 'delete' ? 'toastDeleteFailed' : (act === 'retry' ? 'toastRetryFailed' : 'toastActionFailed');
+      showToast(t(key, getErrorMessage(err, t('errUnknown'))), true);
     } finally {
       setCardBusy(ref.gid, false);
+    }
+  });
+
+  dom.pauseAllBtn.addEventListener('click', async () => {
+    if (isClosing || !rpc || dom.pauseAllBtn.disabled || pauseAllMode === 'idle') return;
+    const mode = pauseAllMode;
+    const activeRpc = rpc;
+    dom.pauseAllBtn.disabled = true;
+    try {
+      if (mode === 'pause') await activeRpc.pauseAll();
+      else await activeRpc.unpauseAll();
+      showToast(t(mode === 'pause' ? 'toastPausedAll' : 'toastResumedAll'));
+      triggerRefresh(true);
+    } catch (err) {
+      showToast(t('toastActionFailed', getErrorMessage(err, t('errUnknown'))), true);
+    } finally {
+      // The refresh re-derives the mode; never leave the button stuck disabled
+      // if aria2 has not reflected the change yet.
+      dom.pauseAllBtn.disabled = pauseAllMode === 'idle';
     }
   });
 

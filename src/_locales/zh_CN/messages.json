@@ -68,6 +68,12 @@
   "popupPurge": {
     "message": "清理已完成"
   },
+  "popupPauseAll": {
+    "message": "全部暂停"
+  },
+  "popupResumeAll": {
+    "message": "全部继续"
+  },
   "popupPurgeTitle": {
     "message": "清除所有已完成、出错或已移除的任务记录"
   },
@@ -132,6 +138,9 @@
   "btnDelete": {
     "message": "删除"
   },
+  "btnRetry": {
+    "message": "重试"
+  },
   "taskProxyTooltip": {
     "message": "$1（点击设置单任务代理）",
     "placeholders": {
@@ -195,6 +204,23 @@
   },
   "toastPurged": {
     "message": "已清理所有已完成、出错及已移除的任务记录"
+  },
+  "toastRetried": {
+    "message": "已重新加入下载队列"
+  },
+  "toastRetryFailed": {
+    "message": "重试失败：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastPausedAll": {
+    "message": "已暂停全部任务"
+  },
+  "toastResumedAll": {
+    "message": "已恢复全部任务"
   },
   "toastPurgeFailed": {
     "message": "清理失败：$1",

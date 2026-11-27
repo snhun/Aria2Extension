@@ -68,6 +68,12 @@
   "popupPurge": {
     "message": "Clear Done"
   },
+  "popupPauseAll": {
+    "message": "Pause all"
+  },
+  "popupResumeAll": {
+    "message": "Resume all"
+  },
   "popupPurgeTitle": {
     "message": "Clear all completed, error, and removed task records"
   },
@@ -132,6 +138,9 @@
   "btnDelete": {
     "message": "Delete"
   },
+  "btnRetry": {
+    "message": "Retry"
+  },
   "taskProxyTooltip": {
     "message": "$1 (Click to set task proxy)",
     "placeholders": {
@@ -195,6 +204,23 @@
   },
   "toastPurged": {
     "message": "Cleared all completed, error, and removed task records."
+  },
+  "toastRetried": {
+    "message": "Task re-queued in Aria2."
+  },
+  "toastRetryFailed": {
+    "message": "Retry failed: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastPausedAll": {
+    "message": "All tasks paused."
+  },
+  "toastResumedAll": {
+    "message": "All tasks resumed."
   },
   "toastPurgeFailed": {
     "message": "Clear failed: $1",
