@@ -40,7 +40,7 @@
     "message": "无法连接到 Aria2 RPC 地址，请确认服务已启动"
   },
   "errUnauthorized": {
-    "message": "鉴权失败，请检查 RPC 密钥是否正确"
+    "message": "鉴权失败，请检查 RPC 密钥，或 RPC 地址中内嵌的用户名与密码"
   },
   "errInvalidRpcUrl": {
     "message": "RPC 地址格式无效，需以 http:// 或 https:// 开头"
@@ -226,6 +226,9 @@
   "toastProxyCleared": {
     "message": "已取消该任务代理（切换为直连）"
   },
+  "toastProxyAppliedNotResumed": {
+    "message": "单任务代理已生效，但任务未能自动恢复下载，请手动点击“继续”"
+  },
   "toastProxySaveFailed": {
     "message": "修改代理失败：$1",
     "placeholders": {
@@ -242,6 +245,9 @@
   },
   "optRpcUrl": {
     "message": "RPC 接口地址"
+  },
+  "optRpcUrlHint": {
+    "message": "支持 Basic 认证：http://用户名:密码@127.0.0.1:6800/jsonrpc（远程地址建议使用 HTTPS）"
   },
   "optRpcSecret": {
     "message": "RPC 密钥（Secret Token）"
@@ -262,7 +268,7 @@
     "message": "最小拦截文件体积（MB，0 表示拦截全部）"
   },
   "optPollInterval": {
-    "message": "弹窗状态刷新间隔（毫秒，最低 500）"
+    "message": "弹窗状态刷新间隔（毫秒，500-60000）"
   },
   "optExcludedDomains": {
     "message": "排除拦截域名（每行一个）"
@@ -309,5 +315,8 @@
   },
   "errUnsupportedUrl": {
     "message": "不支持的链接协议，仅支持 HTTP、HTTPS、FTP 与磁力链接"
+  },
+  "errInvalidProxy": {
+    "message": "代理地址格式无效，请填写合法的 HTTP/HTTPS 代理（如 http://127.0.0.1:7890）"
   }
 }

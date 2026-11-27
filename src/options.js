@@ -2,10 +2,12 @@ import {
   ext,
   getConfig,
   saveConfig,
-  normalizeProxy,
+  validateProxy,
   isHttpUrl,
-  isSocksProxy,
-  clampPollInterval
+  clampPollInterval,
+  clampMinSizeMB,
+  hasCookiePermission,
+  getErrorMessage
 } from './lib/ext.js';
 import { t, applyI18n } from './lib/i18n.js';
 import { Aria2RPC } from './lib/rpc.js';
@@ -19,15 +21,6 @@ let testAbort = null;
 function setMsg(text, isErr = false) {
   msgEl.textContent = text;
   msgEl.style.color = isErr ? 'var(--danger)' : 'var(--ok)';
-}
-
-async function hasCookiePermission() {
-  if (!ext.permissions?.contains) return true;
-  try {
-    return await ext.permissions.contains({ permissions: ['cookies'] });
-  } catch {
-    return true;
-  }
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
@@ -48,7 +41,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   cookieCheck.addEventListener('change', async () => {
-    if (!cookieCheck.checked || !ext.permissions?.request) return;
+    if (!cookieCheck.checked) {
+      if (msgEl.textContent === t('optCookiePermDenied')) setMsg('');
+      return;
+    }
+    if (!ext.permissions?.request) return;
+    cookieCheck.disabled = true;
     try {
       const granted = await ext.permissions.request({ permissions: ['cookies'] });
       if (!granted) {
@@ -58,14 +56,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     } catch {
       cookieCheck.checked = false;
       setMsg(t('optCookiePermDenied'), true);
+    } finally {
+      cookieCheck.disabled = false;
     }
   });
 
   const saveBtn = document.getElementById('saveBtn');
   const testBtn = document.getElementById('testBtn');
 
-  saveBtn.onclick = async () => {
-    if (saveBtn.disabled) return;
+  saveBtn.addEventListener('click', async () => {
+    if (saveBtn.disabled || cookieCheck.disabled) return;
+    testAbort?.abort();
+    testAbort = null;
+
     const next = {};
     fields.forEach(k => { next[k] = els[k].value.trim(); });
     checks.forEach(k => { next[k] = els[k].checked; });
@@ -73,43 +76,49 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (!isHttpUrl(next.rpcUrl)) {
       return setMsg(t('optSaveInvalidUrl'), true);
     }
-    if (isSocksProxy(next.globalProxy)) {
-      return setMsg(t('errSocksProxyUnsupported'), true);
+
+    const proxyCheck = validateProxy(next.globalProxy);
+    if (!proxyCheck.ok) {
+      return setMsg(t(proxyCheck.errorKey), true);
     }
 
     saveBtn.disabled = true;
     try {
-      next.globalProxy = normalizeProxy(next.globalProxy);
+      next.globalProxy = proxyCheck.value;
+      els.rpcUrl.value = next.rpcUrl;
+      els.rpcSecret.value = next.rpcSecret;
       els.globalProxy.value = next.globalProxy;
+      els.excludedDomains.value = next.excludedDomains;
 
+      let cookiePermMissing = false;
       if (next.forwardCookies) {
         if (!(await hasCookiePermission())) {
           next.forwardCookies = false;
           els.forwardCookies.checked = false;
+          cookiePermMissing = true;
         }
-      } else if (ext.permissions?.remove) {
+      } else if (ext.permissions?.remove && (await hasCookiePermission())) {
         try {
           await ext.permissions.remove({ permissions: ['cookies'] });
         } catch {}
       }
 
-      const rawMin = Number(next.minSizeMB);
-      next.minSizeMB = Number.isFinite(rawMin) && rawMin >= 0 ? rawMin : 0;
+      next.minSizeMB = clampMinSizeMB(next.minSizeMB);
       next.pollIntervalMs = clampPollInterval(next.pollIntervalMs);
       els.minSizeMB.value = next.minSizeMB;
       els.pollIntervalMs.value = next.pollIntervalMs;
 
       await saveConfig(next);
-      setMsg(t('optSaved'));
+      setMsg(cookiePermMissing ? t('optCookiePermDenied') : t('optSaved'), cookiePermMissing);
     } catch (err) {
-      setMsg(err?.message || t('errUnknown'), true);
+      setMsg(getErrorMessage(err, t('errUnknown')), true);
     } finally {
       saveBtn.disabled = false;
     }
-  };
+  });
 
-  testBtn.onclick = async () => {
-    if (testBtn.disabled) return;
+  testBtn.addEventListener('click', async () => {
+    if (testBtn.disabled || saveBtn.disabled) return;
     testBtn.disabled = true;
     setMsg(t('optTesting'));
     testAbort?.abort();
@@ -123,12 +132,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       setMsg(t('optTestOk', ver.version));
     } catch (err) {
       if (controller.signal.aborted) return;
-      setMsg(t('optTestFailed', err.message), true);
+      setMsg(t('optTestFailed', getErrorMessage(err, t('errUnknown'))), true);
     } finally {
       if (testAbort === controller) testAbort = null;
       testBtn.disabled = false;
     }
-  };
+  });
 });
 
 window.addEventListener('pagehide', () => {

@@ -14,7 +14,7 @@
 - **最小权限与隐私保护**：Cookie 转发默认关闭并采用 `optional_permissions` 按需动态申请，关闭时自动释放；无广告、无遥测。
 
 ### 使用前提
-本扩展仅作为浏览器端控制器，使用前需确保本机或远程服务器已运行开启 RPC 功能的 `aria2c` 服务（默认接口：`http://127.0.0.1:6800/jsonrpc`）。
+本扩展仅作为浏览器端控制器，使用前需确保本机或远程服务器已运行开启 RPC 功能的 `aria2c` 服务（默认接口：`http://127.0.0.1:6800/jsonrpc`）。若 RPC 位于需要 HTTP Basic 认证的反向代理之后，可直接在地址中内嵌凭据（`http://用户名:密码@主机:6800/jsonrpc`），扩展会自动转换为 `Authorization` 头，远程地址建议配合 HTTPS 使用。浏览器要求：Chrome / Edge 109 及以上，Firefox 121 及以上。
 
 ### 构建与发布
 - **GitHub Actions（纯手动触发）**：在仓库 `Actions -> Build Aria2Extension -> Run workflow` 手动运行，输出商店直传格式的 `Aria2-Download-Chromium.zip` 与 `Aria2-Download-Firefox.zip`（`manifest.json` 位于 ZIP 根目录）及 `SHA256SUMS.txt`。
@@ -36,7 +36,7 @@ Built on a pure event-driven Manifest V3 background architecture with no third-p
 - **Privacy-First Optional Permissions**: Domain cookie forwarding is disabled by default and dynamically requests the optional `cookies` permission only when enabled, revoking it when disabled. Zero ads and zero telemetry.
 
 ### Prerequisite
-This extension functions strictly as a browser controller and requires a running local or remote `aria2c` instance with RPC enabled (default endpoint: `http://127.0.0.1:6800/jsonrpc`).
+This extension functions strictly as a browser controller and requires a running local or remote `aria2c` instance with RPC enabled (default endpoint: `http://127.0.0.1:6800/jsonrpc`). If the RPC endpoint sits behind an HTTP Basic auth reverse proxy, credentials can be embedded in the URL (`http://user:password@host:6800/jsonrpc`); they are converted into an `Authorization` header automatically. Prefer HTTPS for remote hosts. Requires Chrome / Edge 109+ or Firefox 121+.
 
 ### Build & Release
 - **GitHub Actions (Manual Trigger Only)**: Trigger via `Actions -> Build Aria2Extension -> Run workflow` to generate store-ready `Aria2-Download-Chromium.zip`, `Aria2-Download-Firefox.zip` (`manifest.json` at ZIP root), and `SHA256SUMS.txt`.

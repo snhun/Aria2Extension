@@ -1,6 +1,10 @@
 export const ext = globalThis.browser ?? globalThis.chrome;
 
-export const DEFAULT_CONFIG = {
+const MIN_POLL_INTERVAL_MS = 500;
+const MAX_POLL_INTERVAL_MS = 60000;
+const MAX_MIN_SIZE_MB = 1048576;
+
+const DEFAULT_CONFIG = Object.freeze({
   rpcUrl: 'http://127.0.0.1:6800/jsonrpc',
   rpcSecret: '',
   globalProxy: '',
@@ -9,19 +13,59 @@ export const DEFAULT_CONFIG = {
   forwardCookies: false,
   pollIntervalMs: 1500,
   excludedDomains: 'localhost\n127.0.0.1'
-};
+});
 
 const SUPPORTED_PROTOCOLS = new Set(['http:', 'https:', 'ftp:', 'magnet:']);
+const CTRL_CHARS_RE = /[\r\n\0]/;
+const CTRL_CHARS_GLOBAL_RE = /[\r\n\0]+/g;
+const WHITESPACE_OR_CTRL_RE = /[\s\0]/;
+const SOCKS_SCHEME_RE = /^socks\w*:\/\//i;
+const STRING_KEYS = new Set(['rpcUrl', 'rpcSecret', 'globalProxy', 'excludedDomains']);
+const BOOL_KEYS = new Set(['interceptEnabled', 'forwardCookies']);
+const FALSEY_STRINGS_RE = /^(?:false|0|no|off)$/i;
+const LEADING_WILDCARD_RE = /^(?:\*\.)+/;
+const TRAILING_DOTS_RE = /\.+$/;
+const LEADING_DOTS_RE = /^\.+/;
+
+export function sanitizeHeaderValue(value) {
+  return typeof value === 'string' ? value.replace(CTRL_CHARS_GLOBAL_RE, '').trim() : '';
+}
+
+export function extractFilename(pathStr) {
+  if (typeof pathStr !== 'string' || !pathStr) return '';
+  const cleaned = pathStr.replace(CTRL_CHARS_GLOBAL_RE, '').replace(/[\\/]+$/, '');
+  if (!cleaned) return '';
+  const name = (cleaned.split(/[\\/]/).pop() || '').trim();
+  return (name === '.' || name === '..') ? '' : name;
+}
+
+export function parseHttpUrl(url) {
+  if (typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!trimmed || CTRL_CHARS_RE.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 export function isHttpUrl(url) {
-  return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+  return parseHttpUrl(url) !== null;
 }
 
 export function parseSupportedUrl(url) {
-  if (typeof url !== 'string' || !url) return null;
+  if (typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!trimmed || CTRL_CHARS_RE.test(trimmed)) return null;
   try {
-    const parsed = new URL(url);
-    return SUPPORTED_PROTOCOLS.has(parsed.protocol) ? parsed : null;
+    const parsed = new URL(trimmed);
+    if (!SUPPORTED_PROTOCOLS.has(parsed.protocol)) return null;
+    if (parsed.protocol === 'magnet:') {
+      return parsed.search.length > 1 ? parsed : null;
+    }
+    return parsed.hostname ? parsed : null;
   } catch {
     return null;
   }
@@ -31,11 +75,66 @@ export function isSupportedDownloadUrl(url) {
   return parseSupportedUrl(url) !== null;
 }
 
-export function isSocksProxy(raw) {
-  return typeof raw === 'string' && /^socks/i.test(raw.trim());
+/**
+ * Parse the "excluded domains" textarea into a Set of bare lowercase hostnames.
+ * Accepts bare hosts, wildcards (`*.example.com`), host:port pairs, bracketed
+ * IPv6 literals and full URLs; `#` and `//` start a comment.
+ */
+export function parseExcludedDomains(text = '') {
+  const set = new Set();
+  if (typeof text !== 'string' || !text) return set;
+  for (const raw of text.split(/\r?\n/)) {
+    let s = raw.replace(/\s+#.*$/, '').trim().toLowerCase();
+    if (!s || s.startsWith('#') || s.startsWith('//')) continue;
+    if (s.includes('://')) {
+      try {
+        s = new URL(s).hostname.toLowerCase();
+      } catch {
+        continue;
+      }
+    } else if (s.startsWith('[')) {
+      const m = s.match(/^\[[^\]]+\]/);
+      if (!m) continue;
+      try {
+        s = new URL(`http://${m[0]}`).hostname.toLowerCase();
+      } catch {
+        continue;
+      }
+    } else {
+      s = s.split(/[/?#]/)[0];
+      const firstColon = s.indexOf(':');
+      if (firstColon !== -1) {
+        if (s.indexOf(':', firstColon + 1) !== -1) {
+          try {
+            s = new URL(`http://[${s}]`).hostname.toLowerCase();
+          } catch {
+            continue;
+          }
+        } else {
+          s = s.slice(0, firstColon);
+        }
+      }
+    }
+    s = s.replace(LEADING_WILDCARD_RE, '').replace(TRAILING_DOTS_RE, '').replace(LEADING_DOTS_RE, '');
+    if (s && !/\s/.test(s)) set.add(s);
+  }
+  return set;
 }
 
-export function normalizeProxy(raw) {
+/** True when `hostname` is an excluded domain or a subdomain of one. */
+export function isHostExcluded(excludedSet, hostname) {
+  if (!excludedSet?.size || typeof hostname !== 'string') return false;
+  let host = hostname.toLowerCase().replace(TRAILING_DOTS_RE, '');
+  if (!host) return false;
+  for (;;) {
+    if (excludedSet.has(host)) return true;
+    const dot = host.indexOf('.');
+    if (dot === -1) return false;
+    host = host.slice(dot + 1);
+  }
+}
+
+function normalizeProxy(raw) {
   if (typeof raw !== 'string') return '';
   const val = raw.trim();
   if (!val) return '';
@@ -43,29 +142,112 @@ export function normalizeProxy(raw) {
   return (lower === 'none' || lower === 'direct') ? '' : val;
 }
 
+export function validateProxy(raw) {
+  const normalized = normalizeProxy(raw);
+  if (!normalized) return { ok: true, value: '' };
+  if (SOCKS_SCHEME_RE.test(normalized)) {
+    return { ok: false, value: normalized, errorKey: 'errSocksProxyUnsupported' };
+  }
+  if (WHITESPACE_OR_CTRL_RE.test(normalized)) {
+    return { ok: false, value: normalized, errorKey: 'errInvalidProxy' };
+  }
+  const probe = normalized.includes('://') ? normalized : `http://${normalized}`;
+  const parsed = parseHttpUrl(probe);
+  if (!parsed || (parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    return { ok: false, value: normalized, errorKey: 'errInvalidProxy' };
+  }
+  return { ok: true, value: normalized };
+}
+
+export function getSafeProxy(raw) {
+  const check = validateProxy(raw);
+  return check.ok ? check.value : '';
+}
+
 export function clampPollInterval(val) {
   const n = Number(val);
-  return Number.isFinite(n) && n > 0
-    ? Math.max(500, Math.round(n))
-    : DEFAULT_CONFIG.pollIntervalMs;
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_CONFIG.pollIntervalMs;
+  return Math.min(MAX_POLL_INTERVAL_MS, Math.max(MIN_POLL_INTERVAL_MS, Math.round(n)));
+}
+
+export function clampMinSizeMB(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(MAX_MIN_SIZE_MB, n);
+}
+
+export function hasConfigChanges(changes) {
+  for (const k of Object.keys(changes)) {
+    if (Object.hasOwn(DEFAULT_CONFIG, k)) return true;
+  }
+  return false;
+}
+
+function toBool(value, fallback) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed ? !FALSEY_STRINGS_RE.test(trimmed) : fallback;
+  }
+  return fallback;
+}
+
+/**
+ * Coerce an arbitrary (possibly corrupted or hand-edited) config fragment into
+ * a fully populated, type-safe config object. Every consumer can then trust
+ * `cfg.interceptEnabled` to be a boolean and `cfg.pollIntervalMs` to be a
+ * clamped integer instead of re-validating at each call site.
+ */
+export function normalizeConfig(source) {
+  const cfg = { ...DEFAULT_CONFIG };
+  if (!source || typeof source !== 'object') return cfg;
+  for (const [k, value] of Object.entries(source)) {
+    if (!Object.hasOwn(DEFAULT_CONFIG, k)) continue;
+    if (STRING_KEYS.has(k)) {
+      cfg[k] = typeof value === 'string' ? value : (value == null ? '' : String(value));
+    } else if (BOOL_KEYS.has(k)) {
+      cfg[k] = toBool(value, DEFAULT_CONFIG[k]);
+    } else if (k === 'minSizeMB') {
+      cfg[k] = clampMinSizeMB(value);
+    } else if (k === 'pollIntervalMs') {
+      cfg[k] = clampPollInterval(value);
+    }
+  }
+  return cfg;
 }
 
 export function applyStorageChanges(targetCfg, changes) {
-  for (const [k, { newValue }] of Object.entries(changes)) {
-    if (newValue !== undefined) {
-      targetCfg[k] = newValue;
-    } else if (Object.hasOwn(DEFAULT_CONFIG, k)) {
-      targetCfg[k] = DEFAULT_CONFIG[k];
-    } else {
-      delete targetCfg[k];
-    }
+  const patch = {};
+  let changed = false;
+  for (const [k, change] of Object.entries(changes)) {
+    if (!Object.hasOwn(DEFAULT_CONFIG, k)) continue;
+    patch[k] = change?.newValue !== undefined ? change.newValue : DEFAULT_CONFIG[k];
+    changed = true;
+  }
+  if (changed) Object.assign(targetCfg, normalizeConfig({ ...targetCfg, ...patch }));
+  return changed;
+}
+
+export function getErrorMessage(err, fallback) {
+  if (typeof err === 'string' && err) return err;
+  if (err && typeof err.message === 'string' && err.message) return err.message;
+  return fallback;
+}
+
+export async function hasCookiePermission() {
+  if (!ext.permissions?.contains) return false;
+  try {
+    return await ext.permissions.contains({ permissions: ['cookies'] });
+  } catch {
+    return false;
   }
 }
 
 export async function getConfig() {
   try {
     const data = await ext.storage.local.get(DEFAULT_CONFIG);
-    return { ...DEFAULT_CONFIG, ...(data && typeof data === 'object' ? data : null) };
+    return normalizeConfig(data);
   } catch {
     return { ...DEFAULT_CONFIG };
   }

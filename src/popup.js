@@ -1,11 +1,13 @@
 import {
   ext,
   getConfig,
-  normalizeProxy,
+  getSafeProxy,
+  validateProxy,
+  extractFilename,
   isSupportedDownloadUrl,
-  isSocksProxy,
-  clampPollInterval,
-  applyStorageChanges
+  hasConfigChanges,
+  applyStorageChanges,
+  getErrorMessage
 } from './lib/ext.js';
 import { t, applyI18n } from './lib/i18n.js';
 import { Aria2RPC } from './lib/rpc.js';
@@ -23,11 +25,12 @@ const STATUS_KEY = {
 };
 
 const taskNodes = new Map();
-const currentGids = new Set();
+const busyGids = new Set();
 let labels = null;
 
 let rpc = null;
 let currentCfg = null;
+let pollIntervalMs = 1500;
 let pollTimer = null;
 let toastTimer = null;
 let pollAbort = null;
@@ -35,11 +38,13 @@ let modalAbort = null;
 let isPolling = false;
 let isClosing = false;
 let needImmediateRefresh = false;
+let hasRunningTasks = true;
 let consecutiveFails = 0;
 let editingTask = null;
 let lastMessageKey = '';
-let lastStatText = '';
+let lastStatKey = '';
 let lastStatOffline = null;
+let storageChangedDuringInit = false;
 let dom = null;
 
 function initLabels() {
@@ -76,19 +81,48 @@ function formatBytes(bytes) {
   return `${v.toFixed(1)} ${BYTE_UNITS[i]}`;
 }
 
-function getTaskName(task) {
-  if (task.bittorrent?.info?.name) return task.bittorrent.info.name;
-  const filePath = task.files?.[0]?.path;
-  if (filePath) {
-    return filePath.split(/[\\/]/).pop() || task.gid;
-  }
-  const uri = (task.files?.[0]?.uris?.[0]?.uri || '').split(/[?#]/)[0];
-  const base = uri.split(/[\\/]/).pop() || task.gid;
+function magnetDisplayName(uri) {
+  if (!/^magnet:/i.test(uri)) return '';
   try {
-    return decodeURIComponent(base);
+    return new URL(uri).searchParams.get('dn')?.trim() || '';
   } catch {
-    return base;
+    return '';
   }
+}
+
+function getTaskName(task) {
+  const btName = task.bittorrent?.info?.name?.trim();
+  if (btName) return btName;
+
+  const file = task.files?.[0];
+  const filePath = file?.path || '';
+  const rawUri = file?.uris?.[0]?.uri || '';
+
+  // aria2 reports a placeholder path ("[METADATA]<infohash>") while it is still
+  // fetching torrent metadata; fall through to the magnet display name.
+  if (filePath && !filePath.startsWith('[METADATA]')) {
+    const base = extractFilename(filePath);
+    if (base) return base;
+  }
+
+  const dn = magnetDisplayName(rawUri);
+  if (dn) return dn;
+
+  const base = extractFilename(rawUri.split(/[?#]/)[0]);
+  if (base && !base.endsWith(':')) {
+    try {
+      return decodeURIComponent(base);
+    } catch {
+      return base;
+    }
+  }
+  return task.gid;
+}
+
+/** Cheap fingerprint of every task field `getTaskName` depends on. */
+function taskNameSignature(task) {
+  const file = task.files?.[0];
+  return `${task.bittorrent?.info?.name || ''}\u0000${file?.path || ''}\u0000${file?.uris?.[0]?.uri || ''}`;
 }
 
 function abortModalFetch() {
@@ -98,7 +132,21 @@ function abortModalFetch() {
   }
 }
 
+function setCardBusy(gid, busy) {
+  if (busy) {
+    busyGids.add(gid);
+  } else {
+    busyGids.delete(gid);
+  }
+  const ref = taskNodes.get(gid);
+  if (ref) {
+    ref.toggleBtn.disabled = busy;
+    ref.delBtn.disabled = busy;
+  }
+}
+
 async function openProxyModal(ref) {
+  if (isClosing || !rpc || busyGids.has(ref.gid)) return;
   if (!EDITABLE_STATUSES.has(ref.status)) {
     showToast(t('toastProxyNotEditable'), true);
     return;
@@ -127,7 +175,7 @@ async function openProxyModal(ref) {
     loaded = true;
   } catch (err) {
     if (controller.signal.aborted || editingTask?.gid !== targetGid) return;
-    dom.proxyErr.textContent = t('toastReadOptFailed', err.message);
+    dom.proxyErr.textContent = t('toastReadOptFailed', getErrorMessage(err, t('errUnknown')));
     dom.proxyErr.style.display = 'block';
   } finally {
     if (modalAbort === controller) modalAbort = null;
@@ -149,7 +197,6 @@ function createTaskNode(gid) {
   head.className = 'task-head';
   const nameEl = document.createElement('span');
   nameEl.className = 'name';
-  nameEl.dataset.act = 'proxy';
   const badgeEl = document.createElement('span');
   badgeEl.className = 'badge';
   head.append(nameEl, badgeEl);
@@ -170,8 +217,10 @@ function createTaskNode(gid) {
   actions.className = 'actions';
 
   const toggleBtn = document.createElement('button');
+  toggleBtn.type = 'button';
   toggleBtn.dataset.act = 'toggle';
   const delBtn = document.createElement('button');
+  delBtn.type = 'button';
   delBtn.className = 'danger';
   delBtn.dataset.act = 'delete';
   delBtn.textContent = labels.btnDelete;
@@ -180,18 +229,17 @@ function createTaskNode(gid) {
   card.append(head, meta, bar, actions);
 
   return {
-    gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn,
-    status: '', name: '', isEditable: null, sizeText: '', speedText: '', widthStr: ''
+    gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, delBtn,
+    status: '', name: '', nameSig: null, isEditable: null,
+    rawTotal: null, rawDone: null, rawSpeed: null,
+    sizeText: '', speedText: '', scaleStr: '0.0000'
   };
 }
 
 function updateTaskNode(ref, task) {
-  const total = Number(task.totalLength) || 0;
-  const done = Number(task.completedLength) || 0;
-  const pct = total > 0 ? Math.max(0, Math.min(100, (done / total) * 100)) : (task.status === 'complete' ? 100 : 0);
-  const pctStr = pct.toFixed(1);
-
-  const name = getTaskName(task);
+  const nameSig = taskNameSignature(task);
+  const name = nameSig === ref.nameSig ? ref.name : getTaskName(task);
+  ref.nameSig = nameSig;
   const isEditable = EDITABLE_STATUSES.has(task.status);
   const nameChanged = ref.name !== name;
   const editableChanged = ref.isEditable !== isEditable;
@@ -205,6 +253,17 @@ function updateTaskNode(ref, task) {
     ref.isEditable = isEditable;
     ref.nameEl.title = isEditable ? t('taskProxyTooltip', name) : name;
     ref.nameEl.className = isEditable ? 'name editable' : 'name';
+    if (isEditable) {
+      ref.nameEl.dataset.act = 'proxy';
+      ref.nameEl.tabIndex = 0;
+      ref.nameEl.setAttribute('role', 'button');
+    } else {
+      // Finished tasks cannot change proxy; keep the name inert instead of
+      // answering clicks with an error toast.
+      delete ref.nameEl.dataset.act;
+      ref.nameEl.removeAttribute('tabindex');
+      ref.nameEl.removeAttribute('role');
+    }
   }
 
   if (statusChanged) {
@@ -224,24 +283,41 @@ function updateTaskNode(ref, task) {
     }
   }
 
-  const sizeText = total > 0
-    ? `${formatBytes(done)} / ${formatBytes(total)} (${pctStr}%)`
-    : (done > 0 ? formatBytes(done) : '0 B');
-  if (ref.sizeText !== sizeText) {
-    ref.sizeText = sizeText;
-    ref.sizeEl.textContent = sizeText;
+  const rawTotal = String(task.totalLength ?? '0');
+  const rawDone = String(task.completedLength ?? '0');
+  if (statusChanged || ref.rawTotal !== rawTotal || ref.rawDone !== rawDone) {
+    ref.rawTotal = rawTotal;
+    ref.rawDone = rawDone;
+    const total = Number(rawTotal) || 0;
+    const done = Number(rawDone) || 0;
+    const pct = total > 0
+      ? Math.max(0, Math.min(100, (done / total) * 100))
+      : (task.status === 'complete' ? 100 : 0);
+    const pctStr = pct.toFixed(1);
+
+    const sizeText = total > 0
+      ? `${formatBytes(done)} / ${formatBytes(total)} (${pctStr}%)`
+      : (done > 0 ? formatBytes(done) : '0 B');
+    if (ref.sizeText !== sizeText) {
+      ref.sizeText = sizeText;
+      ref.sizeEl.textContent = sizeText;
+    }
+
+    const scaleStr = (pct / 100).toFixed(4);
+    if (ref.scaleStr !== scaleStr) {
+      ref.scaleStr = scaleStr;
+      ref.fillEl.style.transform = `scaleX(${scaleStr})`;
+    }
   }
 
-  const speedText = task.status === 'active' ? `↓ ${formatBytes(task.downloadSpeed)}/s` : '';
-  if (ref.speedText !== speedText) {
-    ref.speedText = speedText;
-    ref.speedEl.textContent = speedText;
-  }
-
-  const widthStr = `${pctStr}%`;
-  if (ref.widthStr !== widthStr) {
-    ref.widthStr = widthStr;
-    ref.fillEl.style.width = widthStr;
+  const rawSpeed = task.status === 'active' ? String(task.downloadSpeed ?? '0') : '';
+  if (ref.rawSpeed !== rawSpeed) {
+    ref.rawSpeed = rawSpeed;
+    const speedText = rawSpeed ? `↓ ${formatBytes(rawSpeed)}/s` : '';
+    if (ref.speedText !== speedText) {
+      ref.speedText = speedText;
+      ref.speedEl.textContent = speedText;
+    }
   }
 }
 
@@ -250,20 +326,21 @@ function showMessageState(text, isErr = false) {
   if (lastMessageKey === key && taskNodes.size === 0) return;
   lastMessageKey = key;
   taskNodes.clear();
+  busyGids.clear();
   const box = document.createElement('div');
   box.className = isErr ? 'empty err' : 'empty';
   box.textContent = text;
   dom.list.replaceChildren(box);
 }
 
-function setStatText(text, isOffline = false) {
+function setStatDisplay(key, textFactory, isOffline = false) {
   if (lastStatOffline !== isOffline) {
     lastStatOffline = isOffline;
     dom.stat.className = isOffline ? 'stats offline' : 'stats';
   }
-  if (lastStatText !== text) {
-    lastStatText = text;
-    dom.stat.textContent = text;
+  if (lastStatKey !== key) {
+    lastStatKey = key;
+    dom.stat.textContent = textFactory();
   }
 }
 
@@ -277,11 +354,13 @@ function abortInFlightPoll() {
 function scheduleNext() {
   clearTimeout(pollTimer);
   if (isClosing || document.hidden || !rpc) return;
-  const base = clampPollInterval(currentCfg?.pollIntervalMs);
+  const base = pollIntervalMs;
   let delay = base;
   if (consecutiveFails > 0) {
-    const multiplier = Math.min(4, 1 << Math.min(consecutiveFails, 2));
-    delay = Math.max(base, Math.min(10000, base * multiplier));
+    const multiplier = Math.min(8, 1 << Math.min(consecutiveFails, 3));
+    delay = Math.max(base, Math.min(15000, base * multiplier));
+  } else if (!hasRunningTasks) {
+    delay = Math.min(15000, Math.max(base * 3, 4500));
   }
   pollTimer = setTimeout(refreshOnce, delay);
 }
@@ -307,18 +386,38 @@ async function refreshOnce() {
   pollAbort = controller;
 
   try {
-    const { stat, active, waiting, stopped } = await rpc.fetchDashboard(20, 30, controller.signal);
+    const { stat, active, waiting, stopped } = await rpc.fetchDashboard(20, 20, controller.signal);
     if (isClosing || controller.signal.aborted) return;
 
     consecutiveFails = 0;
-    setStatText(t('popupGlobalStat', [
-      formatBytes(stat.downloadSpeed),
-      formatBytes(stat.uploadSpeed),
-      String(stat.numActive || 0)
-    ]), false);
+    // Aria2 tellWaiting includes paused tasks; only active or truly waiting tasks need fast polling.
+    hasRunningTasks = active.length > 0 || waiting.some(item => item?.status === 'waiting');
 
-    const totalTasks = active.length + waiting.length + stopped.length;
-    if (!totalTasks) {
+    const dlText = formatBytes(stat.downloadSpeed ?? '0');
+    const ulText = formatBytes(stat.uploadSpeed ?? '0');
+    const numActive = String(stat.numActive || 0);
+    setStatDisplay(
+      `ok:${dlText}:${ulText}:${numActive}`,
+      () => t('popupGlobalStat', [dlText, ulText, numActive]),
+      false
+    );
+
+    // aria2 returns results oldest-first and `tellStopped` with a negative
+    // offset yields the newest records last; flip them so the most recently
+    // finished task sits directly under the queue instead of at the bottom.
+    const groups = [active, waiting, stopped.slice().reverse()];
+    const orderedTasks = [];
+    const seenGids = new Set();
+    for (const group of groups) {
+      for (let i = 0; i < group.length; i++) {
+        const item = group[i];
+        if (!item?.gid || seenGids.has(item.gid)) continue;
+        seenGids.add(item.gid);
+        orderedTasks.push(item);
+      }
+    }
+
+    if (!orderedTasks.length) {
       showMessageState(t('popupEmpty'));
       return;
     }
@@ -328,50 +427,40 @@ async function refreshOnce() {
       dom.list.replaceChildren();
     }
 
-    const groups = [active, waiting, stopped];
-    currentGids.clear();
-    for (const group of groups) {
-      for (let i = 0; i < group.length; i++) {
-        if (group[i]?.gid) currentGids.add(group[i].gid);
-      }
-    }
-
     for (const [gid, ref] of taskNodes.entries()) {
-      if (!currentGids.has(gid)) {
+      if (!seenGids.has(gid)) {
         ref.card.remove();
         taskNodes.delete(gid);
+        busyGids.delete(gid);
       }
     }
 
     let cursor = dom.list.firstElementChild;
-    for (const group of groups) {
-      for (let i = 0; i < group.length; i++) {
-        const item = group[i];
-        if (!item?.gid) continue;
-        let ref = taskNodes.get(item.gid);
-        if (!ref) {
-          ref = createTaskNode(item.gid);
-          taskNodes.set(item.gid, ref);
-        }
-        updateTaskNode(ref, item);
-        if (cursor !== ref.card) {
-          dom.list.insertBefore(ref.card, cursor);
-        }
-        cursor = ref.card.nextElementSibling;
+    for (let i = 0; i < orderedTasks.length; i++) {
+      const item = orderedTasks[i];
+      let ref = taskNodes.get(item.gid);
+      if (!ref) {
+        ref = createTaskNode(item.gid);
+        taskNodes.set(item.gid, ref);
       }
+      updateTaskNode(ref, item);
+      if (cursor !== ref.card) {
+        dom.list.insertBefore(ref.card, cursor);
+      }
+      cursor = ref.card.nextElementSibling;
     }
   } catch (err) {
     if (isClosing || (err?.name === 'AbortError' && controller.signal.aborted)) return;
     consecutiveFails++;
-    setStatText(t('popupDisconnected'), true);
-    showMessageState(t('popupRpcFailed', err.message), true);
+    setStatDisplay('offline', () => t('popupDisconnected'), true);
+    showMessageState(t('popupRpcFailed', getErrorMessage(err, t('errUnknown'))), true);
   } finally {
     if (pollAbort === controller) pollAbort = null;
     isPolling = false;
     if (!isClosing) {
       if (needImmediateRefresh) {
         needImmediateRefresh = false;
-        refreshOnce();
+        queueMicrotask(refreshOnce);
       } else {
         scheduleNext();
       }
@@ -379,19 +468,34 @@ async function refreshOnce() {
   }
 }
 
-async function unpauseWithRetry(client, gid) {
-  const delays = [0, 150, 300];
-  let lastErr = null;
-  for (const ms of delays) {
-    if (ms > 0) await new Promise(r => setTimeout(r, ms));
-    try {
-      await client.unpause(gid);
-      return;
-    } catch (err) {
-      lastErr = err;
-    }
+async function removeResultWithRetry(client, gid) {
+  try {
+    await client.removeResult(gid);
+  } catch {
+    await new Promise(r => setTimeout(r, 150));
+    await client.removeResult(gid).catch(() => {});
   }
-  throw lastErr;
+}
+
+function onStorageChanged(changes, area) {
+  if (isClosing || area !== 'local' || !hasConfigChanges(changes)) return;
+  if (!currentCfg) {
+    storageChangedDuringInit = true;
+    return;
+  }
+  applyStorageChanges(currentCfg, changes);
+  if (changes.pollIntervalMs) {
+    pollIntervalMs = currentCfg.pollIntervalMs;
+  }
+  if (changes.rpcUrl || changes.rpcSecret) {
+    abortInFlightPoll();
+    abortModalFetch();
+    if (dom?.proxyDlg?.open) dom.proxyDlg.close();
+    rpc = new Aria2RPC(currentCfg.rpcUrl, currentCfg.rpcSecret);
+    triggerRefresh(true);
+  } else if (changes.pollIntervalMs && !isPolling) {
+    scheduleNext();
+  }
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
@@ -413,20 +517,26 @@ document.addEventListener('DOMContentLoaded', async () => {
     proxySaveBtn: document.getElementById('proxySaveBtn')
   };
 
-  currentCfg = await getConfig();
+  ext.storage.onChanged.addListener(onStorageChanged);
+  let loadedCfg = await getConfig();
+  if (storageChangedDuringInit && !isClosing) {
+    storageChangedDuringInit = false;
+    loadedCfg = await getConfig();
+  }
   if (isClosing) return;
+  currentCfg = loadedCfg;
+  pollIntervalMs = currentCfg.pollIntervalMs;
   rpc = new Aria2RPC(currentCfg.rpcUrl, currentCfg.rpcSecret);
 
-  ext.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !currentCfg) return;
-    applyStorageChanges(currentCfg, changes);
-    if (changes.rpcUrl || changes.rpcSecret) {
-      abortInFlightPoll();
-      rpc = new Aria2RPC(currentCfg.rpcUrl, currentCfg.rpcSecret);
-      triggerRefresh(true);
-    } else if (changes.pollIntervalMs && !isPolling) {
-      scheduleNext();
-    }
+  dom.list.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const target = e.target.closest('[data-act="proxy"]');
+    if (!target) return;
+    const card = target.closest('.task');
+    const ref = card ? taskNodes.get(card.dataset.gid) : null;
+    if (!ref || !ref.isEditable) return;
+    e.preventDefault();
+    openProxyModal(ref);
   });
 
   dom.list.addEventListener('click', async (e) => {
@@ -442,7 +552,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
-    target.disabled = true;
+    if (!rpc || busyGids.has(ref.gid)) return;
+    setCardBusy(ref.gid, true);
     const activeRpc = rpc;
     try {
       if (act === 'toggle') {
@@ -455,36 +566,48 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (STOPPED_STATUSES.has(ref.status)) {
           await activeRpc.removeResult(ref.gid);
         } else {
-          await activeRpc.remove(ref.gid);
-          await activeRpc.removeResult(ref.gid).catch(() => {});
+          try {
+            await activeRpc.remove(ref.gid);
+            await removeResultWithRetry(activeRpc, ref.gid);
+          } catch (removeErr) {
+            try {
+              await activeRpc.removeResult(ref.gid);
+            } catch {
+              throw removeErr;
+            }
+          }
         }
       }
       triggerRefresh(true);
     } catch (err) {
-      showToast(t(act === 'delete' ? 'toastDeleteFailed' : 'toastActionFailed', err.message), true);
+      showToast(t(act === 'delete' ? 'toastDeleteFailed' : 'toastActionFailed', getErrorMessage(err, t('errUnknown'))), true);
     } finally {
-      target.disabled = false;
+      setCardBusy(ref.gid, false);
     }
   });
 
-  dom.openOptions.onclick = () => ext.runtime.openOptionsPage();
+  dom.openOptions.addEventListener('click', () => {
+    Promise.resolve(ext.runtime.openOptionsPage()).catch(() => {});
+  });
 
-  dom.purgeBtn.onclick = async () => {
+  dom.purgeBtn.addEventListener('click', async () => {
+    if (isClosing || !rpc || dom.purgeBtn.disabled) return;
     dom.purgeBtn.disabled = true;
     try {
       await rpc.purgeDownloadResult();
       showToast(t('toastPurged'));
       triggerRefresh(true);
     } catch (err) {
-      showToast(t('toastPurgeFailed', err.message), true);
+      showToast(t('toastPurgeFailed', getErrorMessage(err, t('errUnknown'))), true);
     } finally {
       dom.purgeBtn.disabled = false;
     }
-  };
+  });
 
   async function submitUri() {
+    if (isClosing || !rpc || dom.addBtn.disabled) return;
     const url = dom.uriInput.value.trim();
-    if (!url || dom.addBtn.disabled) return;
+    if (!url) return;
     if (!isSupportedDownloadUrl(url)) {
       showToast(t('errUnsupportedUrl'), true);
       return;
@@ -492,7 +615,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     dom.addBtn.disabled = true;
 
     const options = {};
-    const globalProxy = normalizeProxy(currentCfg.globalProxy);
+    const globalProxy = getSafeProxy(currentCfg.globalProxy);
     if (globalProxy) options['all-proxy'] = globalProxy;
 
     try {
@@ -501,12 +624,12 @@ document.addEventListener('DOMContentLoaded', async () => {
       showToast(t('toastAdded'));
       triggerRefresh(true);
     } catch (err) {
-      showToast(t('toastAddFailed', err.message), true);
+      showToast(t('toastAddFailed', getErrorMessage(err, t('errUnknown'))), true);
     } finally {
       dom.addBtn.disabled = false;
     }
   }
-  dom.addBtn.onclick = submitUri;
+  dom.addBtn.addEventListener('click', submitUri);
   dom.uriInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing) submitUri();
   });
@@ -516,9 +639,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     editingTask = null;
   });
 
-  dom.proxyCancelBtn.onclick = () => {
+  dom.proxyCancelBtn.addEventListener('click', () => {
     dom.proxyDlg.close();
-  };
+  });
 
   dom.proxyInput.addEventListener('input', () => {
     if (dom.proxyErr.style.display === 'block') {
@@ -527,10 +650,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   async function saveTaskProxy() {
-    if (!editingTask || dom.proxySaveBtn.disabled) return;
-    const rawProxy = dom.proxyInput.value.trim();
-    if (isSocksProxy(rawProxy)) {
-      dom.proxyErr.textContent = t('errSocksProxyUnsupported');
+    if (isClosing || !editingTask || dom.proxySaveBtn.disabled) return;
+    const check = validateProxy(dom.proxyInput.value);
+    if (!check.ok) {
+      dom.proxyErr.textContent = t(check.errorKey);
       dom.proxyErr.style.display = 'block';
       return;
     }
@@ -538,25 +661,40 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const { gid, status } = editingTask;
     const liveStatus = taskNodes.get(gid)?.status || status;
-    const proxyVal = normalizeProxy(rawProxy);
-    dom.proxyDlg.close();
+    if (!EDITABLE_STATUSES.has(liveStatus)) {
+      dom.proxyDlg.close();
+      showToast(t('toastProxyNotEditable'), true);
+      return;
+    }
+    if (busyGids.has(gid)) return;
 
-    const activeRpc = rpc;
+    const proxyVal = check.value;
+    dom.proxyDlg.close();
+    setCardBusy(gid, true);
+
     try {
-      await activeRpc.changeOption(gid, { 'all-proxy': proxyVal });
-      if (liveStatus === 'active') {
-        const paused = await activeRpc.forcePause(gid).then(() => true, () => false);
-        if (paused) {
-          await unpauseWithRetry(activeRpc, gid);
-        }
+      const resp = await ext.runtime.sendMessage({
+        type: 'applyTaskProxy',
+        gid,
+        proxy: proxyVal,
+        needReconnect: liveStatus === 'active'
+      });
+      if (!resp?.ok) {
+        throw new Error(resp?.error || t('errUnknown'));
       }
-      showToast(proxyVal ? t('toastProxyApplied', proxyVal) : t('toastProxyCleared'));
+      if (resp.resumed === false) {
+        showToast(t('toastProxyAppliedNotResumed'), true);
+      } else {
+        showToast(proxyVal ? t('toastProxyApplied', proxyVal) : t('toastProxyCleared'));
+      }
       triggerRefresh(true);
     } catch (err) {
-      showToast(t('toastProxySaveFailed', err.message), true);
+      showToast(t('toastProxySaveFailed', getErrorMessage(err, t('errUnknown'))), true);
+    } finally {
+      setCardBusy(gid, false);
     }
   }
-  dom.proxySaveBtn.onclick = saveTaskProxy;
+  dom.proxySaveBtn.addEventListener('click', saveTaskProxy);
   dom.proxyInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing) saveTaskProxy();
   });
@@ -581,4 +719,7 @@ window.addEventListener('pagehide', () => {
   clearTimeout(toastTimer);
   abortInFlightPoll();
   abortModalFetch();
+  try {
+    ext.storage.onChanged.removeListener(onStorageChanged);
+  } catch {}
 });

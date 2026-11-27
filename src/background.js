@@ -1,11 +1,19 @@
 import {
   ext,
   getConfig,
-  normalizeProxy,
-  isHttpUrl,
+  getSafeProxy,
+  validateProxy,
+  sanitizeHeaderValue,
+  extractFilename,
+  parseHttpUrl,
   parseSupportedUrl,
   isSupportedDownloadUrl,
-  applyStorageChanges
+  parseExcludedDomains,
+  isHostExcluded,
+  hasConfigChanges,
+  applyStorageChanges,
+  getErrorMessage,
+  hasCookiePermission
 } from './lib/ext.js';
 import { t } from './lib/i18n.js';
 import { Aria2RPC } from './lib/rpc.js';
@@ -14,12 +22,15 @@ let cachedCfg = null;
 let cfgPromise = null;
 let cfgVersion = 0;
 let cachedRpc = null;
-let excludedList = [];
+let excludedSet = new Set();
 let menuSetupPromise = null;
 let notifyIconUrl = '';
 
 const handledIds = new Map();
 const HANDLED_TTL_MS = 15000;
+const NON_RETRYABLE_UNPAUSE_RE = /not found/i;
+const NOTIFY_DEDUPE_MS = 8000;
+let lastNotify = { key: '', at: 0 };
 
 function markHandled(id) {
   const now = Date.now();
@@ -44,45 +55,21 @@ function isHandled(id) {
   return true;
 }
 
-function parseExcluded(text = '') {
-  if (typeof text !== 'string' || !text) return [];
-  const set = new Set();
-  for (const raw of text.split(/\r?\n/)) {
-    let s = raw.trim().toLowerCase();
-    if (!s) continue;
-    if (s.includes('://')) {
-      try { s = new URL(s).hostname.toLowerCase(); } catch {}
-    } else if (s.startsWith('[')) {
-      const m = s.match(/^\[[^\]]+\]/);
-      if (m) {
-        try { s = new URL(`http://${m[0]}`).hostname.toLowerCase(); } catch { s = m[0]; }
-      }
-    } else {
-      s = s.split('/')[0];
-      const firstColon = s.indexOf(':');
-      if (firstColon !== -1) {
-        if (s.indexOf(':', firstColon + 1) !== -1) {
-          try { s = new URL(`http://[${s}]`).hostname.toLowerCase(); } catch {}
-        } else {
-          s = s.slice(0, firstColon);
-        }
-      }
-    }
-    s = s.replace(/^(\*\.)+|\.+$/g, '').replace(/^\.+/, '');
-    if (s) set.add(s);
-  }
-  return [...set];
-}
-
 function ensureConfig() {
   if (cachedCfg) return Promise.resolve(cachedCfg);
   if (!cfgPromise) {
     const version = cfgVersion;
     const p = getConfig()
       .then((cfg) => {
-        if (version !== cfgVersion) return ensureConfig();
+        // A storage write landed while the read was in flight: re-read so we
+        // never pin a stale snapshot. Retrying (instead of returning another
+        // in-flight promise) keeps this chain from resolving to itself.
+        if (version !== cfgVersion) return getConfig();
+        return cfg;
+      })
+      .then((cfg) => {
         cachedCfg = cfg;
-        excludedList = parseExcluded(cfg.excludedDomains);
+        excludedSet = parseExcludedDomains(cfg.excludedDomains);
         return cfg;
       })
       .finally(() => {
@@ -103,7 +90,7 @@ function getRpcClient(cfg) {
 }
 
 ext.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'local') return;
+  if (area !== 'local' || !hasConfigChanges(changes)) return;
   cfgVersion++;
   if (!cachedCfg) {
     cfgPromise = null;
@@ -111,7 +98,7 @@ ext.storage.onChanged.addListener((changes, area) => {
   }
   applyStorageChanges(cachedCfg, changes);
   if (changes.excludedDomains) {
-    excludedList = parseExcluded(cachedCfg.excludedDomains);
+    excludedSet = parseExcludedDomains(cachedCfg.excludedDomains);
   }
   if (changes.rpcUrl || changes.rpcSecret) {
     cachedRpc = null;
@@ -145,24 +132,50 @@ function setupContextMenu() {
 ext.runtime.onInstalled.addListener(setupContextMenu);
 ext.runtime.onStartup?.addListener(setupContextMenu);
 
-function isExcludedHost(hostname) {
-  if (!excludedList.length || !hostname) return false;
-  const host = hostname.toLowerCase();
-  return excludedList.some(domain => host === domain || host.endsWith(`.${domain}`));
+function isDownloadExcluded(item, parsedFinalUrl) {
+  if (!excludedSet.size) return false;
+  if (parsedFinalUrl?.hostname && isHostExcluded(excludedSet, parsedFinalUrl.hostname)) return true;
+  if (item?.finalUrl && item?.url && item.url !== item.finalUrl) {
+    const parsedInitial = parseSupportedUrl(item.url);
+    if (parsedInitial?.hostname && isHostExcluded(excludedSet, parsedInitial.hostname)) return true;
+  }
+  return false;
 }
 
 async function buildHeaders(url, referer, forwardCookies, { incognito = false, cookieStoreId = '' } = {}) {
   const headers = [];
-  if (isHttpUrl(url) && isHttpUrl(referer)) headers.push(`Referer: ${referer}`);
-  if (forwardCookies && ext.cookies && isHttpUrl(url)) {
+  const parsedTarget = parseHttpUrl(url);
+  if (!parsedTarget) return headers;
+
+  const parsedRef = parseHttpUrl(referer);
+  if (parsedRef && !(parsedRef.protocol === 'https:' && parsedTarget.protocol === 'http:')) {
+    parsedRef.hash = '';
+    parsedRef.username = '';
+    parsedRef.password = '';
+    const safeReferer = sanitizeHeaderValue(parsedRef.href);
+    if (safeReferer) headers.push(`Referer: ${safeReferer}`);
+  }
+
+  if (forwardCookies && ext.cookies) {
+    // Chromium DownloadItem omits cookieStoreId; skip cookie forwarding in incognito
+    // to prevent leaking standard-profile cookies into private downloads.
     if (incognito && !cookieStoreId) return headers;
     try {
-      const hasPerm = await ext.permissions.contains({ permissions: ['cookies'] });
-      if (hasPerm) {
-        const query = cookieStoreId ? { url, storeId: cookieStoreId } : { url };
+      if (await hasCookiePermission()) {
+        parsedTarget.hash = '';
+        parsedTarget.username = '';
+        parsedTarget.password = '';
+        const targetHref = parsedTarget.href;
+        const query = cookieStoreId ? { url: targetHref, storeId: cookieStoreId } : { url: targetHref };
         const cookies = await ext.cookies.getAll(query);
-        if (cookies.length) {
-          headers.push(`Cookie: ${cookies.map(c => `${c.name}=${c.value}`).join('; ')}`);
+        if (cookies?.length) {
+          const pairs = [];
+          for (const c of cookies) {
+            const name = sanitizeHeaderValue(c.name);
+            const value = sanitizeHeaderValue(c.value);
+            if (name) pairs.push(`${name}=${value}`);
+          }
+          if (pairs.length) headers.push(`Cookie: ${pairs.join('; ')}`);
         }
       }
     } catch {}
@@ -172,38 +185,100 @@ async function buildHeaders(url, referer, forwardCookies, { incognito = false, c
 
 function notify(title, message) {
   try {
+    const safeTitle = String(title || t('extName'));
+    const safeMessage = String(message || t('errUnknown'));
+    // An unreachable aria2 makes every intercepted download report the same
+    // failure; suppress identical popups so the user does not get a storm.
+    const key = `${safeTitle}\u0000${safeMessage}`;
+    const now = Date.now();
+    if (key === lastNotify.key && now - lastNotify.at < NOTIFY_DEDUPE_MS) return;
+    lastNotify = { key, at: now };
+
     if (!notifyIconUrl) notifyIconUrl = ext.runtime.getURL('icons/icon128.png');
     const res = ext.notifications.create({
       type: 'basic',
       iconUrl: notifyIconUrl,
-      title: String(title || t('extName')),
-      message: String(message || t('errUnknown'))
+      title: safeTitle,
+      message: safeMessage
     });
     res?.catch?.(() => {});
   } catch {}
 }
 
 async function dispatchToAria2(url, { filename = '', referer = '', incognito = false, cookieStoreId = '' } = {}) {
+  const cleanUrl = typeof url === 'string' ? url.trim() : '';
+  if (!isSupportedDownloadUrl(cleanUrl)) throw new Error(t('errUnsupportedUrl'));
+
   const cfg = await ensureConfig();
   const rpc = getRpcClient(cfg);
   const options = {};
   if (filename) options.out = filename;
 
-  const globalProxy = normalizeProxy(cfg.globalProxy);
+  const globalProxy = getSafeProxy(cfg.globalProxy);
   if (globalProxy) options['all-proxy'] = globalProxy;
 
-  const headers = await buildHeaders(url, referer, cfg.forwardCookies, { incognito, cookieStoreId });
+  const headers = await buildHeaders(cleanUrl, referer, cfg.forwardCookies, { incognito, cookieStoreId });
   if (headers.length) options.header = headers;
 
-  await rpc.addUri(url, options);
-  const label = filename || (url.length > 60 ? `${url.slice(0, 59)}…` : url);
+  const gid = await rpc.addUri(cleanUrl, options);
+  const label = filename || (cleanUrl.length > 60 ? `${cleanUrl.slice(0, 59)}…` : cleanUrl);
   notify(t('extName'), t('notifyAdded', label));
+  return typeof gid === 'string' ? gid : '';
 }
+
+/**
+ * Aria2 only accepts `unpause` once the group actually reached the waiting
+ * queue, which can lag behind `forcePause` by several engine cycles on slow
+ * or saturated links. Retry across that window instead of failing the whole
+ * "apply proxy" action; resolve `true` when the task is running again.
+ */
+async function resumeAfterPause(client, gid) {
+  const delays = [150, 300, 600, 1200, 2000];
+  for (const ms of delays) {
+    await new Promise(r => setTimeout(r, ms));
+    try {
+      await client.unpause(gid);
+      return true;
+    } catch (err) {
+      if (err?.nonRetryable || NON_RETRYABLE_UNPAUSE_RE.test(err?.message || '')) return false;
+    }
+  }
+  return false;
+}
+
+async function handleApplyTaskProxy({ gid, proxy, needReconnect }) {
+  if (typeof gid !== 'string' || !gid) throw new Error(t('errBadRpcResponse'));
+  const check = validateProxy(proxy);
+  if (!check.ok) throw new Error(t(check.errorKey));
+
+  const cfg = await ensureConfig();
+  const rpc = getRpcClient(cfg);
+  await rpc.changeOption(gid, { 'all-proxy': check.value });
+
+  let resumed = true;
+  if (needReconnect) {
+    // aria2 may already have queued the pause itself (active groups get
+    // pause-requested when options are applied), so resume unconditionally.
+    await rpc.forcePause(gid).catch(() => {});
+    resumed = await resumeAfterPause(rpc, gid);
+  }
+  return { proxy: check.value, resumed };
+}
+
+ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (sender?.id !== ext.runtime.id) return;
+  if (msg?.type !== 'applyTaskProxy') return;
+  handleApplyTaskProxy(msg).then(
+    (res) => sendResponse({ ok: true, ...res }),
+    (err) => sendResponse({ ok: false, error: getErrorMessage(err, t('errUnknown')) })
+  );
+  return true;
+});
 
 ext.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== 'send-to-aria2' || !info.linkUrl) return;
   if (!isSupportedDownloadUrl(info.linkUrl)) {
-    notify(t('notifyConnectFailed'), t('errUnsupportedUrl'));
+    notify(t('extName'), t('errUnsupportedUrl'));
     return;
   }
   try {
@@ -213,25 +288,20 @@ ext.contextMenus.onClicked.addListener(async (info, tab) => {
       cookieStoreId: tab?.cookieStoreId || ''
     });
   } catch (err) {
-    notify(t('notifyConnectFailed'), err.message);
+    notify(t('notifyConnectFailed'), getErrorMessage(err, t('errUnknown')));
   }
 });
 
-function extractFilename(pathStr) {
-  if (!pathStr) return '';
-  const name = (pathStr.split(/[\\/]/).pop() || '').trim();
-  return (name === '.' || name === '..') ? '' : name;
-}
-
 function getCandidateUrl(item) {
-  if (!item || isHandled(item.id)) return null;
+  if (!item || item.id == null || isHandled(item.id)) return null;
   if (item.state && item.state !== 'in_progress') return null;
   return parseSupportedUrl(item.finalUrl || item.url);
 }
 
 function shouldInterceptSync(item, parsedUrl, cfg) {
-  if (!cfg?.interceptEnabled || !parsedUrl || isExcludedHost(parsedUrl.hostname)) return false;
-  const minBytes = (Number(cfg.minSizeMB) || 0) * 1024 * 1024;
+  if (!cfg?.interceptEnabled || !parsedUrl || isDownloadExcluded(item, parsedUrl)) return false;
+  // cfg comes from normalizeConfig(), so minSizeMB is already a clamped number.
+  const minBytes = cfg.minSizeMB * 1024 * 1024;
   if (minBytes <= 0) return true;
   const size = item.fileSize > 0 ? item.fileSize : (item.totalBytes > 0 ? item.totalBytes : -1);
   return !(size > 0 && size < minBytes);
@@ -239,12 +309,7 @@ function shouldInterceptSync(item, parsedUrl, cfg) {
 
 async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecked = false) {
   if (!prechecked) {
-    let cfg;
-    try {
-      cfg = await ensureConfig();
-    } catch {
-      return false;
-    }
+    const cfg = await ensureConfig();
     if (isHandled(item.id) || !shouldInterceptSync(item, parsedUrl, cfg)) return false;
   }
 
@@ -259,7 +324,7 @@ async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecke
 
   try {
     const filename = extractFilename(item.filename);
-    await dispatchToAria2(targetUrl, {
+    const gid = await dispatchToAria2(targetUrl, {
       filename,
       referer: item.referrer || '',
       incognito: Boolean(item.incognito),
@@ -268,13 +333,20 @@ async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecke
     const canceled = await ext.downloads.cancel(item.id).then(() => true, () => false);
     if (canceled) {
       await ext.downloads.erase({ id: item.id }).catch(() => {});
+      return true;
     }
-    return canceled;
+    // The browser download survived the cancel: hand it back to the user and
+    // drop the aria2 duplicate so the file is not downloaded twice.
+    if (gid) {
+      const cfg = await ensureConfig();
+      await getRpcClient(cfg).remove(gid).catch(() => {});
+    }
+    return false;
   } catch (err) {
     if (!holdSuggest) {
       await ext.downloads.resume(item.id).catch(() => {});
     }
-    notify(t('notifyFallbackTitle'), t('notifyFallbackBody', err.message));
+    notify(t('notifyFallbackTitle'), t('notifyFallbackBody', getErrorMessage(err, t('errUnknown'))));
     return false;
   }
 }
@@ -307,6 +379,8 @@ if (ext.downloads.onDeterminingFilename) {
     if (cachedCfg && !cachedCfg.interceptEnabled) return;
     const parsedUrl = getCandidateUrl(item);
     if (!parsedUrl) return;
-    interceptDownload(item, parsedUrl, false, false).catch(() => {});
+    const warmChecked = Boolean(cachedCfg);
+    if (warmChecked && !shouldInterceptSync(item, parsedUrl, cachedCfg)) return;
+    interceptDownload(item, parsedUrl, false, warmChecked).catch(() => {});
   });
 }

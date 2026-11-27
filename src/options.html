@@ -71,37 +71,38 @@
     </div>
 
     <label><span data-i18n="optRpcUrl">RPC Endpoint URL</span>
-      <input id="rpcUrl" type="text" placeholder="http://127.0.0.1:6800/jsonrpc" />
+      <input id="rpcUrl" type="text" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:6800/jsonrpc" />
+      <div class="hint" data-i18n="optRpcUrlHint"></div>
     </label>
 
     <label><span data-i18n="optRpcSecret">RPC Secret Token</span>
-      <input id="rpcSecret" type="password" data-i18n-placeholder="optRpcSecretPlaceholder" />
+      <input id="rpcSecret" type="password" autocomplete="new-password" spellcheck="false" data-i18n-placeholder="optRpcSecretPlaceholder" />
     </label>
 
     <label><span data-i18n="optGlobalProxy">Global Proxy URL (HTTP / HTTPS)</span>
-      <input id="globalProxy" type="text" data-i18n-placeholder="optGlobalProxyPlaceholder" />
+      <input id="globalProxy" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="optGlobalProxyPlaceholder" />
       <div class="hint" data-i18n="optGlobalProxyHint"></div>
     </label>
 
     <label><span data-i18n="optMinSize">Minimum Intercept File Size (MB)</span>
-      <input id="minSizeMB" type="number" min="0" step="any" />
+      <input id="minSizeMB" type="number" min="0" max="1048576" step="any" />
     </label>
 
     <label><span data-i18n="optPollInterval">Popup Refresh Interval (ms)</span>
-      <input id="pollIntervalMs" type="number" min="500" />
+      <input id="pollIntervalMs" type="number" min="500" max="60000" step="100" />
     </label>
 
     <label><span data-i18n="optExcludedDomains">Excluded Domains (one per line)</span>
-      <textarea id="excludedDomains" rows="4"></textarea>
+      <textarea id="excludedDomains" rows="4" spellcheck="false"></textarea>
     </label>
 
     <label class="row"><input id="interceptEnabled" type="checkbox" /><span data-i18n="optInterceptEnabled"></span></label>
     <label class="row"><input id="forwardCookies" type="checkbox" /><span data-i18n="optForwardCookies"></span></label>
 
     <div class="btns">
-      <button id="saveBtn" data-i18n="optSaveBtn">Save Settings</button>
-      <button id="testBtn" class="sec" data-i18n="optTestBtn">Test RPC Connection</button>
-      <span id="msg"></span>
+      <button id="saveBtn" type="button" data-i18n="optSaveBtn">Save Settings</button>
+      <button id="testBtn" type="button" class="sec" data-i18n="optTestBtn">Test RPC Connection</button>
+      <span id="msg" role="status" aria-live="polite"></span>
     </div>
   </div>
   <script type="module" src="options.js"></script>

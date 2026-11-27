@@ -5,10 +5,10 @@
   <title data-i18n="extName">Aria2 Download</title>
   <link rel="stylesheet" href="theme.css">
   <style>
-    * { margin: 0; padding: 0; }
     body {
       width: 410px;
       max-height: 560px;
+      overflow: hidden;
       font-size: 13px;
       line-height: 1.45;
       display: flex;
@@ -23,6 +23,7 @@
       padding: 10px 14px;
       background: var(--surface);
       border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
     }
     .brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
     .brand img { width: 20px; height: 20px; border-radius: 5px; flex-shrink: 0; }
@@ -44,6 +45,7 @@
       padding: 10px 14px;
       background: var(--surface);
       border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
     }
 
     input[type="text"] {
@@ -93,6 +95,7 @@
       background: var(--accent-soft);
       color: var(--accent);
       border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
     }
     #toast.err { background: var(--danger-soft); color: var(--danger); }
 
@@ -112,6 +115,7 @@
       border-radius: 8px;
       padding: 10px 12px;
       box-shadow: var(--shadow);
+      contain: layout style;
     }
     .task-head {
       display: flex;
@@ -129,6 +133,7 @@
     }
     .name.editable { cursor: pointer; transition: color 0.15s; }
     .name.editable:hover { color: var(--accent); text-decoration: underline; }
+    .name.editable:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
     .badge {
       font-size: 11px;
       padding: 1px 7px;
@@ -153,13 +158,17 @@
     }
     .bar { height: 5px; background: var(--bar-bg); border-radius: 999px; overflow: hidden; }
     .fill {
+      width: 100%;
       height: 100%;
       background: linear-gradient(90deg, #2563eb, #06b6d4);
       border-radius: 999px;
-      transition: width 0.25s ease;
+      transform-origin: left center;
+      transform: scaleX(0);
+      transition: transform 0.25s ease;
     }
     .fill.complete { background: var(--ok); }
-    .fill.error { background: var(--danger); }
+    .fill.paused, .fill.waiting { background: var(--warn); }
+    .fill.error, .fill.removed { background: var(--danger); }
 
     .actions { display: flex; gap: 6px; margin-top: 8px; justify-content: flex-end; }
     .actions button { font-size: 11px; padding: 3px 8px; }
@@ -198,28 +207,28 @@
       <span class="stats" id="globalStat" data-i18n="popupConnecting">Connecting...</span>
     </div>
     <div class="head-btns">
-      <button id="purgeBtn" data-i18n="popupPurge" data-i18n-title="popupPurgeTitle">Clear Done</button>
-      <button id="openOptions" data-i18n="popupSettings">Settings</button>
+      <button id="purgeBtn" type="button" data-i18n="popupPurge" data-i18n-title="popupPurgeTitle">Clear Done</button>
+      <button id="openOptions" type="button" data-i18n="popupSettings">Settings</button>
     </div>
   </header>
 
   <div class="toolbar">
-    <input id="uriInput" type="text" data-i18n-placeholder="popupUriPlaceholder" />
-    <button id="addBtn" class="primary" data-i18n="popupAddBtn">Download</button>
+    <input id="uriInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="popupUriPlaceholder" />
+    <button id="addBtn" type="button" class="primary" data-i18n="popupAddBtn">Download</button>
   </div>
 
-  <div id="toast"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
   <div id="list"></div>
 
-  <dialog id="proxyDialog">
-    <div class="dlg-title" data-i18n="proxyDlgTitle">Task Proxy Settings</div>
+  <dialog id="proxyDialog" aria-labelledby="proxyDlgTitle">
+    <div class="dlg-title" id="proxyDlgTitle" data-i18n="proxyDlgTitle">Task Proxy Settings</div>
     <div class="dlg-sub" id="proxyTaskName"></div>
-    <input id="taskProxyInput" type="text" data-i18n-placeholder="proxyDlgPlaceholder" />
+    <input id="taskProxyInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="proxyDlgPlaceholder" />
     <div class="dlg-err" id="proxyDlgErr"></div>
     <div class="dlg-hint" data-i18n="proxyDlgHint"></div>
     <div class="dlg-actions">
-      <button id="proxyCancelBtn" data-i18n="proxyDlgCancel">Cancel</button>
-      <button id="proxySaveBtn" class="primary" data-i18n="proxyDlgSave">Save & Apply</button>
+      <button id="proxyCancelBtn" type="button" data-i18n="proxyDlgCancel">Cancel</button>
+      <button id="proxySaveBtn" type="button" class="primary" data-i18n="proxyDlgSave">Save & Apply</button>
     </div>
   </dialog>
 

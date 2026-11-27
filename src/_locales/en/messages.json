@@ -40,7 +40,7 @@
     "message": "Cannot connect to Aria2 RPC URL. Please verify the service is running."
   },
   "errUnauthorized": {
-    "message": "Unauthorized. Please check your RPC secret token."
+    "message": "Unauthorized. Please check the RPC secret token or the credentials embedded in the RPC URL."
   },
   "errInvalidRpcUrl": {
     "message": "Invalid RPC URL. Must start with http:// or https://."
@@ -226,6 +226,9 @@
   "toastProxyCleared": {
     "message": "Task proxy cleared (switched to direct)."
   },
+  "toastProxyAppliedNotResumed": {
+    "message": "Task proxy applied, but the task could not be resumed automatically. Please resume it manually."
+  },
   "toastProxySaveFailed": {
     "message": "Failed to update proxy: $1",
     "placeholders": {
@@ -242,6 +245,9 @@
   },
   "optRpcUrl": {
     "message": "RPC Endpoint URL"
+  },
+  "optRpcUrlHint": {
+    "message": "Basic auth is supported: http://user:password@127.0.0.1:6800/jsonrpc (use HTTPS for remote hosts)."
   },
   "optRpcSecret": {
     "message": "RPC Secret Token"
@@ -262,7 +268,7 @@
     "message": "Minimum Intercept File Size (MB, 0 = intercept all)"
   },
   "optPollInterval": {
-    "message": "Popup Refresh Interval (ms, min 500)"
+    "message": "Popup Refresh Interval (ms, 500-60000)"
   },
   "optExcludedDomains": {
     "message": "Excluded Domains (one per line)"
@@ -309,5 +315,8 @@
   },
   "errUnsupportedUrl": {
     "message": "Unsupported link protocol. Only HTTP, HTTPS, FTP, and Magnet links are supported."
+  },
+  "errInvalidProxy": {
+    "message": "Invalid proxy address. Use an HTTP/HTTPS proxy such as http://127.0.0.1:7890."
   }
 }

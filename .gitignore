@@ -1,0 +1,21 @@
+# Build output
+dist/
+release/
+release-notes.md
+*.zip
+*.crx
+*.xpi
+
+# Dependencies / tooling
+node_modules/
+.npm/
+.pnpm-store/
+
+# Editor & OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*~

@@ -1,7 +1,7 @@
-import { isHttpUrl } from './ext.js';
+import { parseHttpUrl } from './ext.js';
 import { t } from './i18n.js';
 
-const TASK_KEYS = [
+const TASK_KEYS = Object.freeze([
   'gid',
   'status',
   'totalLength',
@@ -9,33 +9,94 @@ const TASK_KEYS = [
   'downloadSpeed',
   'files',
   'bittorrent'
-];
+]);
 
 class RpcError extends Error {
-  constructor(message) {
+  constructor(message, nonRetryable = false) {
     super(message);
+    this.name = 'RpcError';
     this.isFormatted = true;
+    this.nonRetryable = nonRetryable;
   }
 }
 
-function formatRpcError(err) {
-  if (err?.isFormatted) return err.message;
-  if (err?.name === 'AbortError') return t('errTimeout');
-  if (err instanceof SyntaxError) return t('errBadRpcResponse');
+function formatRpcErrorDetail(errObj, fallback = '') {
+  if (errObj && typeof errObj === 'object') {
+    if (typeof errObj.message === 'string' && errObj.message) return errObj.message;
+    if (errObj.code !== undefined && errObj.code !== null) return t('errCode', String(errObj.code));
+  }
+  return fallback || t('errUnknown');
+}
+
+function clampCount(value, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(1000, Math.round(n));
+}
+
+function decodeUrlComponent(value) {
+  if (!value) return '';
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function toBase64Utf8(text) {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+/**
+ * `fetch()` refuses URLs that carry userinfo ("Request cannot be constructed
+ * from a URL that includes credentials"), so turn `http://user:pw@host/jsonrpc`
+ * into a credential-free endpoint plus an `Authorization: Basic` header.
+ */
+function splitEndpointCredentials(rawUrl) {
+  const parsed = parseHttpUrl(rawUrl);
+  if (!parsed) return { valid: false, endpoint: rawUrl, authHeader: '' };
+
+  const user = decodeUrlComponent(parsed.username);
+  const pass = decodeUrlComponent(parsed.password);
+  if (!user && !pass) return { valid: true, endpoint: rawUrl, authHeader: '' };
+
+  let authHeader = '';
+  try {
+    authHeader = `Basic ${toBase64Utf8(`${user}:${pass}`)}`;
+  } catch {
+    authHeader = '';
+  }
+  parsed.username = '';
+  parsed.password = '';
+  return { valid: true, endpoint: parsed.href, authHeader };
+}
+
+function toRpcError(err) {
+  if (err?.isFormatted) return err;
+  if (err?.name === 'AbortError') return new RpcError(t('errTimeout'));
+  if (err instanceof SyntaxError) return new RpcError(t('errBadRpcResponse'));
   const msg = typeof err === 'string' ? err : (err?.message || t('errUnknown'));
-  if (/failed to fetch|networkerror|load failed/i.test(msg)) return t('errNetwork');
-  if (/unauthorized/i.test(msg)) return t('errUnauthorized');
-  return msg;
+  if (/failed to fetch|networkerror|load failed/i.test(msg)) return new RpcError(t('errNetwork'));
+  if (/unauthorized/i.test(msg)) return new RpcError(t('errUnauthorized'), true);
+  return new RpcError(msg);
 }
 
 export class Aria2RPC {
   constructor(url, secret = '', timeoutMs = 3500) {
     this.url = typeof url === 'string' ? url.trim() : '';
     this.secret = typeof secret === 'string' ? secret.trim() : '';
-    this.timeoutMs = timeoutMs;
+    const endpoint = splitEndpointCredentials(this.url);
+    this._isValidUrl = endpoint.valid;
+    this._endpoint = endpoint.endpoint;
+    this._authHeader = endpoint.authHeader;
+    const parsedTimeout = Number(timeoutMs);
+    this.timeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout >= 500
+      ? Math.min(30000, Math.round(parsedTimeout))
+      : 3500;
     this._reqSeq = 0;
-    this._dashCacheKey = '';
-    this._dashCalls = null;
   }
 
   _withToken(params = []) {
@@ -43,8 +104,8 @@ export class Aria2RPC {
   }
 
   async call(method, params = [], signal = null) {
-    if (!isHttpUrl(this.url)) {
-      throw new RpcError(t('errInvalidRpcUrl'));
+    if (!this._isValidUrl) {
+      throw new RpcError(t('errInvalidRpcUrl'), true);
     }
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
@@ -61,17 +122,22 @@ export class Aria2RPC {
     signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     try {
+      this._reqSeq = (this._reqSeq + 1) % 1000000000;
       const payload = {
         jsonrpc: '2.0',
-        id: String(++this._reqSeq),
+        id: String(this._reqSeq),
         method,
         params: method === 'system.multicall' ? params : this._withToken(params)
       };
 
-      const res = await fetch(this.url, {
+      const headers = { 'Content-Type': 'application/json' };
+      if (this._authHeader) headers.Authorization = this._authHeader;
+
+      const res = await fetch(this._endpoint, {
         method: 'POST',
         cache: 'no-store',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'omit',
+        headers,
         body: JSON.stringify(payload),
         signal: controller.signal
       });
@@ -80,13 +146,11 @@ export class Aria2RPC {
         let detail = res.status === 401 ? 'Unauthorized' : `HTTP ${res.status}`;
         try {
           const errJson = await res.json();
-          if (errJson?.error?.message) {
-            detail = errJson.error.message;
-          } else if (errJson?.error?.code !== undefined) {
-            detail = t('errCode', String(errJson.error.code));
+          if (errJson?.error) {
+            detail = formatRpcErrorDetail(errJson.error, detail);
           }
         } catch {}
-        throw new RpcError(formatRpcError(detail));
+        throw toRpcError(detail);
       }
 
       const json = await res.json();
@@ -94,14 +158,17 @@ export class Aria2RPC {
         throw new RpcError(t('errBadRpcResponse'));
       }
       if (json.error) {
-        throw new RpcError(formatRpcError(json.error.message || t('errCode', String(json.error.code))));
+        throw toRpcError(formatRpcErrorDetail(json.error));
+      }
+      if (!Object.hasOwn(json, 'result')) {
+        throw new RpcError(t('errBadRpcResponse'));
       }
       return json.result;
     } catch (err) {
       if (err?.name === 'AbortError' && !timedOut && signal?.aborted) {
         throw err;
       }
-      throw err?.isFormatted ? err : new RpcError(formatRpcError(err));
+      throw toRpcError(err);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onExternalAbort);
@@ -112,18 +179,17 @@ export class Aria2RPC {
     return this.call('aria2.getVersion', [], signal);
   }
 
-  async fetchDashboard(maxWaiting = 20, maxStopped = 30, signal = null) {
-    const cacheKey = `${maxWaiting}:${maxStopped}`;
-    if (this._dashCacheKey !== cacheKey || !this._dashCalls) {
-      this._dashCacheKey = cacheKey;
-      this._dashCalls = [
-        { methodName: 'aria2.getGlobalStat', params: this._withToken([]) },
-        { methodName: 'aria2.tellActive', params: this._withToken([TASK_KEYS]) },
-        { methodName: 'aria2.tellWaiting', params: this._withToken([0, maxWaiting, TASK_KEYS]) },
-        { methodName: 'aria2.tellStopped', params: this._withToken([0, maxStopped, TASK_KEYS]) }
-      ];
-    }
-    const results = await this.call('system.multicall', [this._dashCalls], signal);
+  async fetchDashboard(maxWaiting = 20, maxStopped = 20, signal = null) {
+    const waitingLimit = clampCount(maxWaiting, 20);
+    const stoppedLimit = clampCount(maxStopped, 20);
+    const calls = [
+      { methodName: 'aria2.getGlobalStat', params: this._withToken([]) },
+      { methodName: 'aria2.tellActive', params: this._withToken([TASK_KEYS]) },
+      { methodName: 'aria2.tellWaiting', params: this._withToken([0, waitingLimit, TASK_KEYS]) },
+      // Negative offset = "the newest N"; aria2 stores results oldest-first.
+      { methodName: 'aria2.tellStopped', params: this._withToken([-1, stoppedLimit, TASK_KEYS]) }
+    ];
+    const results = await this.call('system.multicall', [calls], signal);
 
     if (!Array.isArray(results) || results.length < 4) {
       throw new RpcError(t('errBadRpcResponse'));
@@ -131,7 +197,7 @@ export class Aria2RPC {
 
     for (const item of results) {
       if (item && !Array.isArray(item) && (item.code !== undefined || item.message)) {
-        throw new RpcError(formatRpcError(item.message || t('errCode', String(item.code))));
+        throw toRpcError(formatRpcErrorDetail(item));
       }
     }
 
