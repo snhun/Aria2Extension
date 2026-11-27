@@ -114,7 +114,10 @@ function setupContextMenu() {
       await ext.contextMenus.removeAll();
     } catch {}
     try {
-      ext.contextMenus.create(
+      // Firefox returns a promise here (rejects on duplicate ids); Chrome uses
+      // the callback. Cover both so a failure never becomes an unhandled
+      // rejection in the worker.
+      const pending = ext.contextMenus.create(
         {
           id: 'send-to-aria2',
           title: t('contextMenuSend'),
@@ -122,6 +125,7 @@ function setupContextMenu() {
         },
         () => { void ext.runtime?.lastError; }
       );
+      pending?.catch?.(() => {});
     } catch {}
   })().finally(() => {
     menuSetupPromise = null;

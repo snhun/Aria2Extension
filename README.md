@@ -14,7 +14,7 @@
 - **智能下载拦截与降级保护**：Chromium 内核下通过 `onDeterminingFilename` 精准保留服务器返回的文件名；若 Aria2 RPC 不可达则自动恢复浏览器原生下载，支持最小拦截体积与排除域名配置。
 - **右键快捷发送**：网页任意链接右键即可发送至 Aria2 下载队列。
 - **灵活代理控制**：支持配置全局 HTTP/HTTPS 代理，或点击弹窗中“下载中 / 等待中 / 已暂停”的任务名称实时修改单任务代理。
-- **轻量任务管理**：支持新建 HTTP / HTTPS / 磁力链接任务、暂停/继续、删除、一键清理已完成/出错/已移除记录，以及 RPC 连接测试与鉴权错误提示。
+- **轻量任务管理**：支持新建 HTTP / HTTPS / FTP / 磁力链接任务、暂停/继续、删除、一键清理已完成/出错/已移除记录，以及 RPC 连接测试与鉴权错误提示。
 - **最小权限与隐私保护**：Cookie 转发默认关闭并采用 `optional_permissions` 按需动态申请，关闭时自动释放；无广告、无遥测。
 
 ### 使用前提
@@ -39,7 +39,7 @@ A pure event-driven Manifest V3 background, no content scripts and no third-part
 - **Smart Download Interception with Fallback**: Uses `onDeterminingFilename` on Chromium browsers to preserve accurate server-provided filenames; automatically resumes native browser downloads if Aria2 RPC is unreachable. Supports minimum file size thresholds and domain exclusions.
 - **Context Menu Integration**: Right-click any link on a webpage to send it directly to Aria2.
 - **Flexible Proxy Control**: Supports global HTTP/HTTPS proxy settings and real-time per-task proxy editing by clicking any active, waiting, or paused task name in the popup.
-- **Streamlined Task Management**: Add HTTP, HTTPS, or Magnet links, pause/resume, delete, one-click purge completed/error/removed records, plus built-in RPC connection testing and authentication diagnostics.
+- **Streamlined Task Management**: Add HTTP, HTTPS, FTP, or Magnet links, pause/resume, delete, one-click purge completed/error/removed records, plus built-in RPC connection testing and authentication diagnostics.
 - **Privacy-First Optional Permissions**: Domain cookie forwarding is disabled by default and dynamically requests the optional `cookies` permission only when enabled, revoking it when disabled. Zero ads and zero telemetry.
 
 ### Prerequisite
