@@ -75,7 +75,7 @@
     "message": "全部继续"
   },
   "popupPurgeTitle": {
-    "message": "清除所有已完成的任务记录"
+    "message": "清除已完成与已移除的任务记录"
   },
   "popupSettings": {
     "message": "设置"
@@ -211,7 +211,10 @@
     }
   },
   "toastNothingToPurge": {
-    "message": "没有已完成的记录可清理"
+    "message": "没有可清理的记录"
+  },
+  "popupRetryHint": {
+    "message": "点击重试"
   },
   "toastRetried": {
     "message": "已重新加入下载队列"

@@ -205,6 +205,9 @@
     }
     #dropOverlay.show { display: flex; }
     .empty.err { color: var(--danger); }
+    .empty.action { cursor: pointer; }
+    .empty.action:hover { text-decoration: underline; }
+    .empty.action:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
     dialog {
       margin: auto;

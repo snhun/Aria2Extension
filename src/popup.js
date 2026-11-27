@@ -269,7 +269,7 @@ function createTaskNode(gid) {
     status: '', name: '', nameSig: null, isEditable: null,
     rawTotal: null, rawDone: null, rawSpeed: null,
     sizeText: '', speedText: '', scaleStr: '0.0000', errorMessage: '',
-    uri: '', retryOut: '', canRetry: null
+    uris: [], retryOut: '', canRetry: null
   };
 }
 
@@ -321,17 +321,18 @@ function updateTaskNode(ref, task) {
     }
   }
 
-  // Retry needs the original URI; aria2 keeps it in files[0].uris for stopped
-  // tasks too, so a failed download can be re-queued with one click.
+  // Retry re-queues the original URI list (mirrors of the same resource). It is
+  // only offered for single-file downloads: replaying a multi-file torrent's
+  // web seed would silently download just the first file.
   const files = Array.isArray(task.files) ? task.files : [];
-  const uri = text(files[0]?.uris?.[0]?.uri);
+  const uris = (Array.isArray(files[0]?.uris) ? files[0].uris : [])
+    .map((entry) => text(entry?.uri))
+    .filter(Boolean);
   const filePath = text(files[0]?.path);
-  ref.uri = uri;
-  const canRetry = status === 'error' && uri !== '';
+  ref.uris = uris;
+  const canRetry = status === 'error' && files.length === 1 && uris.length > 0;
   if (canRetry) {
-    ref.retryOut = (files.length === 1 && filePath && !filePath.startsWith('[METADATA]'))
-      ? extractFilename(filePath)
-      : '';
+    ref.retryOut = (filePath && !filePath.startsWith('[METADATA]')) ? extractFilename(filePath) : '';
   } else if (ref.retryOut) {
     ref.retryOut = '';
   }
@@ -386,7 +387,7 @@ function updateTaskNode(ref, task) {
   }
 }
 
-function showMessageState(text, isErr = false) {
+function showMessageState(text, isErr = false, onActivate = null) {
   const key = `${isErr ? 1 : 0}:${text}`;
   if (lastMessageKey === key && taskNodes.size === 0) return;
   lastMessageKey = key;
@@ -395,6 +396,19 @@ function showMessageState(text, isErr = false) {
   const box = document.createElement('div');
   box.className = isErr ? 'empty err' : 'empty';
   box.textContent = text;
+  if (onActivate) {
+    // A dead RPC backs off for up to 15s; letting the user retry by hand is
+    // much faster than waiting for the next scheduled poll.
+    box.classList.add('action');
+    box.setAttribute('role', 'button');
+    box.tabIndex = 0;
+    box.addEventListener('click', onActivate);
+    box.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      onActivate();
+    });
+  }
   dom.list.replaceChildren(box);
 }
 
@@ -535,7 +549,8 @@ async function refreshOnce() {
     consecutiveFails++;
     setStatDisplay('offline', () => t('popupDisconnected'), true);
     setPauseAllMode('idle');
-    showMessageState(t('popupRpcFailed', getErrorMessage(err, t('errUnknown'))), true);
+    const detail = getErrorMessage(err, t('errUnknown'));
+    showMessageState(`${t('popupRpcFailed', detail)} · ${t('popupRetryHint')}`, true, () => triggerRefresh(true));
   } finally {
     if (pollAbort === controller) pollAbort = null;
     isPolling = false;
@@ -641,10 +656,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     setCardBusy(ref.gid, true);
     try {
       if (act === 'retry') {
-        if (!ref.uri) return;
+        if (!ref.uris.length) return;
         const options = buildAddOptions();
         if (ref.retryOut) options.out = ref.retryOut;
-        await activeRpc.addUri(ref.uri, options);
+        await activeRpc.addUri(ref.uris, options);
         showToast(t('toastRetried'));
       } else if (act === 'toggle') {
         if (ref.status === 'active' || ref.status === 'waiting') {
@@ -706,11 +721,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     dom.purgeBtn.disabled = true;
     try {
       // Ask aria2 for every stopped record instead of trusting the page on
-      // screen: the button promises "all completed", while error/removed
-      // records must survive because the retry action needs their URI.
+      // screen: the button promises to clear them all. Errored records stay
+      // because the retry action needs their URI.
       const rows = await activeRpc.listStopped();
       const gids = rows
-        .filter((row) => row?.status === 'complete' && typeof row.gid === 'string' && row.gid)
+        .filter((row) => (row?.status === 'complete' || row?.status === 'removed')
+          && typeof row.gid === 'string' && row.gid)
         .map((row) => row.gid);
       if (!gids.length) {
         showToast(t('toastNothingToPurge'));
