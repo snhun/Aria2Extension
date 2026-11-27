@@ -156,10 +156,18 @@
     .meta {
       display: flex;
       justify-content: space-between;
+      gap: 8px;
       font-size: 11px;
       color: var(--muted);
       margin-bottom: 6px;
       font-variant-numeric: tabular-nums;
+    }
+    /* Failed tasks show aria2's error message here; it must truncate, not wrap. */
+    .meta span {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     .bar { height: 5px; background: var(--bar-bg); border-radius: 999px; overflow: hidden; }
     .fill {

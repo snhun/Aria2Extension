@@ -8,7 +8,9 @@ const TASK_KEYS = Object.freeze([
   'completedLength',
   'downloadSpeed',
   'files',
-  'bittorrent'
+  'bittorrent',
+  'errorCode',
+  'errorMessage'
 ]);
 
 class RpcError extends Error {
@@ -225,4 +227,20 @@ export class Aria2RPC {
   remove(gid) { return this.call('aria2.forceRemove', [gid]); }
   removeResult(gid) { return this.call('aria2.removeDownloadResult', [gid]); }
   purgeDownloadResult() { return this.call('aria2.purgeDownloadResult', []); }
+
+  /**
+   * Remove several stopped records in a single request. Individual failures are
+   * ignored: a record that vanished between the poll and the click is not an
+   * error worth surfacing.
+   */
+  async removeResults(gids) {
+    const list = Array.isArray(gids) ? gids.filter((gid) => typeof gid === 'string' && gid) : [];
+    if (!list.length) return [];
+    const calls = list.map((gid) => ({
+      methodName: 'aria2.removeDownloadResult',
+      params: this._withToken([gid])
+    }));
+    const results = await this.call('system.multicall', [calls]);
+    return Array.isArray(results) ? results : [];
+  }
 }

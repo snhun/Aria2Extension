@@ -75,7 +75,7 @@
     "message": "Resume all"
   },
   "popupPurgeTitle": {
-    "message": "Clear all completed, error, and removed task records"
+    "message": "Clear all completed task records"
   },
   "popupSettings": {
     "message": "Settings"
@@ -203,7 +203,15 @@
     }
   },
   "toastPurged": {
-    "message": "Cleared all completed, error, and removed task records."
+    "message": "Cleared $1 completed record(s).",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastNothingToPurge": {
+    "message": "No completed records to clear."
   },
   "toastRetried": {
     "message": "Task re-queued in Aria2."

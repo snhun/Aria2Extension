@@ -248,7 +248,7 @@ function createTaskNode(gid) {
     gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, retryBtn, delBtn,
     status: '', name: '', nameSig: null, isEditable: null,
     rawTotal: null, rawDone: null, rawSpeed: null,
-    sizeText: '', speedText: '', scaleStr: '0.0000',
+    sizeText: '', speedText: '', scaleStr: '0.0000', errorMessage: '',
     uri: '', retryOut: '', canRetry: null
   };
 }
@@ -316,9 +316,11 @@ function updateTaskNode(ref, task) {
     ref.retryBtn.style.display = canRetry ? '' : 'none';
   }
 
+  const errorMessage = status === 'error' ? text(task.errorMessage).trim() : '';
   const rawTotal = String(task.totalLength ?? '0');
   const rawDone = String(task.completedLength ?? '0');
-  if (statusChanged || ref.rawTotal !== rawTotal || ref.rawDone !== rawDone) {
+  if (statusChanged || ref.rawTotal !== rawTotal || ref.rawDone !== rawDone || ref.errorMessage !== errorMessage) {
+    ref.errorMessage = errorMessage;
     ref.rawTotal = rawTotal;
     ref.rawDone = rawDone;
     const totalNum = Number(rawTotal);
@@ -330,12 +332,16 @@ function updateTaskNode(ref, task) {
       : (status === 'complete' ? 100 : 0);
     const pctStr = pct.toFixed(1);
 
-    const sizeText = total > 0
-      ? `${formatBytes(done)} / ${formatBytes(total)} (${pctStr}%)`
-      : (done > 0 ? formatBytes(done) : '0 B');
+    // A failed task is more interesting for its reason than for its size.
+    const sizeText = errorMessage
+      ? errorMessage
+      : (total > 0
+        ? `${formatBytes(done)} / ${formatBytes(total)} (${pctStr}%)`
+        : (done > 0 ? formatBytes(done) : '0 B'));
     if (ref.sizeText !== sizeText) {
       ref.sizeText = sizeText;
       ref.sizeEl.textContent = sizeText;
+      ref.sizeEl.title = errorMessage;
     }
 
     const scaleStr = (pct / 100).toFixed(4);
@@ -673,10 +679,20 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   dom.purgeBtn.addEventListener('click', async () => {
     if (isClosing || !rpc || dom.purgeBtn.disabled) return;
+    // Only completed records: error/removed entries keep the URI needed by the
+    // retry action, so they stay until deleted one by one.
+    const gids = [];
+    for (const [gid, ref] of taskNodes) {
+      if (ref.status === 'complete') gids.push(gid);
+    }
+    if (!gids.length) {
+      showToast(t('toastNothingToPurge'));
+      return;
+    }
     dom.purgeBtn.disabled = true;
     try {
-      await rpc.purgeDownloadResult();
-      showToast(t('toastPurged'));
+      await rpc.removeResults(gids);
+      showToast(t('toastPurged', String(gids.length)));
       triggerRefresh(true);
     } catch (err) {
       showToast(t('toastPurgeFailed', getErrorMessage(err, t('errUnknown'))), true);
