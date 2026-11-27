@@ -186,6 +186,24 @@
     .actions { display: flex; gap: 6px; margin-top: 8px; justify-content: flex-end; }
     .actions button { font-size: 11px; padding: 3px 8px; }
     .empty { color: var(--muted); padding: 28px 16px; text-align: center; font-size: 12px; }
+
+    #dropOverlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 10;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      text-align: center;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 2px dashed var(--accent);
+      pointer-events: none;
+    }
+    #dropOverlay.show { display: flex; }
     .empty.err { color: var(--danger); }
 
     dialog {
@@ -233,6 +251,7 @@
 
   <div id="toast" role="status" aria-live="polite"></div>
   <div id="list"></div>
+  <div id="dropOverlay" aria-hidden="true"><span data-i18n="dropTorrentHint"></span></div>
 
   <dialog id="proxyDialog" aria-labelledby="proxyDlgTitle">
     <div class="dlg-title" id="proxyDlgTitle" data-i18n="proxyDlgTitle">Task Proxy Settings</div>

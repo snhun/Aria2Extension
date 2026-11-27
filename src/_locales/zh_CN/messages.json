@@ -81,7 +81,7 @@
     "message": "设置"
   },
   "popupUriPlaceholder": {
-    "message": "输入 HTTP / HTTPS / 磁力链接，按回车添加..."
+    "message": "输入链接回车添加，或拖入 .torrent 文件"
   },
   "popupAddBtn": {
     "message": "下载"
@@ -240,6 +240,18 @@
   },
   "toastAdded": {
     "message": "已添加到 Aria2 下载队列"
+  },
+  "toastTorrentAdded": {
+    "message": "种子任务已加入队列"
+  },
+  "errNotTorrent": {
+    "message": "此处仅支持拖入 .torrent 文件"
+  },
+  "errTorrentTooBig": {
+    "message": "种子文件过大（上限 8 MB）"
+  },
+  "dropTorrentHint": {
+    "message": "松开以添加 .torrent 文件"
   },
   "toastAddFailed": {
     "message": "添加失败：$1",

@@ -156,6 +156,26 @@ function setCardBusy(gid, busy) {
   }
 }
 
+/** base64 of a byte array, chunked so large torrents cannot blow the stack. */
+function toBase64(bytes) {
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+const MAX_TORRENT_BYTES = 8 * 1024 * 1024;
+
+/** Options for a manual add: the global proxy, when one is configured. */
+function buildAddOptions() {
+  const options = {};
+  const proxy = getSafeProxy(currentCfg?.globalProxy);
+  if (proxy) options['all-proxy'] = proxy;
+  return options;
+}
+
 async function openProxyModal(ref) {
   if (isClosing || !rpc || busyGids.has(ref.gid)) return;
   if (!EDITABLE_STATUSES.has(ref.status)) {
@@ -307,10 +327,14 @@ function updateTaskNode(ref, task) {
   const uri = text(files[0]?.uris?.[0]?.uri);
   const filePath = text(files[0]?.path);
   ref.uri = uri;
-  ref.retryOut = (files.length === 1 && filePath && !filePath.startsWith('[METADATA]'))
-    ? extractFilename(filePath)
-    : '';
   const canRetry = status === 'error' && uri !== '';
+  if (canRetry) {
+    ref.retryOut = (files.length === 1 && filePath && !filePath.startsWith('[METADATA]'))
+      ? extractFilename(filePath)
+      : '';
+  } else if (ref.retryOut) {
+    ref.retryOut = '';
+  }
   if (ref.canRetry !== canRetry) {
     ref.canRetry = canRetry;
     ref.retryBtn.style.display = canRetry ? '' : 'none';
@@ -566,6 +590,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     uriInput: document.getElementById('uriInput'),
     addBtn: document.getElementById('addBtn'),
     pauseAllBtn: document.getElementById('pauseAllBtn'),
+    dropOverlay: document.getElementById('dropOverlay'),
     purgeBtn: document.getElementById('purgeBtn'),
     openOptions: document.getElementById('openOptions'),
     proxyDlg: document.getElementById('proxyDialog'),
@@ -617,9 +642,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
       if (act === 'retry') {
         if (!ref.uri) return;
-        const options = {};
-        const globalProxy = getSafeProxy(currentCfg.globalProxy);
-        if (globalProxy) options['all-proxy'] = globalProxy;
+        const options = buildAddOptions();
         if (ref.retryOut) options.out = ref.retryOut;
         await activeRpc.addUri(ref.uri, options);
         showToast(t('toastRetried'));
@@ -679,19 +702,21 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   dom.purgeBtn.addEventListener('click', async () => {
     if (isClosing || !rpc || dom.purgeBtn.disabled) return;
-    // Only completed records: error/removed entries keep the URI needed by the
-    // retry action, so they stay until deleted one by one.
-    const gids = [];
-    for (const [gid, ref] of taskNodes) {
-      if (ref.status === 'complete') gids.push(gid);
-    }
-    if (!gids.length) {
-      showToast(t('toastNothingToPurge'));
-      return;
-    }
+    const activeRpc = rpc;
     dom.purgeBtn.disabled = true;
     try {
-      await rpc.removeResults(gids);
+      // Ask aria2 for every stopped record instead of trusting the page on
+      // screen: the button promises "all completed", while error/removed
+      // records must survive because the retry action needs their URI.
+      const rows = await activeRpc.listStopped();
+      const gids = rows
+        .filter((row) => row?.status === 'complete' && typeof row.gid === 'string' && row.gid)
+        .map((row) => row.gid);
+      if (!gids.length) {
+        showToast(t('toastNothingToPurge'));
+        return;
+      }
+      await activeRpc.removeResults(gids);
       showToast(t('toastPurged', String(gids.length)));
       triggerRefresh(true);
     } catch (err) {
@@ -710,10 +735,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
     dom.addBtn.disabled = true;
-
-    const options = {};
-    const globalProxy = getSafeProxy(currentCfg.globalProxy);
-    if (globalProxy) options['all-proxy'] = globalProxy;
+    const options = buildAddOptions();
 
     try {
       await rpc.addUri(url, options);
@@ -729,6 +751,47 @@ document.addEventListener('DOMContentLoaded', async () => {
   dom.addBtn.addEventListener('click', submitUri);
   dom.uriInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing) submitUri();
+  });
+
+  async function addTorrentFile(file) {
+    if (isClosing || !rpc || !file) return;
+    if (!/\.torrent$/i.test(file.name || '') && file.type !== 'application/x-bittorrent') {
+      showToast(t('errNotTorrent'), true);
+      return;
+    }
+    if (file.size > MAX_TORRENT_BYTES) {
+      showToast(t('errTorrentTooBig'), true);
+      return;
+    }
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await rpc.addTorrent(toBase64(bytes), [], buildAddOptions());
+      showToast(t('toastTorrentAdded'));
+      triggerRefresh(true);
+    } catch (err) {
+      showToast(t('toastAddFailed', getErrorMessage(err, t('errUnknown'))), true);
+    }
+  }
+
+  const dragHasFiles = (e) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
+  const showDrop = (on) => dom.dropOverlay.classList.toggle('show', on);
+
+  document.addEventListener('dragover', (e) => {
+    if (!dragHasFiles(e)) return;
+    e.preventDefault();
+    showDrop(true);
+  });
+  document.addEventListener('dragleave', (e) => {
+    if (!e.relatedTarget) showDrop(false);
+  });
+  document.addEventListener('drop', (e) => {
+    // Always swallow the drop: letting the browser navigate the popup to a
+    // dropped link would close it and lose the user's context.
+    e.preventDefault();
+    if (!dragHasFiles(e)) return;
+    showDrop(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (file) addTorrentFile(file);
   });
 
   dom.proxyDlg.addEventListener('close', () => {

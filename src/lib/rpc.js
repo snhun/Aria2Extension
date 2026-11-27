@@ -216,6 +216,11 @@ export class Aria2RPC {
     return this.call('aria2.addUri', [Array.isArray(uris) ? uris : [uris], options]);
   }
 
+  /** `torrent` is the raw .torrent file, base64-encoded. */
+  addTorrent(torrent, uris = [], options = {}) {
+    return this.call('aria2.addTorrent', [torrent, Array.isArray(uris) ? uris : [], options]);
+  }
+
   getOption(gid, signal = null) { return this.call('aria2.getOption', [gid], signal); }
   getStatus(gid, keys = ['status'], signal = null) { return this.call('aria2.tellStatus', [gid, keys], signal); }
   changeOption(gid, options) { return this.call('aria2.changeOption', [gid, options]); }
@@ -227,6 +232,13 @@ export class Aria2RPC {
   remove(gid) { return this.call('aria2.forceRemove', [gid]); }
   removeResult(gid) { return this.call('aria2.removeDownloadResult', [gid]); }
   purgeDownloadResult() { return this.call('aria2.purgeDownloadResult', []); }
+
+  /** All stopped records (newest first), for actions that must not be limited
+   *  to the page currently on screen. Only gid/status are requested. */
+  async listStopped(limit = 1000, signal = null) {
+    const rows = await this.call('aria2.tellStopped', [-1, clampCount(limit, 1000), ['gid', 'status']], signal);
+    return Array.isArray(rows) ? rows : [];
+  }
 
   /**
    * Remove several stopped records in a single request. Individual failures are

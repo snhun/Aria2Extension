@@ -81,7 +81,7 @@
     "message": "Settings"
   },
   "popupUriPlaceholder": {
-    "message": "Enter HTTP / HTTPS / Magnet URL, press Enter..."
+    "message": "Enter a link and press Enter, or drop a .torrent file"
   },
   "popupAddBtn": {
     "message": "Download"
@@ -240,6 +240,18 @@
   },
   "toastAdded": {
     "message": "Added to Aria2 download queue."
+  },
+  "toastTorrentAdded": {
+    "message": "Torrent queued in Aria2."
+  },
+  "errNotTorrent": {
+    "message": "Only .torrent files can be dropped here."
+  },
+  "errTorrentTooBig": {
+    "message": "That .torrent file is too large (8 MB max)."
+  },
+  "dropTorrentHint": {
+    "message": "Drop to add the .torrent file"
   },
   "toastAddFailed": {
     "message": "Failed to add task: $1",
