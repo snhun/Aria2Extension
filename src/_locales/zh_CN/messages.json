@@ -141,6 +141,14 @@
   "btnRetry": {
     "message": "重试"
   },
+  "taskProxyRetryTooltip": {
+    "message": "$1（点击用指定代理重试）",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
   "taskProxyTooltip": {
     "message": "$1（点击设置单任务代理）",
     "placeholders": {
@@ -175,8 +183,14 @@
   "proxyDlgSave": {
     "message": "保存并生效"
   },
+  "proxyDlgRetry": {
+    "message": "用该代理重试"
+  },
+  "proxyDlgHintRetry": {
+    "message": "保存后，该失败任务会通过上面的代理重新下载。"
+  },
   "toastProxyNotEditable": {
-    "message": "仅下载中、等待中或已暂停的任务支持修改代理"
+    "message": "仅下载中、等待中、已暂停的任务，以及可重试的失败任务支持设置代理"
   },
   "toastReadOptFailed": {
     "message": "读取任务配置失败：$1",
@@ -266,6 +280,14 @@
   },
   "toastProxyApplied": {
     "message": "单任务代理已实时生效：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastProxyRetried": {
+    "message": "已通过 $1 重新下载",
     "placeholders": {
       "1": {
         "content": "$1"

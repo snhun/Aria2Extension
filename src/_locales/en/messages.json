@@ -141,6 +141,14 @@
   "btnRetry": {
     "message": "Retry"
   },
+  "taskProxyRetryTooltip": {
+    "message": "$1 (click to retry through a proxy)",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
   "taskProxyTooltip": {
     "message": "$1 (Click to set task proxy)",
     "placeholders": {
@@ -175,8 +183,14 @@
   "proxyDlgSave": {
     "message": "Save & Apply"
   },
+  "proxyDlgRetry": {
+    "message": "Retry with proxy"
+  },
+  "proxyDlgHintRetry": {
+    "message": "This failed task will be downloaded again through the proxy above."
+  },
   "toastProxyNotEditable": {
-    "message": "Proxy can only be changed for downloading, waiting, or paused tasks."
+    "message": "Only active, waiting or paused tasks — and failed tasks that can be retried — accept a proxy."
   },
   "toastReadOptFailed": {
     "message": "Failed to read task options: $1",
@@ -266,6 +280,14 @@
   },
   "toastProxyApplied": {
     "message": "Task proxy applied: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastProxyRetried": {
+    "message": "Downloading again through $1",
     "placeholders": {
       "1": {
         "content": "$1"

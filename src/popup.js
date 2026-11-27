@@ -169,34 +169,49 @@ function toBase64(bytes) {
 const MAX_TORRENT_BYTES = 8 * 1024 * 1024;
 
 /** Options for a manual add: the global proxy, when one is configured. */
-function buildAddOptions() {
+function buildAddOptions(proxyRaw = currentCfg?.globalProxy) {
   const options = {};
-  const proxy = getSafeProxy(currentCfg?.globalProxy);
+  const proxy = getSafeProxy(proxyRaw);
   if (proxy) options['all-proxy'] = proxy;
   return options;
 }
 
 async function openProxyModal(ref) {
   if (isClosing || !rpc || busyGids.has(ref.gid)) return;
-  if (!EDITABLE_STATUSES.has(ref.status)) {
+  const mode = ref.proxyMode;
+  if (mode === 'none') {
     showToast(t('toastProxyNotEditable'), true);
     return;
   }
-  abortModalFetch();
-  const controller = new AbortController();
-  modalAbort = controller;
 
   const targetGid = ref.gid;
-  editingTask = { gid: targetGid, status: ref.status, name: ref.name };
+  editingTask = { gid: targetGid, status: ref.status, name: ref.name, mode };
   dom.proxyTaskName.textContent = t('proxyDlgTaskPrefix', editingTask.name);
   dom.proxyErr.style.display = 'none';
   dom.proxyErr.textContent = '';
+  dom.proxySaveBtn.textContent = mode === 'retry' ? t('proxyDlgRetry') : t('proxyDlgSave');
+  dom.proxyHint.textContent = t(mode === 'retry' ? 'proxyDlgHintRetry' : 'proxyDlgHint');
+  if (!dom.proxyDlg.open) dom.proxyDlg.showModal();
+
+  if (mode === 'retry') {
+    // A stopped task has no options to read, so start from the global proxy
+    // and let the user override it before re-downloading.
+    dom.proxyInput.value = getSafeProxy(currentCfg?.globalProxy);
+    dom.proxyInput.placeholder = t('proxyDlgPlaceholder');
+    dom.proxyInput.disabled = false;
+    dom.proxySaveBtn.disabled = false;
+    dom.proxyInput.focus();
+    return;
+  }
+
+  abortModalFetch();
+  const controller = new AbortController();
+  modalAbort = controller;
 
   dom.proxyInput.value = '';
   dom.proxyInput.placeholder = t('proxyDlgLoading');
   dom.proxyInput.disabled = true;
   dom.proxySaveBtn.disabled = true;
-  if (!dom.proxyDlg.open) dom.proxyDlg.showModal();
 
   let loaded = false;
   try {
@@ -269,7 +284,7 @@ function createTaskNode(gid) {
     status: '', name: '', nameSig: null, isEditable: null,
     rawTotal: null, rawDone: null, rawSpeed: null,
     sizeText: '', speedText: '', scaleStr: '0.0000', errorMessage: '',
-    uris: [], retryOut: '', canRetry: null
+    uris: [], retryOut: '', canRetry: null, proxyMode: 'none'
   };
 }
 
@@ -278,7 +293,32 @@ function updateTaskNode(ref, task) {
   const name = nameSig === ref.nameSig ? ref.name : getTaskName(task);
   ref.nameSig = nameSig;
   const status = text(task.status);
-  const isEditable = EDITABLE_STATUSES.has(status);
+
+  // Retry re-queues the original URI list (mirrors of the same resource). It is
+  // only offered for single-file downloads: replaying a multi-file torrent's
+  // web seed would silently download just the first file.
+  const files = Array.isArray(task.files) ? task.files : [];
+  const uris = (Array.isArray(files[0]?.uris) ? files[0].uris : [])
+    .map((entry) => text(entry?.uri))
+    .filter(Boolean);
+  const filePath = text(files[0]?.path);
+  ref.uris = uris;
+  const canRetry = status === 'error' && files.length === 1 && uris.length > 0;
+  // live = edit the running task through aria2.changeOption;
+  // retry = re-queue the failed task through the chosen proxy.
+  const proxyMode = EDITABLE_STATUSES.has(status) ? 'live' : (canRetry ? 'retry' : 'none');
+  ref.proxyMode = proxyMode;
+  if (canRetry) {
+    ref.retryOut = (filePath && !filePath.startsWith('[METADATA]')) ? extractFilename(filePath) : '';
+  } else if (ref.retryOut) {
+    ref.retryOut = '';
+  }
+  if (ref.canRetry !== canRetry) {
+    ref.canRetry = canRetry;
+    ref.retryBtn.style.display = canRetry ? '' : 'none';
+  }
+
+  const isEditable = proxyMode !== 'none';
   const nameChanged = ref.name !== name;
   const editableChanged = ref.isEditable !== isEditable;
   const statusChanged = ref.status !== status;
@@ -289,7 +329,9 @@ function updateTaskNode(ref, task) {
   }
   if (nameChanged || editableChanged) {
     ref.isEditable = isEditable;
-    ref.nameEl.title = isEditable ? t('taskProxyTooltip', name) : name;
+    ref.nameEl.title = isEditable
+      ? t(proxyMode === 'retry' ? 'taskProxyRetryTooltip' : 'taskProxyTooltip', name)
+      : name;
     ref.nameEl.className = isEditable ? 'name editable' : 'name';
     if (isEditable) {
       ref.nameEl.dataset.act = 'proxy';
@@ -319,26 +361,6 @@ function updateTaskNode(ref, task) {
     } else {
       ref.toggleBtn.style.display = 'none';
     }
-  }
-
-  // Retry re-queues the original URI list (mirrors of the same resource). It is
-  // only offered for single-file downloads: replaying a multi-file torrent's
-  // web seed would silently download just the first file.
-  const files = Array.isArray(task.files) ? task.files : [];
-  const uris = (Array.isArray(files[0]?.uris) ? files[0].uris : [])
-    .map((entry) => text(entry?.uri))
-    .filter(Boolean);
-  const filePath = text(files[0]?.path);
-  ref.uris = uris;
-  const canRetry = status === 'error' && files.length === 1 && uris.length > 0;
-  if (canRetry) {
-    ref.retryOut = (filePath && !filePath.startsWith('[METADATA]')) ? extractFilename(filePath) : '';
-  } else if (ref.retryOut) {
-    ref.retryOut = '';
-  }
-  if (ref.canRetry !== canRetry) {
-    ref.canRetry = canRetry;
-    ref.retryBtn.style.display = canRetry ? '' : 'none';
   }
 
   const errorMessage = status === 'error' ? text(task.errorMessage).trim() : '';
@@ -612,6 +634,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     proxyTaskName: document.getElementById('proxyTaskName'),
     proxyInput: document.getElementById('taskProxyInput'),
     proxyErr: document.getElementById('proxyDlgErr'),
+    proxyHint: document.getElementById('proxyDlgHint'),
     proxyCancelBtn: document.getElementById('proxyCancelBtn'),
     proxySaveBtn: document.getElementById('proxySaveBtn')
   };
@@ -835,25 +858,44 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     dom.proxyErr.style.display = 'none';
 
-    const { gid, status } = editingTask;
-    const liveStatus = taskNodes.get(gid)?.status || status;
-    if (!EDITABLE_STATUSES.has(liveStatus)) {
+    const { gid } = editingTask;
+    const liveRef = taskNodes.get(gid);
+    const mode = liveRef ? liveRef.proxyMode : 'none';
+    if (mode === 'none' || busyGids.has(gid)) {
       dom.proxyDlg.close();
       showToast(t('toastProxyNotEditable'), true);
       return;
     }
-    if (busyGids.has(gid)) return;
 
     const proxyVal = check.value;
     dom.proxyDlg.close();
     setCardBusy(gid, true);
+
+    // Failed task: re-queue it through the chosen proxy instead of trying to
+    // change options on a stopped gid (aria2 rejects that).
+    if (mode === 'retry') {
+      try {
+        const uris = liveRef.uris ?? [];
+        if (!uris.length) throw new Error(t('toastProxyNotEditable'));
+        const options = buildAddOptions(proxyVal);
+        if (liveRef.retryOut) options.out = liveRef.retryOut;
+        await rpc.addUri(uris, options);
+        showToast(proxyVal ? t('toastProxyRetried', proxyVal) : t('toastRetried'));
+        triggerRefresh(true);
+      } catch (err) {
+        showToast(t('toastProxySaveFailed', getErrorMessage(err, t('errUnknown'))), true);
+      } finally {
+        setCardBusy(gid, false);
+      }
+      return;
+    }
 
     try {
       const resp = await ext.runtime.sendMessage({
         type: 'applyTaskProxy',
         gid,
         proxy: proxyVal,
-        needReconnect: liveStatus === 'active'
+        needReconnect: liveRef.status === 'active'
       });
       if (!resp?.ok) {
         throw new Error(resp?.error || t('errUnknown'));
