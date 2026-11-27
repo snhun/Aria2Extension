@@ -4,7 +4,7 @@ const MIN_POLL_INTERVAL_MS = 500;
 const MAX_POLL_INTERVAL_MS = 60000;
 const MAX_MIN_SIZE_MB = 1048576;
 
-const DEFAULT_CONFIG = Object.freeze({
+export const DEFAULT_CONFIG = Object.freeze({
   rpcUrl: 'http://127.0.0.1:6800/jsonrpc',
   rpcSecret: '',
   globalProxy: '',

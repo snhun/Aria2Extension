@@ -364,6 +364,12 @@
   "optSaveBtn": {
     "message": "Save Settings"
   },
+  "optResetBtn": {
+    "message": "Reset to Defaults"
+  },
+  "optResetDone": {
+    "message": "Defaults restored — click Save to apply."
+  },
   "optTestBtn": {
     "message": "Test RPC Connection"
   },

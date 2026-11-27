@@ -364,6 +364,12 @@
   "optSaveBtn": {
     "message": "保存设置"
   },
+  "optResetBtn": {
+    "message": "恢复默认"
+  },
+  "optResetDone": {
+    "message": "已恢复默认值，点击「保存设置」后生效"
+  },
   "optTestBtn": {
     "message": "测试 RPC 连接"
   },

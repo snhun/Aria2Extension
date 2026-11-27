@@ -2,6 +2,7 @@ import {
   ext,
   getConfig,
   saveConfig,
+  DEFAULT_CONFIG,
   validateProxy,
   isHttpUrl,
   clampPollInterval,
@@ -63,6 +64,22 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   const saveBtn = document.getElementById('saveBtn');
   const testBtn = document.getElementById('testBtn');
+  const resetBtn = document.getElementById('resetBtn');
+
+  const versionEl = document.getElementById('version');
+  try {
+    versionEl.textContent = `${t('extName')} v${ext.runtime.getManifest().version}`;
+  } catch {
+    versionEl.textContent = t('extName');
+  }
+
+  // Restore the factory values into the form; nothing is written until Save.
+  resetBtn.addEventListener('click', () => {
+    if (saveBtn.disabled || cookieCheck.disabled) return;
+    fields.forEach(k => { els[k].value = DEFAULT_CONFIG[k]; });
+    checks.forEach(k => { els[k].checked = Boolean(DEFAULT_CONFIG[k]); });
+    setMsg(t('optResetDone'));
+  });
 
   saveBtn.addEventListener('click', async () => {
     if (saveBtn.disabled || cookieCheck.disabled) return;
