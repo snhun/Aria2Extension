@@ -98,25 +98,37 @@ function magnetDisplayName(uri) {
   }
 }
 
+/**
+ * While a magnet's metadata is still downloading, aria2 names the pending file
+ * `<download-dir>/[METADATA]<dn or infohash>` (bittorrent_helper.cc builds that
+ * name from the magnet's `dn` parameter). The placeholder therefore sits in the
+ * file *name*, never at the start of the full path — testing the whole path
+ * always failed and leaked "[METADATA]…" into the task title.
+ */
+const METADATA_PREFIX = '[METADATA]';
+const isPlaceholderName = (name) => name.startsWith(METADATA_PREFIX);
+const stripPlaceholderName = (name) => (isPlaceholderName(name) ? name.slice(METADATA_PREFIX.length).trim() : name);
+
 function getTaskName(task) {
   // Every field below comes from the RPC peer, so never trust its type: an
   // unexpected shape must degrade the label, not blow up the whole list.
   const btName = text(task.bittorrent?.info?.name).trim();
-  if (btName) return btName;
+  if (btName && !isPlaceholderName(btName)) return btName;
 
   const file = task.files?.[0];
   const filePath = text(file?.path);
   const rawUri = text(file?.uris?.[0]?.uri);
+  const fileBase = extractFilename(filePath);
 
-  // aria2 reports a placeholder path ("[METADATA]<infohash>") while it is still
-  // fetching torrent metadata; fall through to the magnet display name.
-  if (filePath && !filePath.startsWith('[METADATA]')) {
-    const base = extractFilename(filePath);
-    if (base) return base;
-  }
+  if (fileBase && !isPlaceholderName(fileBase)) return fileBase;
 
   const dn = magnetDisplayName(rawUri);
   if (dn) return dn;
+
+  // Only the placeholder is left: its remainder (the magnet display name, or
+  // the infohash) still beats showing a literal "[METADATA]…" label.
+  const stripped = stripPlaceholderName(btName) || stripPlaceholderName(fileBase);
+  if (stripped) return stripped;
 
   const base = extractFilename(rawUri.split(/[?#]/)[0]);
   if (base && !base.endsWith(':')) {
@@ -319,7 +331,9 @@ function updateTaskNode(ref, task) {
   const modeChanged = ref.proxyMode !== proxyMode;
   ref.proxyMode = proxyMode;
   if (canRetry) {
-    ref.retryOut = (filePath && !filePath.startsWith('[METADATA]')) ? extractFilename(filePath) : '';
+    // Never re-download into a "[METADATA]…" name.
+    const retryBase = extractFilename(filePath);
+    ref.retryOut = retryBase && !isPlaceholderName(retryBase) ? retryBase : '';
   } else if (ref.retryOut) {
     ref.retryOut = '';
   }
