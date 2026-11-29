@@ -171,8 +171,13 @@ export function clampPollInterval(val) {
 }
 
 export function clampMinSizeMB(val) {
+  // An empty number input reads as "" — that means "not filled in", not "zero".
+  // Fall back to the default so clearing the field cannot silently start
+  // intercepting every tiny file; "intercept everything" must be typed as 0.
+  if (val === '' || val === null || val === undefined) return DEFAULT_CONFIG.minSizeMB;
   const n = Number(val);
-  if (!Number.isFinite(n) || n < 0) return 0;
+  if (!Number.isFinite(n)) return DEFAULT_CONFIG.minSizeMB;
+  if (n <= 0) return 0;
   return Math.min(MAX_MIN_SIZE_MB, n);
 }
 

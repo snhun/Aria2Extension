@@ -288,6 +288,14 @@ function createTaskNode(gid) {
   };
 }
 
+/** Aria2 leaves `errorMessage` empty for some failures, but always sets `errorCode`. */
+function describeFailure(task) {
+  const msg = text(task.errorMessage).trim();
+  if (msg) return msg;
+  const code = Number(task.errorCode);
+  return Number.isFinite(code) && code > 0 ? t('errCode', String(code)) : '';
+}
+
 function updateTaskNode(ref, task) {
   const nameSig = taskNameSignature(task);
   const name = nameSig === ref.nameSig ? ref.name : getTaskName(task);
@@ -363,7 +371,7 @@ function updateTaskNode(ref, task) {
     }
   }
 
-  const errorMessage = status === 'error' ? text(task.errorMessage).trim() : '';
+  const errorMessage = status === 'error' ? describeFailure(task) : '';
   const rawTotal = String(task.totalLength ?? '0');
   const rawDone = String(task.completedLength ?? '0');
   if (statusChanged || ref.rawTotal !== rawTotal || ref.rawDone !== rawDone || ref.errorMessage !== errorMessage) {
@@ -532,10 +540,11 @@ async function refreshOnce() {
       false
     );
 
-    // aria2 returns results oldest-first and `tellStopped` with a negative
-    // offset yields the newest records last; flip them so the most recently
-    // finished task sits directly under the queue instead of at the bottom.
-    const groups = [active, waiting, stopped.slice().reverse()];
+    // aria2 returns results oldest-first, except for `tellStopped` with a
+    // negative offset: the manual states that form comes back newest-first
+    // (the same `-1` request that selects "the last N" also reverses it), so
+    // the most recently finished task already sits at the top of the group.
+    const groups = [active, waiting, stopped];
     const orderedTasks = [];
     const seenGids = new Set();
     for (const group of groups) {
@@ -834,12 +843,17 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   const dragHasFiles = (e) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
+  const dragHasLink = (e) => Array.from(e.dataTransfer?.types ?? []).includes('text/uri-list');
   const showDrop = (on) => dom.dropOverlay.classList.toggle('show', on);
 
   document.addEventListener('dragover', (e) => {
-    if (!dragHasFiles(e)) return;
+    const files = dragHasFiles(e);
+    // `drop` only fires when `dragover` was cancelled, so a dropped link would
+    // otherwise navigate this popup away and close it. Claim both payloads and
+    // let the drop listener below decide what to do with them.
+    if (!files && !dragHasLink(e)) return;
     e.preventDefault();
-    showDrop(true);
+    if (files) showDrop(true);
   });
   document.addEventListener('dragleave', (e) => {
     if (!e.relatedTarget) showDrop(false);
@@ -848,11 +862,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Always swallow the drop: letting the browser navigate the popup to a
     // dropped link would close it and lose the user's context.
     e.preventDefault();
-    if (!dragHasFiles(e)) return;
     showDrop(false);
+    if (!dragHasFiles(e)) return;
     const file = e.dataTransfer?.files?.[0];
     if (file) addTorrentFile(file);
   });
+  // An aborted drag (Esc) does not always fire dragleave with an empty
+  // relatedTarget, so drop the overlay on dragend too.
+  document.addEventListener('dragend', () => showDrop(false));
 
   dom.proxyDlg.addEventListener('close', () => {
     abortModalFetch();

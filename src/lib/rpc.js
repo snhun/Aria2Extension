@@ -227,11 +227,9 @@ export class Aria2RPC {
   pause(gid) { return this.call('aria2.pause', [gid]); }
   pauseAll() { return this.call('aria2.pauseAll', []); }
   unpauseAll() { return this.call('aria2.unpauseAll', []); }
-  forcePause(gid) { return this.call('aria2.forcePause', [gid]); }
   unpause(gid) { return this.call('aria2.unpause', [gid]); }
   remove(gid) { return this.call('aria2.forceRemove', [gid]); }
   removeResult(gid) { return this.call('aria2.removeDownloadResult', [gid]); }
-  purgeDownloadResult() { return this.call('aria2.purgeDownloadResult', []); }
 
   /** All stopped records (newest first), for actions that must not be limited
    *  to the page currently on screen. Only gid/status are requested. */

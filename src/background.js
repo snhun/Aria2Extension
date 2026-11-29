@@ -28,8 +28,10 @@ let notifyIconUrl = '';
 
 const handledIds = new Map();
 const HANDLED_TTL_MS = 15000;
-const NON_RETRYABLE_UNPAUSE_RE = /not found/i;
 const NOTIFY_DEDUPE_MS = 8000;
+// Proxy edits wait for aria2 to restart the task on its own; see ensureResumed().
+const RESUME_POLL_MS = 150;
+const RESUME_POLL_TRIES = 6;
 let lastNotify = { key: '', at: 0 };
 
 function markHandled(id) {
@@ -231,23 +233,33 @@ async function dispatchToAria2(url, { filename = '', referer = '', incognito = f
 }
 
 /**
- * Aria2 only accepts `unpause` once the group actually reached the waiting
- * queue, which can lag behind `forcePause` by several engine cycles on slow
- * or saturated links. Retry across that window instead of failing the whole
- * "apply proxy" action; resolve `true` when the task is running again.
+ * aria2 treats `all-proxy` as a *pending* option for a running group: it pauses
+ * the group, swaps the option and restarts it on its own (ChangeOptionRpcMethod
+ * -> restartRequested). Pausing it again from here would drop the connection a
+ * second time, and the follow-up `unpause` would then race that restart and
+ * report a bogus "could not resume". So wait for the transition to settle and
+ * only unpause when aria2 parked the group in the queue for good.
+ *
+ * Resolves `true` when the task is (or is about to be) running again.
  */
-async function resumeAfterPause(client, gid) {
-  const delays = [150, 300, 600, 1200, 2000];
-  for (const ms of delays) {
-    await new Promise(r => setTimeout(r, ms));
-    try {
-      await client.unpause(gid);
-      return true;
-    } catch (err) {
-      if (err?.nonRetryable || NON_RETRYABLE_UNPAUSE_RE.test(err?.message || '')) return false;
-    }
+async function ensureResumed(client, gid) {
+  for (let attempt = 0; attempt < RESUME_POLL_TRIES; attempt++) {
+    if (attempt) await new Promise(r => setTimeout(r, RESUME_POLL_MS));
+    const live = await client.getStatus(gid).catch(() => null);
+    const status = typeof live?.status === 'string' ? live.status : '';
+    // Anything but "paused" means aria2 is done with it: restarting, queued,
+    // finished or already gone. None of those need an unpause.
+    if (status !== 'paused') return true;
   }
-  return false;
+  try {
+    await client.unpause(gid);
+    return true;
+  } catch {
+    // Refused because it left the paused state in the meantime: that is the
+    // restart we were waiting for, not a failure.
+    const live = await client.getStatus(gid).catch(() => null);
+    return live?.status !== 'paused';
+  }
 }
 
 async function handleApplyTaskProxy({ gid, proxy, needReconnect }) {
@@ -259,20 +271,9 @@ async function handleApplyTaskProxy({ gid, proxy, needReconnect }) {
   const rpc = getRpcClient(cfg);
   await rpc.changeOption(gid, { 'all-proxy': check.value });
 
-  let resumed = true;
-  if (needReconnect) {
-    // The popup decides `needReconnect` from its last poll, which may be stale:
-    // the task might have paused, completed or been removed meanwhile. Confirm
-    // with aria2 so we never resume a deliberately paused task (and never
-    // report a bogus "could not resume" for a task that simply finished).
-    const live = await rpc.getStatus(gid).catch(() => null);
-    if (live?.status === 'active') {
-      // aria2 may already have queued the pause itself (active groups get
-      // pause-requested when options are applied), so resume unconditionally.
-      await rpc.forcePause(gid).catch(() => {});
-      resumed = await resumeAfterPause(rpc, gid);
-    }
-  }
+  // The popup decides `needReconnect` from its last poll, which may be stale:
+  // a task the user paused on purpose must never be revived by a proxy edit.
+  const resumed = needReconnect ? await ensureResumed(rpc, gid) : true;
   return { proxy: check.value, resumed };
 }
 

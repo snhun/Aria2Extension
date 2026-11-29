@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -105,8 +106,94 @@ function copyDir(src, dest) {
   }
 }
 
+/** Recursively collect files with the given extension. */
+function collectFiles(dir, extension, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectFiles(full, extension, out);
+    } else if (path.extname(entry.name).toLowerCase() === extension) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+const LOCAL_REF_RE = /(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+const ABSOLUTE_REF_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i;
+
+/**
+ * Every relative asset a packaged page points at must actually ship next to it.
+ * A typo here is invisible in review and only shows up as a blank popup.
+ */
+function validateHtmlAssets(outDir) {
+  const problems = [];
+  for (const page of collectFiles(outDir, '.html')) {
+    const html = fs.readFileSync(page, 'utf8');
+    for (const match of html.matchAll(LOCAL_REF_RE)) {
+      const ref = (match[1] ?? match[2] ?? '').trim();
+      if (!ref || ABSOLUTE_REF_RE.test(ref)) continue;
+      const target = path.resolve(path.dirname(page), ref.split(/[?#]/)[0]);
+      if (target !== outDir && !target.startsWith(outDir + path.sep)) {
+        problems.push(`${path.relative(outDir, page)} -> ${ref} (escapes the package)`);
+      } else if (!fs.existsSync(target)) {
+        problems.push(`${path.relative(outDir, page)} -> ${ref}`);
+      }
+    }
+  }
+  if (problems.length) {
+    throw new Error(`HTML references missing assets:\n  ${problems.join('\n  ')}`);
+  }
+}
+
+/** ES modules are validated by piping the source through `node --check`. */
+function validateScriptSyntax(outDir) {
+  for (const file of collectFiles(outDir, '.js')) {
+    try {
+      execFileSync(process.execPath, ['--input-type=module', '--check'], {
+        input: fs.readFileSync(file, 'utf8'),
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+    } catch (err) {
+      const detail = String(err.stderr || err.message).trim().split('\n').slice(0, 4).join('\n');
+      throw new Error(`Syntax error in ${path.relative(outDir, file)}:\n${detail}`);
+    }
+  }
+}
+
+// Literal `t('key')` calls and data-i18n attributes are the statically
+// checkable subset of locale lookups.
+const LITERAL_T_CALL_RE = /\bt\(\s*'([A-Za-z0-9_]+)'/g;
+const I18N_ATTR_RE = /data-i18n(?:-placeholder|-title)?="([A-Za-z0-9_]+)"/g;
+
+/**
+ * Every locale key used from JS or HTML must exist, otherwise `t()` silently
+ * renders the raw key ("toastFooBar") to the user. Only literal keys can be
+ * checked statically; computed keys (`t(errorKey)`) are covered by the locale
+ * parity check in validateLocales().
+ */
+function validateI18nKeys(outDir, localesDir, defaultLocale) {
+  const messages = readJson(path.join(localesDir, defaultLocale, 'messages.json'));
+  const missing = new Set();
+  const files = [...collectFiles(outDir, '.js'), ...collectFiles(outDir, '.html')];
+  for (const file of files) {
+    const source = fs.readFileSync(file, 'utf8');
+    for (const re of [LITERAL_T_CALL_RE, I18N_ATTR_RE]) {
+      for (const match of source.matchAll(re)) {
+        if (!Object.hasOwn(messages, match[1])) {
+          missing.add(`${match[1]} (${path.relative(outDir, file)})`);
+        }
+      }
+    }
+  }
+  if (missing.size) {
+    throw new Error(`Missing locale keys:\n  ${[...missing].join('\n  ')}`);
+  }
+}
+
 const baseManifest = readJson(path.join(SRC_DIR, 'manifest.base.json'));
 validateLocales(path.join(SRC_DIR, '_locales'), baseManifest.default_locale);
+validateManifestMessages(baseManifest, path.join(SRC_DIR, '_locales'), baseManifest.default_locale);
 baseManifest.version = rawVersion;
 
 const TARGETS = {
@@ -141,8 +228,10 @@ fs.rmSync(DIST_DIR, { recursive: true, force: true });
 for (const [folderName, manifest] of Object.entries(TARGETS)) {
   const outDir = path.join(DIST_DIR, folderName);
   copyDir(SRC_DIR, outDir);
-  validateManifestMessages(manifest, path.join(SRC_DIR, '_locales'), manifest.default_locale);
   validateManifestAssets(outDir, manifest);
+  validateHtmlAssets(outDir);
+  validateScriptSyntax(outDir);
+  validateI18nKeys(outDir, path.join(SRC_DIR, '_locales'), manifest.default_locale);
   fs.writeFileSync(
     path.join(outDir, 'manifest.json'),
     JSON.stringify(manifest, null, 2) + '\n',
