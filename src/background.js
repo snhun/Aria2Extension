@@ -360,6 +360,12 @@ async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecke
       const cfg = await ensureConfig();
       await getRpcClient(cfg).remove(gid).catch(() => {});
     }
+    // Firefox paused it above, and a failed cancel is not a reason to keep it
+    // parked: with the aria2 copy gone, nobody would download the file. Chrome
+    // never paused it and hands it back through suggest() instead.
+    if (!holdSuggest) {
+      await ext.downloads.resume(item.id).catch(() => {});
+    }
     return false;
   } catch (err) {
     if (!holdSuggest) {
