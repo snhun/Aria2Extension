@@ -26,6 +26,7 @@ const FALSEY_STRINGS_RE = /^(?:false|0|no|off)$/i;
 const LEADING_WILDCARD_RE = /^(?:\*\.)+/;
 const TRAILING_DOTS_RE = /\.+$/;
 const LEADING_DOTS_RE = /^\.+/;
+const NON_ASCII_RE = /[^\x00-\x7f]/;
 
 export function sanitizeHeaderValue(value) {
   return typeof value === 'string' ? value.replace(CTRL_CHARS_GLOBAL_RE, '').trim() : '';
@@ -116,7 +117,18 @@ export function parseExcludedDomains(text = '') {
       }
     }
     s = s.replace(LEADING_WILDCARD_RE, '').replace(TRAILING_DOTS_RE, '').replace(LEADING_DOTS_RE, '');
-    if (s && !/\s/.test(s)) set.add(s);
+    if (!s || /\s/.test(s)) continue;
+    // Browsers report an internationalised host in punycode ("xn--r8jz45g.com"),
+    // so a rule typed as "例え.com" would never match anything. The URL parser
+    // applies IDNA for us; ASCII rules keep the plain path above.
+    if (NON_ASCII_RE.test(s)) {
+      try {
+        s = new URL(`http://${s}`).hostname.toLowerCase();
+      } catch {
+        continue;
+      }
+    }
+    if (s) set.add(s);
   }
   return set;
 }
