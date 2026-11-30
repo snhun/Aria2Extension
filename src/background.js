@@ -30,8 +30,10 @@ const handledIds = new Map();
 const HANDLED_TTL_MS = 15000;
 const NOTIFY_DEDUPE_MS = 8000;
 // Proxy edits wait for aria2 to restart the task on its own; see ensureResumed().
+// The budget is wall-clock: a slow-but-responsive RPC must not turn one proxy
+// edit into a multi-second wait while the popup sits on sendMessage().
 const RESUME_POLL_MS = 150;
-const RESUME_POLL_TRIES = 6;
+const RESUME_BUDGET_MS = 1200;
 let lastNotify = { key: '', at: 0 };
 
 function markHandled(id) {
@@ -243,13 +245,15 @@ async function dispatchToAria2(url, { filename = '', referer = '', incognito = f
  * Resolves `true` when the task is (or is about to be) running again.
  */
 async function ensureResumed(client, gid) {
-  for (let attempt = 0; attempt < RESUME_POLL_TRIES; attempt++) {
-    if (attempt) await new Promise(r => setTimeout(r, RESUME_POLL_MS));
+  const deadline = Date.now() + RESUME_BUDGET_MS;
+  for (;;) {
     const live = await client.getStatus(gid).catch(() => null);
     const status = typeof live?.status === 'string' ? live.status : '';
     // Anything but "paused" means aria2 is done with it: restarting, queued,
     // finished or already gone. None of those need an unpause.
     if (status !== 'paused') return true;
+    if (Date.now() >= deadline) break;
+    await new Promise(r => setTimeout(r, RESUME_POLL_MS));
   }
   try {
     await client.unpause(gid);
