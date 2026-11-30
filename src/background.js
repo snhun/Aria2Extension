@@ -96,10 +96,10 @@ function getRpcClient(cfg) {
 ext.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !hasConfigChanges(changes)) return;
   cfgVersion++;
-  if (!cachedCfg) {
-    cfgPromise = null;
-    return;
-  }
+  // A cold read re-checks cfgVersion when it resolves (see ensureConfig), so a
+  // change that lands mid-read is already covered; dropping cfgPromise here
+  // would only start a duplicate read.
+  if (!cachedCfg) return;
   applyStorageChanges(cachedCfg, changes);
   if (changes.excludedDomains) {
     excludedSet = parseExcludedDomains(cachedCfg.excludedDomains);

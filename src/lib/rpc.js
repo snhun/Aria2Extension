@@ -13,6 +13,10 @@ const TASK_KEYS = Object.freeze([
   'errorMessage'
 ]);
 
+// `ensureResumed()` polls tellStatus in a tight loop, so the key list is shared
+// instead of being rebuilt on every poll.
+const TASK_STATUS_KEYS = Object.freeze(['status']);
+
 class RpcError extends Error {
   constructor(message, nonRetryable = false) {
     super(message);
@@ -222,7 +226,7 @@ export class Aria2RPC {
   }
 
   getOption(gid, signal = null) { return this.call('aria2.getOption', [gid], signal); }
-  getStatus(gid, keys = ['status'], signal = null) { return this.call('aria2.tellStatus', [gid, keys], signal); }
+  getStatus(gid, signal = null) { return this.call('aria2.tellStatus', [gid, TASK_STATUS_KEYS], signal); }
   changeOption(gid, options) { return this.call('aria2.changeOption', [gid, options]); }
   pause(gid) { return this.call('aria2.pause', [gid]); }
   pauseAll() { return this.call('aria2.pauseAll', []); }

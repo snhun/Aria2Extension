@@ -128,6 +128,12 @@ export function parseExcludedDomains(text = '') {
         continue;
       }
     }
+    // IDNA normalisation runs *after* the dot stripping above, and the URL
+    // parser keeps empty labels: "例え.com..\|" (the backslash ends the host)
+    // comes back as "xn--r8jz45g.com..", one trailing dot too many for the
+    // lookup side, which isHostExcluded() normalises but the rule was not.
+    // Normalise both sides the same way.
+    s = s.replace(TRAILING_DOTS_RE, '').replace(LEADING_DOTS_RE, '');
     if (s) set.add(s);
   }
   return set;

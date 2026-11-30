@@ -457,18 +457,25 @@ function showMessageState(text, isErr = false, onActivate = null) {
   dom.list.replaceChildren(box);
 }
 
+let footerCount = 0;
+
 /** aria2 may hold far more tasks than one page; say so instead of hiding them. */
 function setListFooter(hidden) {
   if (!dom) return;
+  if (hidden <= 0) {
+    footerCount = 0;
+    dom.listFooter?.remove();
+    return;
+  }
   if (!dom.listFooter) {
     dom.listFooter = document.createElement('div');
     dom.listFooter.className = 'list-footer';
   }
-  if (hidden <= 0) {
-    dom.listFooter.remove();
-    return;
+  // Rewriting the same sentence on every poll dirties the node for nothing.
+  if (footerCount !== hidden) {
+    footerCount = hidden;
+    dom.listFooter.textContent = t('popupMoreTasks', String(hidden));
   }
-  dom.listFooter.textContent = t('popupMoreTasks', String(hidden));
   if (!dom.listFooter.isConnected) dom.list.append(dom.listFooter);
 }
 
