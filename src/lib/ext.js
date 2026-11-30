@@ -154,6 +154,14 @@ function normalizeProxy(raw) {
   return (lower === 'none' || lower === 'direct') ? '' : val;
 }
 
+/**
+ * Aria2 normalises the proxy itself (OptionHandlerImpl.cc): it accepts an
+ * `http://`, `https://` or `ftp://` prefix, rewrites the scheme to `http` and
+ * stores the result as a plain-HTTP proxy. So `https://` here means "an HTTP
+ * proxy reached over plain TCP" — it must stay accepted, and rejecting it would
+ * break configurations aria2 handles fine. SOCKS is rejected because aria2
+ * cannot use it for `--all-proxy` at all.
+ */
 export function validateProxy(raw) {
   const normalized = normalizeProxy(raw);
   if (!normalized) return { ok: true, value: '' };
