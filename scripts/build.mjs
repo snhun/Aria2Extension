@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC_DIR = path.join(ROOT, 'src');
 const DIST_DIR = path.join(ROOT, 'dist');
-const SKIP_NAMES = new Set(['manifest.base.json', '.DS_Store', 'Thumbs.db']);
+// Dot-entries are skipped wholesale below, so only plain names belong here.
+const SKIP_NAMES = new Set(['manifest.base.json', 'Thumbs.db']);
 const IGNORED_EXTENSIONS = new Set(['.map', '.md', '.log', '.bak', '.tmp', '.orig', '.rej']);
 
 const rawVersion = (process.env.BUILD_VERSION || '1.0.0').replace(/^v/i, '').trim();
@@ -161,9 +162,34 @@ function validateScriptSyntax(outDir) {
   }
 }
 
+const STATIC_IMPORT_RE = /(?:^|[\s;])(?:import|export)\s+(?:[^'"]*?\sfrom\s*)?['"]([^'"]+)['"]/g;
+
+/**
+ * Syntax checking does not resolve module specifiers, so a renamed file would
+ * only fail later as "Failed to load extension" inside the browser. Every
+ * relative import has to point at a file that actually shipped.
+ */
+function validateModuleImports(outDir) {
+  const problems = [];
+  for (const file of collectFiles(outDir, '.js')) {
+    const source = fs.readFileSync(file, 'utf8');
+    for (const match of source.matchAll(STATIC_IMPORT_RE)) {
+      const spec = match[1];
+      if (!spec.startsWith('.')) continue;
+      const target = path.resolve(path.dirname(file), spec);
+      if (!target.startsWith(outDir + path.sep) || !fs.existsSync(target)) {
+        problems.push(`${path.relative(outDir, file)} -> ${spec}`);
+      }
+    }
+  }
+  if (problems.length) {
+    throw new Error(`Unresolved module imports:\n  ${problems.join('\n  ')}`);
+  }
+}
+
 // Literal `t('key')` calls and data-i18n attributes are the statically
 // checkable subset of locale lookups.
-const LITERAL_T_CALL_RE = /\bt\(\s*'([A-Za-z0-9_]+)'/g;
+const LITERAL_T_CALL_RE = /\bt\(\s*['"]([A-Za-z0-9_]+)['"]/g;
 const I18N_ATTR_RE = /data-i18n(?:-placeholder|-title)?="([A-Za-z0-9_]+)"/g;
 
 /**
@@ -231,6 +257,7 @@ for (const [folderName, manifest] of Object.entries(TARGETS)) {
   validateManifestAssets(outDir, manifest);
   validateHtmlAssets(outDir);
   validateScriptSyntax(outDir);
+  validateModuleImports(outDir);
   validateI18nKeys(outDir, path.join(SRC_DIR, '_locales'), manifest.default_locale);
   fs.writeFileSync(
     path.join(outDir, 'manifest.json'),
