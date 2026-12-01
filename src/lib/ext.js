@@ -251,16 +251,16 @@ export function normalizeConfig(source) {
   return cfg;
 }
 
+/** Merge a `storage.onChanged` patch into an already-normalized config object. */
 export function applyStorageChanges(targetCfg, changes) {
   const patch = {};
-  let changed = false;
   for (const [k, change] of Object.entries(changes)) {
     if (!Object.hasOwn(DEFAULT_CONFIG, k)) continue;
     patch[k] = change?.newValue !== undefined ? change.newValue : DEFAULT_CONFIG[k];
-    changed = true;
   }
-  if (changed) Object.assign(targetCfg, normalizeConfig({ ...targetCfg, ...patch }));
-  return changed;
+  // Re-normalize the merged object so a hand-edited or corrupted value can
+  // never leak past this point as the wrong type.
+  Object.assign(targetCfg, normalizeConfig({ ...targetCfg, ...patch }));
 }
 
 export function getErrorMessage(err, fallback) {

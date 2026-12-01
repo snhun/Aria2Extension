@@ -16,7 +16,7 @@
 - **灵活代理控制**：支持配置全局 HTTP/HTTPS 代理，或点击弹窗中“下载中 / 等待中 / 已暂停”的任务名称实时修改单任务代理。
 - **轻量任务管理**：支持新建 HTTP / HTTPS / FTP / 磁力链接任务，也可把 `.torrent` 文件或下载链接直接拖进弹窗；暂停/继续、删除、一键清理**全部**已完成/已移除记录（出错记录会保留以便重试），出错任务直接显示 aria2 的失败原因，以及 RPC 连接测试与鉴权错误提示。
 - **批量操作与失败重试**：一键暂停 / 恢复全部任务；出错任务可一键重试，也可点击任务名指定代理后重试，均沿用原链接与文件名重新入队。
-- **最小权限与隐私保护**：Cookie 转发默认关闭并采用 `optional_permissions` 按需动态申请，关闭时自动释放；无广告、无遥测。
+- **最小权限与隐私保护**：主机权限仅限 `http` / `https`（RPC 与 Cookie 是扩展唯一会主动发起的网络访问）；Cookie 转发默认关闭并采用 `optional_permissions` 按需动态申请，关闭时自动释放；无广告、无遥测。
 
 ### 使用前提
 本扩展仅作为浏览器端控制器，使用前需确保本机或远程服务器已运行开启 RPC 功能的 `aria2c` 服务（默认接口：`http://127.0.0.1:6800/jsonrpc`）。若 RPC 位于需要 HTTP Basic 认证的反向代理之后，可直接在地址中内嵌凭据（`http://用户名:密码@主机:6800/jsonrpc`），扩展会自动转换为 `Authorization` 头，远程地址建议配合 HTTPS 使用。浏览器要求：Chrome / Edge 109 及以上，Firefox 121 及以上。
@@ -42,7 +42,7 @@ A pure event-driven Manifest V3 background, no content scripts and no third-part
 - **Flexible Proxy Control**: Supports global HTTP/HTTPS proxy settings and real-time per-task proxy editing by clicking any active, waiting, or paused task name in the popup.
 - **Streamlined Task Management**: Add HTTP, HTTPS, FTP, or Magnet links, or drop a `.torrent` file / download link onto the popup; pause/resume, delete, one-click cleanup of **all** completed/removed records (failed ones are kept so they can be retried), aria2's failure reason shown inline for errored tasks, plus built-in RPC connection testing and authentication diagnostics.
 - **Bulk Actions & Retry**: Pause or resume every task in one click; failed tasks can be re-queued from the popup — optionally through a proxy chosen on the spot — keeping their original URI and filename.
-- **Privacy-First Optional Permissions**: Domain cookie forwarding is disabled by default and dynamically requests the optional `cookies` permission only when enabled, revoking it when disabled. Zero ads and zero telemetry.
+- **Privacy-First Minimal Permissions**: Host access is limited to `http` / `https`, the only protocols the extension ever fetches (the RPC endpoint and cookies). Domain cookie forwarding is disabled by default and dynamically requests the optional `cookies` permission only when enabled, revoking it when disabled. Zero ads and zero telemetry.
 
 ### Prerequisite
 This extension functions strictly as a browser controller and requires a running local or remote `aria2c` instance with RPC enabled (default endpoint: `http://127.0.0.1:6800/jsonrpc`). If the RPC endpoint sits behind an HTTP Basic auth reverse proxy, credentials can be embedded in the URL (`http://user:password@host:6800/jsonrpc`); they are converted into an `Authorization` header automatically. Prefer HTTPS for remote hosts. Requires Chrome / Edge 109+ or Firefox 121+.

@@ -1,6 +1,13 @@
 name: Build Aria2Extension
 
 on:
+  # Every push/PR runs the validators only; a release still needs the manual
+  # dispatch below. Keeping them together means a broken locale key, HTML
+  # reference or module specifier fails on the PR that introduced it instead of
+  # at release time, when the failure is most expensive.
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
     inputs:
       version:
@@ -18,11 +25,31 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-extension-${{ inputs.version }}
+  group: build-extension-${{ github.event_name }}-${{ inputs.version || github.ref }}
   cancel-in-progress: false
 
 jobs:
+  # Validation only: runs on push/PR and on a manual dispatch.
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Build and validate
+        env:
+          BUILD_VERSION: '0.0.0'
+        run: node scripts/build.mjs
+
+  # Release path: manual dispatch only.
   build:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

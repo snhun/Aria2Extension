@@ -13,6 +13,9 @@ import { t, applyI18n } from './lib/i18n.js';
 import { Aria2RPC } from './lib/rpc.js';
 
 const BYTE_UNITS = ['KB', 'MB', 'GB', 'TB'];
+// Ceiling for the polling backoff. At the default 1500ms interval the failure
+// path tops out at 1500*8 = 12s, so the real cap is min(15s, base*8).
+const MAX_POLL_BACKOFF_MS = 15000;
 const EDITABLE_STATUSES = new Set(['active', 'waiting', 'paused']);
 const STOPPED_STATUSES = new Set(['complete', 'error', 'removed']);
 const STATUS_KEY = {
@@ -161,11 +164,13 @@ function setCardBusy(gid, busy) {
     busyGids.delete(gid);
   }
   const ref = taskNodes.get(gid);
-  if (ref) {
-    ref.toggleBtn.disabled = busy;
-    ref.retryBtn.disabled = busy;
-    ref.delBtn.disabled = busy;
-  }
+  if (ref) applyCardBusy(ref, busy);
+}
+
+function applyCardBusy(ref, busy) {
+  ref.toggleBtn.disabled = busy;
+  ref.retryBtn.disabled = busy;
+  ref.delBtn.disabled = busy;
 }
 
 /** base64 of a byte array, chunked so large torrents cannot blow the stack. */
@@ -239,8 +244,11 @@ async function openProxyModal(ref) {
     if (modalAbort === controller) modalAbort = null;
     if (!controller.signal.aborted && editingTask?.gid === targetGid) {
       dom.proxyInput.placeholder = t('proxyDlgPlaceholder');
-      dom.proxyInput.disabled = false;
-      dom.proxySaveBtn.disabled = false;
+      // Stay disarmed when the read failed: `validateProxy('')` is a *valid*
+      // empty proxy, so an armed Save over an empty field would silently clear
+      // the task's proxy just because we could not read it.
+      dom.proxyInput.disabled = !loaded;
+      dom.proxySaveBtn.disabled = !loaded;
       if (loaded) dom.proxyInput.focus();
     }
   }
@@ -440,13 +448,20 @@ function showMessageState(text, isErr = false, onActivate = null) {
   if (lastMessageKey === key && taskNodes.size === 0) return;
   lastMessageKey = key;
   taskNodes.clear();
-  busyGids.clear();
+  // `busyGids` is deliberately NOT cleared here. Each action removes its own
+  // gid in its finally block, so entries cannot leak; wiping them here would
+  // forget an action that is still in flight if its card comes back later.
   if (dom.listFooter) dom.listFooter.remove();
   const box = document.createElement('div');
   box.className = isErr ? 'empty err' : 'empty';
   box.textContent = text;
+  if (isErr) {
+    // #toast is the only live region otherwise, and it is not used for this
+    // message; without this a screen reader never learns polling died.
+    box.setAttribute('aria-live', 'polite');
+  }
   if (onActivate) {
-    // A dead RPC backs off for up to 15s; letting the user retry by hand is
+    // A dead RPC backs off (up to 15s); letting the user retry by hand is
     // much faster than waiting for the next scheduled poll.
     box.classList.add('action');
     box.setAttribute('role', 'button');
@@ -541,10 +556,12 @@ function scheduleNext() {
   const base = pollIntervalMs;
   let delay = base;
   if (consecutiveFails > 0) {
-    const multiplier = Math.min(8, 1 << Math.min(consecutiveFails, 3));
-    delay = Math.max(base, Math.min(15000, base * multiplier));
+    // Exponential backoff: base, 2x, 4x, then 8x forever. The shift is already
+    // bounded to 3, so `1 << n` can never exceed 8 — no extra clamp needed.
+    const multiplier = 1 << Math.min(consecutiveFails, 3);
+    delay = Math.max(base, Math.min(MAX_POLL_BACKOFF_MS, base * multiplier));
   } else if (!hasRunningTasks) {
-    delay = Math.min(15000, Math.max(base * 3, 4500));
+    delay = Math.min(MAX_POLL_BACKOFF_MS, Math.max(base * 3, 4500));
   }
   pollTimer = setTimeout(refreshOnce, delay);
 }
@@ -623,7 +640,10 @@ async function refreshOnce() {
       if (!seenGids.has(gid)) {
         ref.card.remove();
         taskNodes.delete(gid);
-        busyGids.delete(gid);
+        // `busyGids` is intentionally left alone: an action can still be in
+        // flight for a card that just dropped out of the poll, and the task
+        // may reappear later — it must come back disabled. The action's own
+        // finally block clears the entry, so nothing leaks.
       }
     }
 
@@ -633,6 +653,10 @@ async function refreshOnce() {
       let ref = taskNodes.get(item.gid);
       if (!ref) {
         ref = createTaskNode(item.gid);
+        // A poll can drop a card and later recreate it while its action is
+        // still in flight; without this the fresh buttons would look enabled
+        // and only silently ignore clicks.
+        if (busyGids.has(item.gid)) applyCardBusy(ref, true);
         taskNodes.set(item.gid, ref);
       }
       try {
@@ -974,7 +998,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // relatedTarget, so drop the overlay on dragend too.
   document.addEventListener('dragend', () => showDrop(false));
 
-  // A dead RPC backs off for up to 15s; a click is a much faster way to retry.
+  // A dead RPC backs off (up to 15s); a click is a much faster way to retry.
   dom.connBanner.addEventListener('click', () => triggerRefresh(true));
   dom.connBanner.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;

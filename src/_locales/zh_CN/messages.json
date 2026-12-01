@@ -66,7 +66,7 @@
     "message": "未连接"
   },
   "popupPurge": {
-    "message": "清理已完成"
+    "message": "清理已结束"
   },
   "popupPauseAll": {
     "message": "全部暂停"
@@ -75,7 +75,7 @@
     "message": "全部继续"
   },
   "popupPurgeTitle": {
-    "message": "清除已完成与已移除的任务记录"
+    "message": "清除已完成与已移除的任务记录（出错记录会保留）"
   },
   "popupSettings": {
     "message": "设置"
@@ -225,7 +225,7 @@
     }
   },
   "toastPurged": {
-    "message": "已清理 $1 条已完成记录",
+    "message": "已清理 $1 条已结束记录",
     "placeholders": {
       "1": {
         "content": "$1"

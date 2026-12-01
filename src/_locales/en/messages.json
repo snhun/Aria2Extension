@@ -66,7 +66,7 @@
     "message": "Disconnected"
   },
   "popupPurge": {
-    "message": "Clear Done"
+    "message": "Clear Finished"
   },
   "popupPauseAll": {
     "message": "Pause all"
@@ -75,7 +75,7 @@
     "message": "Resume all"
   },
   "popupPurgeTitle": {
-    "message": "Clear completed and removed task records"
+    "message": "Clear completed and removed task records (failed ones are kept)"
   },
   "popupSettings": {
     "message": "Settings"
@@ -225,7 +225,7 @@
     }
   },
   "toastPurged": {
-    "message": "Cleared $1 completed record(s).",
+    "message": "Cleared $1 finished record(s).",
     "placeholders": {
       "1": {
         "content": "$1"
