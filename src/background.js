@@ -425,7 +425,20 @@ async function handleApplyTaskProxy({ gid, proxy }) {
     // the status we still apply the option, but never take the resume path.
     const wasActive = before ? before.status === 'active' : false;
 
-    await rpc.changeOption(gid, { 'all-proxy': check.value }, signal);
+    // `changeOption` gets its own controller. Sharing the handler-wide one means
+    // a `getStatus` that burns the whole budget aborts the shared signal, and the
+    // option is then never sent at all — rpc.js rethrows the AbortError, and the
+    // popup surfaces the raw DOMException text ("Aborted") instead of the proxy
+    // change or a translated timeout. It also made the documented "we could not
+    // read the status, but still apply the option" branch below unreachable on
+    // exactly the timeout path that motivates it.
+    const apply = new AbortController();
+    const applyTimer = setTimeout(() => apply.abort(), Math.max(REPAIR_MIN_MS, RESUME_BUDGET_MS));
+    try {
+      await rpc.changeOption(gid, { 'all-proxy': check.value }, apply.signal);
+    } finally {
+      clearTimeout(applyTimer);
+    }
 
     // The popup sends `needReconnect`, but it is deliberately ignored: it is a
     // snapshot from the last poll, and treating it as evidence is what caused a

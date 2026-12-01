@@ -24,7 +24,7 @@
 ### 构建与发布
 - **GitHub Actions（纯手动触发）**：在仓库 `Actions -> Build Aria2Extension -> Run workflow` 手动运行，输出商店直传格式的 `Aria2-Download-Chromium.zip` 与 `Aria2-Download-Firefox.zip`（`manifest.json` 位于 ZIP 根目录）及 `SHA256SUMS.txt`。
 - **本地构建**：需 Node.js >= 18（无需 `npm install`），执行 `node scripts/build.mjs`。
-- **本地测试**：`npm test`（同样零依赖，7 个套件全部通过才退出 0）。构建脚本会在打包时校验：模块导出绑定是否与引用方一致、图标是否为声明尺寸的真实 PNG、CSP 是否为 MV3 允许的取值、清单引用是否越出包根、以及各语言占位符是否一一对应。
+- **本地测试**：`npm test`（同样零依赖，8 个套件全部通过才退出 0）。构建脚本会在打包时校验：模块导出绑定是否与引用方一致、图标是否为声明尺寸的**完整** PNG（含结尾 IEND 块）、CSP 是否为 MV3 允许的取值、清单引用是否越出包根、`web_accessible_resources` 是否指向真实文件、页面/样式表中的每个相对引用（含未加引号属性、`srcset`、`url()`）是否存在且不含远程子资源、`<base href>` 是否被指向外部域、以及各语言占位符的**映射**是否一一对应（不只是键集合）。注释与字符串字面量不算引用，因此注释掉一段标记或写一句 `t('...')` 备忘不会误报构建失败。
 
 ### 许可证
 本项目基于 MIT 许可证开源，详见 [LICENSE](LICENSE)。
@@ -51,7 +51,7 @@ This extension functions strictly as a browser controller and requires a running
 ### Build & Release
 - **GitHub Actions (Manual Trigger Only)**: Trigger via `Actions -> Build Aria2Extension -> Run workflow` to generate store-ready `Aria2-Download-Chromium.zip`, `Aria2-Download-Firefox.zip` (`manifest.json` at ZIP root), and `SHA256SUMS.txt`.
 - **Local Build**: Requires Node.js >= 18 (zero `npm install` needed); run `node scripts/build.mjs`.
-- **Local Test**: `npm test` (also dependency-free; it exits 0 only when all 7 suites pass). The build also validates, at packaging time: that every module export its importers bind actually exists, that each icon is a real PNG of its declared size, that the CSP only uses values MV3 accepts, that no manifest reference escapes the package root, and that every locale's placeholders match.
+- **Local Test**: `npm test` (also dependency-free; it exits 0 only when all 8 suites pass). The build also validates, at packaging time: that every module export its importers bind actually exists, that each icon is a **complete** PNG of its declared size (terminating IEND included), that the CSP only uses values MV3 accepts, that no manifest reference escapes the package root, that every `web_accessible_resources` entry points at a real file, that every relative reference in a page or stylesheet (unquoted attributes, `srcset` and `url()` included) resolves and no remote subresource is pulled in, that `<base href>` does not point off-origin, and that each locale's placeholder **mapping** matches — not merely its key set. Comments and string literals are not references, so commenting out markup or leaving a `t('...')` reminder can no longer fail the build.
 
 ### License
 Released under the [MIT License](LICENSE).

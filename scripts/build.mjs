@@ -42,7 +42,15 @@ function readJson(file) {
 function placeholderShape(messages) {
   const shape = new Map();
   for (const [key, entry] of Object.entries(messages)) {
-    const declared = Object.keys(entry?.placeholders ?? {}).sort().join(',');
+    // The mapping, not just the key set: Chrome substitutes `$n` from
+    // `placeholders[n].content`, so a translation that *swaps* two entries (rather
+    // than dropping one) renders the wrong value — e.g. upload speed in the
+    // download-speed slot — while the key sets still match exactly.
+    const placeholders = entry?.placeholders ?? {};
+    const declared = Object.keys(placeholders)
+      .sort()
+      .map((name) => `${name}=${String(placeholders[name]?.content ?? '')}`)
+      .join(',');
     const used = [...new Set([...String(entry?.message ?? '').matchAll(/\$(\d+)/g)].map((m) => m[1]))].sort().join(',');
     shape.set(key, { declared, used });
   }
@@ -136,6 +144,14 @@ function validateManifestAssets(outDir, manifest) {
   add(manifest.options_ui?.page);
   add(manifest.background?.service_worker);
   for (const script of manifest.background?.scripts ?? []) add(script);
+  // `web_accessible_resources` entries are package paths the page hands to other
+  // origins; a typo 404s at runtime with no build-time signal. Glob patterns
+  // (`icons/*`) cannot be checked by existence, so they are skipped.
+  for (const entry of manifest.web_accessible_resources ?? []) {
+    for (const resource of entry?.resources ?? []) {
+      if (typeof resource === 'string' && !/[*?]/.test(resource)) add(resource);
+    }
+  }
 
   for (const ref of refs) {
     // A manifest path is package-relative. `../../x.png` happens to exist on the
@@ -159,6 +175,8 @@ function validateManifestAssets(outDir, manifest) {
 }
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+// A complete PNG ends with a zero-length IEND chunk and its CRC.
+const PNG_IEND = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
 
 /**
  * A declared icon must be a real PNG of the declared size.
@@ -168,7 +186,8 @@ const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0
  * that only surfaces on a user's machine, after the store accepted the upload.
  */
 function validatePngIcon(file, declaredSize, ref) {
-  const head = fs.readFileSync(file).subarray(0, 24);
+  const data = fs.readFileSync(file);
+  const head = data.subarray(0, 24);
   if (head.length < 24 || !head.subarray(0, 8).equals(PNG_SIGNATURE)) {
     throw new Error(`Icon ${ref} is not a PNG (bad signature)`);
   }
@@ -181,6 +200,14 @@ function validatePngIcon(file, declaredSize, ref) {
   const expected = Number(declaredSize);
   if (!Number.isFinite(expected) || width !== expected || height !== expected) {
     throw new Error(`Icon ${ref} is ${width}x${height}, but the manifest declares ${declaredSize}x${declaredSize}`);
+  }
+  // Reading only the header accepts a *truncated* file — signature and IHDR intact,
+  // IDAT/CRC/IEND gone — which Chrome refuses with "Could not load icon" and which
+  // is exactly the failure this validator documents itself as preventing.
+  const hasIend = data.length >= 8 + 25 + PNG_IEND.length
+    && data.subarray(data.length - PNG_IEND.length).equals(PNG_IEND);
+  if (!hasIend) {
+    throw new Error(`Icon ${ref} is truncated (no terminating IEND chunk)`);
   }
 }
 
@@ -215,7 +242,18 @@ function collectFiles(dir, extension, out = []) {
   return out;
 }
 
-const LOCAL_REF_RE = /(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+// The lookbehind keeps `data-src=`/`data-href=` (lazy-loading and router
+// attributes) out: without it the regex matched the *tail* of any attribute name
+// ending in src/href and failed the build over a path that is never fetched by
+// the page itself. The third alternative accepts the unquoted form, which is
+// legal HTML and was previously invisible to this check.
+const LOCAL_REF_RE = /(?<![\w-])(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+// `<!-- ... -->` comments are not markup. Scanning them made a commented-out
+// reference fail the build, so the only fix was to delete a working comment.
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+function stripHtmlComments(html) {
+  return html.replace(HTML_COMMENT_RE, '');
+}
 const ABSOLUTE_REF_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i;
 // A *network* URL in an extension page is not "absolute, therefore fine": MV3
 // blocks remote script, and a remote stylesheet/image silently breaks the page
@@ -224,7 +262,22 @@ const REMOTE_REF_RE = /^(?:https?|wss?|ftp):/i;
 // Only these tag/attribute pairs load a *subresource*, which is what the MV3 CSP
 // governs. `<a href>` is a navigation (there is no `navigate-to` directive) and a
 // `data:` image is perfectly legal, so neither may fail the build.
-const SUBRESOURCE_REF_RE = /<(script|img|iframe|link|source|video|audio|track|embed|object)\b[^>]*?(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+const SUBRESOURCE_REF_RE = /<(script|img|iframe|link|source|video|audio|track|embed|object)\b[^>]*?(?<![\w-])(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+// `srcset`/`imagesrcset` take a comma-separated candidate list, each a URL plus an
+// optional descriptor. A remote candidate is blocked by the CSP exactly like a
+// plain `src`, but the attribute name does not match `src`, so it needs its own
+// scan.
+const SRCSET_ATTR_RE = /(?<![\w-])(?:srcset|imagesrcset)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+// `url(...)` inside CSS (a packaged .css file, an inline <style>, or a style=""
+// attribute) is a subresource too. Relative targets must exist; remote ones are
+// dead under the shipped CSP.
+const CSS_URL_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s'"]+))\s*\)/gi;
+const STYLE_BLOCK_RE = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
+const STYLE_ATTR_RE = /(?<![\w-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+// `<base href>` retargets *every* relative reference on the page, so a remote base
+// makes the whole page load from another origin even though each individual `src`
+// still looks package-relative.
+const BASE_HREF_RE = /<base\b[^>]*?(?<![\w-])href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
 
 /**
  * Every relative asset a packaged page points at must actually ship next to it.
@@ -232,41 +285,87 @@ const SUBRESOURCE_REF_RE = /<(script|img|iframe|link|source|video|audio|track|em
  */
 function validateHtmlAssets(outDir) {
   const problems = [];
+  /** Resolve one reference the way the *page* would, then require it to exist. */
+  const checkRef = (page, ref, label = '') => {
+    if (!ref || ABSOLUTE_REF_RE.test(ref)) return;
+    // A leading "/" in an extension page means the *package* root (the page is
+    // served from the extension origin), so it must not be resolved against
+    // the filesystem root — doing that reported a perfectly valid
+    // `src="/icons/icon32.png"` as escaping the package.
+    const clean = ref.split(/[?#]/)[0];
+    if (!clean) return;
+    const target = clean.startsWith('/')
+      ? path.join(outDir, clean.replace(/^\/+/, ''))
+      : path.resolve(path.dirname(page), clean);
+    if (target !== outDir && !target.startsWith(outDir + path.sep)) {
+      problems.push(`${path.relative(outDir, page)} -> ${ref}${label} (escapes the package)`);
+    } else if (!fs.existsSync(target)) {
+      problems.push(`${path.relative(outDir, page)} -> ${ref}${label}`);
+    }
+  };
+  /** A remote subresource is blocked by the MV3 CSP; report it by owner tag. */
+  const checkRemote = (page, ref, label) => {
+    if (ref && REMOTE_REF_RE.test(ref)) {
+      problems.push(`${path.relative(outDir, page)} -> ${label} ${ref} (remote subresource blocked by the MV3 CSP)`);
+    }
+  };
+
   for (const page of collectFiles(outDir, '.html')) {
-    const html = fs.readFileSync(page, 'utf8');
+    // Comments are not markup: scanning them failed the build over a reference
+    // the browser never requests.
+    const html = stripHtmlComments(fs.readFileSync(page, 'utf8'));
     for (const match of html.matchAll(LOCAL_REF_RE)) {
-      const ref = (match[1] ?? match[2] ?? '').trim();
-      if (!ref || ABSOLUTE_REF_RE.test(ref)) continue;
-      // A leading "/" in an extension page means the *package* root (the page is
-      // served from the extension origin), so it must not be resolved against
-      // the filesystem root — doing that reported a perfectly valid
-      // `src="/icons/icon32.png"` as escaping the package.
-      const clean = ref.split(/[?#]/)[0];
-      const target = clean.startsWith('/')
-        ? path.join(outDir, clean.replace(/^\/+/, ''))
-        : path.resolve(path.dirname(page), clean);
-      if (target !== outDir && !target.startsWith(outDir + path.sep)) {
-        problems.push(`${path.relative(outDir, page)} -> ${ref} (escapes the package)`);
-      } else if (!fs.existsSync(target)) {
-        problems.push(`${path.relative(outDir, page)} -> ${ref}`);
+      checkRef(page, (match[1] ?? match[2] ?? match[3] ?? '').trim());
+    }
+    // A remote *subresource* is silently blocked by the MV3 CSP and leaves the page
+    // broken with nothing in the console a reviewer would notice. Check only the
+    // tag/attribute pairs that load one: a plain `<a href>` is a navigation and is
+    // allowed, and `data:`/`blob:` sources are legal.
+    for (const match of html.matchAll(SUBRESOURCE_REF_RE)) {
+      checkRemote(page, (match[2] ?? match[3] ?? match[4] ?? '').trim(), `<${match[1].toLowerCase()}>`);
+    }
+    // Every srcset candidate, not just the first.
+    for (const match of html.matchAll(SRCSET_ATTR_RE)) {
+      for (const candidate of (match[1] ?? match[2] ?? '').split(',')) {
+        const ref = candidate.trim().split(/\s+/)[0];
+        checkRemote(page, ref, '<srcset>');
+        checkRef(page, ref, ' (srcset)');
       }
+    }
+    // A remote <base href> silently repoints every relative reference.
+    for (const match of html.matchAll(BASE_HREF_RE)) {
+      const ref = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+      if (ref && REMOTE_REF_RE.test(ref)) {
+        problems.push(`${path.relative(outDir, page)} -> <base> ${ref} (remote base href would repoint every relative reference)`);
+      }
+    }
+    // CSS references: inline <style> blocks and style="" attributes.
+    for (const match of html.matchAll(STYLE_BLOCK_RE)) {
+      checkCssUrls(page, match[1], 'style block');
+    }
+    for (const match of html.matchAll(STYLE_ATTR_RE)) {
+      checkCssUrls(page, match[1] ?? match[2] ?? '', 'style attribute');
     }
   }
-  // A remote *subresource* is silently blocked by the MV3 CSP and leaves the page
-  // broken with nothing in the console a reviewer would notice. Check only the
-  // tag/attribute pairs that load one: a plain `<a href>` is a navigation and is
-  // allowed, and `data:`/`blob:` sources are legal.
-  for (const page of collectFiles(outDir, '.html')) {
-    const html = fs.readFileSync(page, 'utf8');
-    for (const match of html.matchAll(SUBRESOURCE_REF_RE)) {
-      const ref = (match[2] ?? match[3] ?? '').trim();
-      if (ref && REMOTE_REF_RE.test(ref)) {
-        problems.push(`${path.relative(outDir, page)} -> <${match[1].toLowerCase()}> ${ref} (remote subresource blocked by the MV3 CSP)`);
-      }
-    }
+  // Packaged stylesheets carry `url(...)` too, and a missing font or a remote
+  // image is just as dead there.
+  for (const css of collectFiles(outDir, '.css')) {
+    checkCssUrls(css, fs.readFileSync(css, 'utf8'), 'css');
   }
   if (problems.length) {
     throw new Error(`HTML references missing assets:\n  ${problems.join('\n  ')}`);
+  }
+
+  function checkCssUrls(owner, css, label) {
+    if (!css) return;
+    for (const match of css.matchAll(CSS_URL_RE)) {
+      const ref = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+      // `data:`/`blob:`/`#fragment` are self-contained or local, and a bare
+      // `url(#grad)` is an SVG reference.
+      if (!ref || ref.startsWith('#')) continue;
+      checkRemote(owner, ref, `url() in ${label}`);
+      checkRef(owner, ref, ` (${label})`);
+    }
   }
 }
 
@@ -383,6 +482,64 @@ function stripCommentsAndStrings(source) {
 }
 
 /**
+ * Blank out comments *and* string-literal contents while preserving every offset.
+ *
+ * `validateModuleImports` needs this rather than `stripComments`: it scans for
+ * `import … from '<spec>'`, so the specifier must be read back out of the original
+ * text — but a string that merely *contains* import-shaped text
+ * (`const HELP = " import { x } from './old.js' "`) is not a dependency and used to
+ * fail the build for a valid file. Masking in place keeps offsets aligned, so a
+ * match on the masked copy can be re-read from the source at the same index.
+ *
+ * Comments and literal contents both become spaces, and newlines are preserved so
+ * line numbers stay meaningful in any error message derived from the result.
+ */
+function maskCommentsAndStrings(source) {
+  const chars = source.split('');
+  const blank = (from, to) => {
+    for (let k = from; k < to && k < chars.length; k++) {
+      if (chars[k] !== '\n') chars[k] = ' ';
+    }
+  };
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const c = source[i];
+    const next = source[i + 1];
+    if (c === '/' && next === '/') {
+      const start = i;
+      while (i < n && source[i] !== '\n') i++;
+      blank(start, i);
+      continue;
+    }
+    if (c === '/' && next === '*') {
+      const start = i;
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i = Math.min(n, i + 2);
+      blank(start, i);
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      const quote = c;
+      i++;
+      const start = i;
+      while (i < n) {
+        if (source[i] === '\\') { i += 2; continue; }
+        if (source[i] === quote) break;
+        i++;
+      }
+      // Keep the delimiters; blank only the contents.
+      blank(start, i);
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return chars.join('');
+}
+
+/**
  * The set of names a module actually exports.
  *
  * `export * from` makes the names unknowable without resolving the whole
@@ -458,14 +615,26 @@ function validateModuleImports(outDir) {
   const problems = [];
   for (const file of collectFiles(outDir, '.js')) {
     const raw = fs.readFileSync(file, 'utf8');
-    // Comments are stripped first: a commented-out or merely quoted example
-    // (`// import { old } from './lib/ext.js'`) is not a real dependency, and
-    // treating it as one both fails the build for a valid file and checks a
-    // module the page never loads.
-    const source = stripComments(raw);
+    // Comments *and* string-literal contents are masked first: neither a
+    // commented-out example nor one merely *quoted* in a string
+    // (`const HELP = " import { x } from './old.js' "`) is a real dependency, and
+    // treating it as one failed the build for a valid file while "checking" a
+    // module the page never loads. The mask preserves offsets, so the real
+    // specifier is read back out of `raw` at the matched position.
+    const source = maskCommentsAndStrings(raw);
     const specs = new Set();
     for (const re of [STATIC_IMPORT_RE, DYNAMIC_IMPORT_RE]) {
-      for (const match of source.matchAll(re)) specs.add(match[1]);
+      for (const match of source.matchAll(re)) {
+        // Re-run the same pattern on the *original* slice so the blanked contents
+        // are replaced by the real specifier text.
+        const original = raw.slice(match.index, match.index + match[0].length);
+        const real = re.exec(original);
+        const spec = real?.[1] ?? '';
+        // An empty specifier is not resolvable; let the browser reject it rather
+        // than reporting a misleading path.
+        if (spec) specs.add(spec);
+        re.lastIndex = 0;
+      }
     }
     for (const spec of specs) {
       // A scheme (http:, data:, chrome:) is not ours to resolve.
@@ -486,7 +655,9 @@ function validateModuleImports(outDir) {
       // page loads, while the build stays green because the file still exists.
       const exported = collectExportNames(fs.readFileSync(target, 'utf8'));
       if (exported.hasStar) continue;
-      const imported = collectImportBindings(source, spec);
+      // `raw`, not the masked `source`: collectImportBindings matches the real
+      // specifier text, which the mask has blanked out. It strips comments itself.
+      const imported = collectImportBindings(raw, spec);
       if (imported.hasDefault && !exported.names.has('default')) {
         problems.push(`${path.relative(outDir, file)} -> ${spec} (no default export)`);
       }
@@ -518,7 +689,14 @@ function validateI18nKeys(outDir, localesDir, defaultLocale) {
   const missing = new Set();
   const files = [...collectFiles(outDir, '.js'), ...collectFiles(outDir, '.html')];
   for (const file of files) {
-    const source = fs.readFileSync(file, 'utf8');
+    const raw = fs.readFileSync(file, 'utf8');
+    // Comments are not code. A `// TODO: replace t('oldKey')` note used to fail
+    // the build naming a key nobody calls, and the only fix was to delete the
+    // comment — the same class of false positive `validateModuleImports` already
+    // guards against with stripComments().
+    const source = file.endsWith('.html')
+      ? stripHtmlComments(raw)
+      : stripComments(raw);
     for (const re of [LITERAL_T_CALL_RE, I18N_ATTR_RE]) {
       for (const match of source.matchAll(re)) {
         if (!Object.hasOwn(messages, match[1])) {
@@ -574,6 +752,13 @@ function validateManifestSemantics(manifest, label) {
 const baseManifest = readJson(path.join(SRC_DIR, 'manifest.base.json'));
 validateLocales(path.join(SRC_DIR, '_locales'), baseManifest.default_locale);
 validateManifestMessages(baseManifest, path.join(SRC_DIR, '_locales'), baseManifest.default_locale);
+// `background` is owned by each target below (Chromium needs a service_worker,
+// Firefox needs scripts), so a declaration in the base template is silently
+// discarded by the spread. Fail loudly instead: it is either a leftover or a
+// contradiction, and both mean the author's intent is not what ships.
+if (Object.hasOwn(baseManifest, 'background')) {
+  throw new Error('manifest.base.json must not declare `background`: each build target defines its own');
+}
 baseManifest.version = rawVersion;
 
 const TARGETS = {

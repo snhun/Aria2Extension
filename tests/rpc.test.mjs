@@ -216,6 +216,23 @@ assert.equal((await new Aria2RPC(RPC_URL).fetchFileDetails([])).size, 0, 'an emp
 assert.equal((await new Aria2RPC(RPC_URL).fetchFileDetails(['', null, 5])).size, 0, 'junk gids issue no request');
 assert.equal(captured.length, 0, 'no request is made when there is nothing to ask for');
 
+// The detail request must honour an external abort signal. The popup awaits it as
+// the poll's *second* network round trip, and `abortInFlightPoll()` is what the
+// endpoint swap relies on: without the signal the old poll stayed in flight for a
+// full RPC timeout, keeping `isPolling` true and delaying the first poll against
+// the new endpoint.
+{
+  const controller = new AbortController();
+  installFetch((entry) => new Promise((_, reject) => {
+    entry.init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+  }));
+  const pending = new Aria2RPC(RPC_URL).fetchFileDetails(['a', 'b'], controller.signal);
+  controller.abort();
+  const aborted = await capture(pending);
+  assert.equal(aborted.error?.name, 'AbortError', 'fetchFileDetails honours an external abort signal');
+  assert.equal(captured.length, 1, 'the detail request was actually issued before it was aborted');
+}
+
 // ------------------------------------------------------------- result shaping
 // aria2 answers a multicall with one `[result]` array per call. Anything missing
 // must degrade to an empty value: the popup renders every field itself.

@@ -424,6 +424,14 @@
   "optSaveInvalidMinSize": {
     "message": "保存失败：最小拦截体积必须为 0 或更大（0 表示拦截全部）。"
   },
+  "optLoadFailed": {
+    "message": "无法读取已保存的设置：$1。请重新加载本页后再试 —— 当前未做任何更改。",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
   "retryUnavailableMultiFile": {
     "message": "失败的多文件种子任务无法在此重试：扩展只知道各文件的 web seed，重放这些链接只会下载第一个文件。"
   },

@@ -91,7 +91,16 @@ export class FakeElement {
     this.className = '';
     this.title = '';
     this.type = '';
-    this.value = '';
+    // A real form control always exposes `.value` as a string, and options.js
+    // relies on that (`els[k].value.trim()`). Storing the raw assignment would let
+    // a numeric default reach `.trim()` and throw in the test only — a fake-DOM
+    // artefact, not a page bug.
+    Object.defineProperty(this, 'value', {
+      configurable: true,
+      enumerable: true,
+      get: () => this._value ?? '',
+      set: (v) => { this._value = v === null || v === undefined ? '' : String(v); }
+    });
     this.placeholder = '';
     this.disabled = false;
     this.checked = false;

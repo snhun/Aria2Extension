@@ -199,6 +199,25 @@ const scenarios = {
     const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
     return { resp, calls, requests };
   },
+  proxyStatusHangs: async () => {
+    // The status read hangs past the handler's wall-clock budget. The shared
+    // controller aborts, and changeOption must STILL be sent: sharing that
+    // signal meant the abort killed the option too, so the popup reported the raw
+    // DOMException text ("Aborted") instead of applying the proxy or timing out.
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      if (b.method === 'aria2.tellStatus') {
+        // Never resolves; the abort signal is what ends it.
+        return new Promise((_, reject) => {
+          i.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+      }
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result: 'OK' }) };
+    };
+    const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
+    return { resp, calls, requests };
+  },
   downgradeReferer: async () => ({
     suggests: await fire(15, {
       url: 'http://example.com/f.bin', finalUrl: 'http://example.com/f.bin',
@@ -422,6 +441,15 @@ const methods = (requests) => requests.map((r) => r.body.method);
     'an unreadable status is not evidence that the task is running, so nothing is revived');
   assert.equal(r.requests.some((q) => q.body.method === 'aria2.changeOption'), true,
     'the proxy is still applied even when the status could not be read');
+}
+
+{
+  const r = runScenario('proxyStatusHangs', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.changeOption'), true,
+    'the proxy option is applied even when the status read burns the whole budget');
+  assert.equal(r.resp.ok, true, 'a hung status read does not turn into a raw "Aborted" failure');
+  assert.equal(r.calls.some(([name]) => name === 'unpause'), false,
+    'an unreadable status still never justifies an unpause');
 }
 
 console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), and cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working)');

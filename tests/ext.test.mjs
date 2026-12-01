@@ -272,6 +272,20 @@ for (const input of ['a.com,b.com', 'a.com;b.com', 'a.com, b.com; c.com', 'https
 assert.deepEqual([...parseExcludedDomains('a.com,b.com')].sort(), ['a.com', 'b.com'],
   'a comma-separated list excludes every host it names');
 
+// A comment is dropped WHOLE, before the comma/semicolon split. Splitting first
+// turned the tail of a prose comment into a live rule: `# Blocked: a.com, b.com`
+// added `b.com`, so a host the user never named stopped being intercepted — and
+// nothing in the UI showed it, because the textarea still read like a comment.
+assert.deepEqual([...parseExcludedDomains('# Blocked: a.com, b.com')], [],
+  'a comma inside a whole-line comment does not create a rule');
+assert.deepEqual([...parseExcludedDomains('// note: x.com, y.com')], [],
+  'a "//" comment with commas creates no rule either');
+assert.deepEqual([...parseExcludedDomains('localhost\n127.0.0.1\n# internal: nas.local, printer.local')].sort(),
+  ['127.0.0.1', 'localhost'],
+  'a trailing comment line does not add the hosts it mentions');
+assert.deepEqual([...parseExcludedDomains('# note\nreal.com, # tail note')].sort(), ['real.com'],
+  'a real rule on its own line still splits, and its trailing comment is stripped');
+
 // ------------------------------------------------------ excluded host matching
 const excl = parseExcludedDomains('example.com\nsub.test.com\n127.0.0.1');
 assert.equal(isHostExcluded(excl, 'example.com'), true, 'an excluded host is excluded');

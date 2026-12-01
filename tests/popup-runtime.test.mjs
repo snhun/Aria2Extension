@@ -935,4 +935,182 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// --------------------------- a late retry explanation still reaches the card
+// A failed multi-file torrent is deliberately not retryable (only its per-file web
+// seeds are known), so the card must say WHY. That explanation is derived from
+// `files`, which arrives one poll after the error card first renders — the detail
+// request can fail, fault per gid, or fall beyond DETAIL_BATCH_SIZE. When the
+// write was nested inside the progress block, the `retryBlocked` flip came with no
+// change to status/lengths/errorMessage, the guard skipped it, and the card kept
+// the bare error code: no Retry button and no reason.
+{
+  const filesByGid = {
+    multi: [
+      { path: '/d/a.bin', uris: [{ uri: 'http://h/a.bin' }] },
+      { path: '/d/b.bin', uris: [{ uri: 'http://h/b.bin' }] }
+    ]
+  };
+  let detailCalls = 0;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        detailCalls++;
+        // The first attempt fails at the transport level; the second succeeds.
+        if (detailCalls === 1) throw new Error('transport down');
+        return detailResponse(body, filesByGid);
+      }
+      if (body.method === 'system.multicall') {
+        return dashboard({ stopped: [task('multi', { status: 'error', errorCode: '1', errorMessage: '' })] });
+      }
+      return 'ok';
+    }
+  });
+
+  const sizeElOf = (gid) => {
+    const card = cardFor(env.dom.list, gid);
+    const meta = card.children.find((c) => c.classList.contains('meta'));
+    return meta.children[0];
+  };
+  assert.equal(sizeElOf('multi').title, 'errCode',
+    'before the file detail arrives the card falls back to the error code');
+
+  await env.refresh();
+  assert.equal(detailCalls >= 2, true, 'the failed detail request is retried on the next poll');
+  assert.equal(sizeElOf('multi').title, 'retryUnavailableMultiFile',
+    'once the multi-file detail lands the card explains why Retry is unavailable');
+  assert.equal(sizeElOf('multi').textContent, 'errCode',
+    'the visible text stays the failure reason; only the title carries the explanation');
+  env.close();
+}
+
+// ------------------------------------- the retry guard always lifts eventually
+// The duplicate-queue guard is armed with the gid the retry created. A peer that
+// answers `addUri` with a non-string used to arm it with the card's OWN gid, which
+// is in every poll — so `retriedSeen` reset each time and the guard never lifted,
+// leaving Retry hidden forever.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        return detailResponse(body, { 'err-1': [{ path: '/d/one.bin', uris: [{ uri: 'http://h/one.bin' }] }] });
+      }
+      if (body.method === 'aria2.addUri') return 424242; // a numeric gid
+      if (body.method === 'system.multicall') {
+        return dashboard({ stopped: [task('err-1', { status: 'error', errorCode: '1' })] });
+      }
+      return 'ok';
+    }
+  });
+  await tick();
+  const retryOf = () => readCard(cardFor(env.dom.list, 'err-1')).buttons.find((b) => b.act === 'retry');
+  assert.equal(retryOf().display, '', 'a retryable error card shows its Retry button');
+
+  const retryBtn = cardFor(env.dom.list, 'err-1').children
+    .find((c) => c.classList.contains('actions')).children.find((b) => b.dataset.act === 'retry');
+  retryBtn.dispatchEvent({ type: 'click', target: retryBtn });
+  await tick(20);
+  assert.equal(retryOf().display, 'none', 'the guard hides Retry right after queuing');
+
+  // The queued gid never appears in any poll (it was already dropped by aria2).
+  for (let i = 0; i < 6; i++) await env.refresh();
+  assert.equal(retryOf().display, '',
+    'a non-string addUri result still lets the guard lift after RETRY_GRACE_POLLS');
+  env.close();
+}
+
+// ------------------- a transient storage failure must not pin the defaults
+// `getConfig()` substitutes DEFAULT_CONFIG when storage is unreadable, which is
+// fine for a one-shot use but fatal for a value the popup then caches for its whole
+// life: one rejected `storage.get` repointed the popup at 127.0.0.1:6800 with no
+// secret, and `onStorageChanged` could never repair it because it only merges keys
+// that change afterwards. The popup must retry, then fall back.
+{
+  const env = await loadPopup({
+    rpcHandler: () => dashboard({ active: [task('a1')] }),
+    cfg: { rpcUrl: 'http://user-configured:9999/jsonrpc', rpcSecret: 'sekret' }
+  });
+  // Let the first load finish, then tear that instance down and re-load with a
+  // storage layer whose first read rejects. The harness installs a fresh `chrome`
+  // per loadPopup(), so the failure is injected before the module imports.
+  env.close();
+}
+{
+  // A dedicated loader whose storage rejects exactly once, during init.
+  const { installBrowserEnv, settle: settleEnv } = await import('./helpers/dom.mjs');
+  const realEnv = installBrowserEnv({ messages: {}, manifest: { version: '1.0.0' } });
+  const { chrome, document } = realEnv;
+  const api = chrome.api;
+  Object.assign(chrome.store, { rpcUrl: 'http://user-configured:9999/jsonrpc', rpcSecret: 'sekret' });
+  let getCalls = 0;
+  const realGet = api.storage.local.get;
+  api.storage.local.get = async (defaults) => {
+    getCalls++;
+    if (getCalls === 1) throw new Error('storage unavailable');
+    return realGet(defaults);
+  };
+  const requests = [];
+  globalThis.fetch = async (url, init = {}) => {
+    requests.push({ url: String(url), body: init.body ? JSON.parse(String(init.body)) : undefined });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ jsonrpc: '2.0', id: '1', result: dashboard({ active: [task('a1')] }) })
+    };
+  };
+  const list = document.createElement('div');
+  list.id = 'list';
+  document.body.append(list);
+  for (const id of ['globalStat', 'toast', 'connBanner', 'uriInput', 'addBtn', 'pauseAllBtn',
+    'dropOverlay', 'purgeBtn', 'openOptions', 'proxyDialog', 'proxyTaskName', 'taskProxyInput',
+    'proxyDlgErr', 'proxyDlgHint', 'proxyCancelBtn', 'proxySaveBtn']) {
+    const el = document.createElement(id.includes('Btn') ? 'button' : 'div');
+    el.id = id;
+    document.body.append(el);
+  }
+  const url = new URL('../../src/popup.js', new URL('./helpers/popup-harness.mjs', import.meta.url));
+  await import(`${url.href}?popupstorage=${Math.random()}`);
+  document.dispatchEvent({ type: 'DOMContentLoaded', target: document });
+  await settleEnv(20);
+
+  assert.equal(getCalls >= 2, true, 'a failed config read is retried instead of accepted');
+  assert.ok(requests.length >= 1, 'the popup polls after the retry');
+  assert.equal(requests[0].url, 'http://user-configured:9999/jsonrpc',
+    'the popup keeps the configured endpoint rather than pinning the factory default');
+  assert.equal(JSON.stringify(requests[0].body).includes('token:sekret'), true,
+    'the configured RPC secret survives a transient read failure');
+  document.dispatchEvent({ type: 'pagehide', target: document });
+  realEnv.teardown();
+}
+
+// ------------------- idle polling never shortens the configured interval
+// The idle branch exists to *slow* polling down once nothing is running. Without
+// an outer max(), a configured interval above the 15s backoff ceiling was clamped
+// DOWN to 15s, so a user who asked for 60s got 4x the RPC rate they configured —
+// on exactly the path meant to be the quietest.
+{
+  const delays = [];
+  const realSetTimeout = globalThis.setTimeout;
+  const env = await loadPopup({
+    rpcHandler: () => dashboard({}),
+    cfg: { pollIntervalMs: 60000 }
+  });
+  // Capture what the poll loop asks for. `loadPopup` has already installed its own
+  // wrapper, so wrap that one to observe the delay without disturbing teardown.
+  const wrapped = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, delay, ...args) => {
+    // >= 4500 excludes the RPC client's own 3500ms timeout timer; only the poll
+    // loop schedules anything in the seconds-plus range.
+    if (typeof delay === 'number' && delay >= 4500) delays.push(delay);
+    return wrapped(fn, delay, ...args);
+  };
+  // Nothing is running, so the next scheduled poll is the idle one.
+  await env.refresh();
+  globalThis.setTimeout = wrapped;
+  assert.ok(delays.length >= 1, 'an idle poll was scheduled');
+  assert.equal(delays.every((d) => d >= 60000), true,
+    `idle polling must not be faster than the configured 60000ms (got ${JSON.stringify(delays)})`);
+  env.close();
+  globalThis.setTimeout = realSetTimeout;
+}
+
 console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, and malformed RPC payload tolerance)');

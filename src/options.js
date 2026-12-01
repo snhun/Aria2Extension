@@ -1,6 +1,6 @@
 import {
   ext,
-  getConfig,
+  readConfig,
   saveConfig,
   DEFAULT_CONFIG,
   validateProxy,
@@ -46,10 +46,31 @@ document.addEventListener('DOMContentLoaded', async () => {
   applyI18n();
   msgEl = document.getElementById('msg');
 
-  const cfg = await getConfig();
+  // `readConfig()` and not `getConfig()`: the latter substitutes the defaults when
+  // storage is unreadable, and this page would then show — and, on the next Save,
+  // *write* — the factory values over the user's real configuration. A settings
+  // form must not silently offer defaults as if they were the stored settings, so
+  // a read failure is surfaced and the Save button is withheld until a read works.
+  let cfg = null;
+  let loadError = '';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      cfg = await readConfig();
+      break;
+    } catch (err) {
+      loadError = getErrorMessage(err, t('errUnknown'));
+    }
+  }
   const els = Object.fromEntries(
     [...fields, ...checks].map(k => [k, document.getElementById(k)])
   );
+  if (!cfg) {
+    setMsg(t('optLoadFailed', loadError), true);
+    for (const k of [...fields, ...checks]) els[k].disabled = true;
+    document.getElementById('saveBtn').disabled = true;
+    document.getElementById('resetBtn').disabled = true;
+    return;
+  }
 
   fields.forEach(k => { els[k].value = cfg[k] ?? ''; });
   checks.forEach(k => { els[k].checked = Boolean(cfg[k]); });

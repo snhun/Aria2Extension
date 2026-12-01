@@ -124,8 +124,15 @@ export function parseExcludedDomains(text = '') {
   // itself became a rule.
   const lines = [];
   for (const raw of text.split(/\r?\n/)) {
+    // A line that *starts* as a comment is dropped whole, before any comma/semicolon
+    // split. Splitting first turned the tail of a prose comment into a live rule:
+    // `# Blocked: a.com, b.com` added `b.com`, and `# internal: nas.local,
+    // printer.local` added `printer.local` — silently un-excluding hosts the user
+    // never named. Only a *trailing* comment may follow a real rule.
+    const trimmedLine = raw.trim();
+    if (trimmedLine.startsWith('#') || trimmedLine.startsWith('//')) continue;
     // Bracketed IPv6 literals contain no comma, so a plain split is safe here.
-    for (const part of raw.split(/[,;]/)) lines.push(part);
+    for (const part of trimmedLine.split(/[,;]/)) lines.push(part);
   }
   for (const raw of lines) {
     // Both `#` and `//` start a comment, and either may trail a rule. Stripping

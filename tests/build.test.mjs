@@ -489,6 +489,119 @@ expectFailure('a manifest that declares Manifest V2', (repo) => {
   writeJson(file, manifest);
 }, /manifest_version must be 3/);
 
+// 22. A truncated PNG passes every header check but is refused by Chrome with
+//     "Could not load icon" — the exact failure the validator documents itself as
+//     preventing, so the terminating IEND chunk must be required.
+expectFailure('a PNG icon truncated after its header', (repo) => {
+  const file = path.join(repo, 'src', 'icons', 'icon16.png');
+  const bytes = fs.readFileSync(file);
+  // Signature + IHDR are intact; IDAT/CRC/IEND are gone.
+  fs.writeFileSync(file, bytes.subarray(0, 60));
+}, /truncated \(no terminating IEND chunk\)/);
+
+// 23. A translation that *swaps* two placeholder mappings renders the wrong value
+//     in the wrong slot (e.g. upload speed where download speed belongs) while the
+//     key sets still match, so the mapping itself must be compared.
+expectFailure('a locale that swaps two placeholder mappings', (repo) => {
+  const file = path.join(repo, 'src', '_locales', 'zh_CN', 'messages.json');
+  const messages = readJson(file);
+  const placeholders = messages.popupGlobalStat.placeholders;
+  const one = placeholders['1'].content;
+  placeholders['1'].content = placeholders['2'].content;
+  placeholders['2'].content = one;
+  writeJson(file, messages);
+}, /Locale placeholder mismatch[\s\S]*popupGlobalStat/);
+
+// 24. `web_accessible_resources` names package paths handed to other origins; a
+//     typo 404s at runtime with nothing in the build to catch it.
+expectFailure('a web_accessible_resources entry that does not exist', (repo) => {
+  const file = path.join(repo, 'src', 'manifest.base.json');
+  const manifest = readJson(file);
+  manifest.web_accessible_resources = [
+    { resources: ['icons/missing.png'], matches: ['<all_urls>'] }
+  ];
+  writeJson(file, manifest);
+}, /Manifest references missing file: icons\/missing\.png/);
+
+// 25. An unquoted attribute is legal HTML and used to be invisible to the asset
+//     check, so a missing unquoted `src` shipped as a blank image.
+expectFailure('an unquoted src pointing at a missing asset', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<body>', '<body>\n  <img src=icons/missing32.png alt="">'), 'utf8');
+}, /popup\.html -> icons\/missing32\.png/);
+
+// 26. A remote `srcset` candidate and a remote `<base href>` are blocked by the
+//     CSP / silently repoint every relative reference, and neither matched the
+//     old `src|href` scan.
+expectFailure('a remote srcset candidate', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<body>',
+    '<body>\n  <img src="icons/icon32.png" srcset="https://cdn.example.com/i.png 2x" alt="">'), 'utf8');
+}, /<srcset> https:\/\/cdn\.example\.com\/i\.png/);
+
+expectFailure('a remote <base href>', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<body>', '<body>\n  <base href="https://cdn.example.com/">'), 'utf8');
+}, /<base> https:\/\/cdn\.example\.com\//);
+
+// 27. A `url(...)` in a packaged stylesheet is a subresource too; a missing font
+//     silently breaks the page's typography.
+expectFailure('a packaged stylesheet referencing a missing font', (repo) => {
+  const file = path.join(repo, 'src', 'theme.css');
+  fs.appendFileSync(file, '\n@font-face { src: url("fonts/missing.woff2"); }\n', 'utf8');
+}, /theme\.css -> fonts\/missing\.woff2/);
+
+// 28. A manifest `__MSG_` key with no locale entry leaves the store listing (and
+//     the toolbar tooltip) showing a raw placeholder token.
+expectFailure('a manifest referencing an unknown locale message', (repo) => {
+  const file = path.join(repo, 'src', 'manifest.base.json');
+  const manifest = readJson(file);
+  manifest.description = '__MSG_notARealKey__';
+  writeJson(file, manifest);
+}, /Manifest references unknown locale message: notARealKey/);
+
+// 29. `background` must declare exactly one of service_worker / scripts: both is
+//     rejected by the browser, and each target here adds one to a base with neither.
+expectFailure('a base manifest declaring its own background', (repo) => {
+  const file = path.join(repo, 'src', 'manifest.base.json');
+  const manifest = readJson(file);
+  manifest.background = { service_worker: 'background.js', scripts: ['background.js'] };
+  writeJson(file, manifest);
+}, /manifest\.base\.json must not declare `background`/);
+
+// --------------------------------------------------- comments are not markup
+// A commented-out reference or a `// TODO: t('oldKey')` note used to fail the
+// build naming a file that is perfectly fine; the only workaround was to delete a
+// working comment. Both must be ignored, while a *real* reference is still caught.
+{
+  const commented = makeRepo();
+  const htmlFile = path.join(commented, 'src', 'popup.html');
+  const html = fs.readFileSync(htmlFile, 'utf8');
+  fs.writeFileSync(htmlFile, html.replace('<body>',
+    '<body>\n  <!-- <img src="icons/old.png" alt=""> -->\n  <!-- <script src="https://cdn.example.com/x.js"></script> -->'), 'utf8');
+  const optionsFile = path.join(commented, 'src', 'options.js');
+  fs.appendFileSync(optionsFile,
+    "\n// NOTE: replace t('placeholderKeyTodo') once the copy lands\n"
+    + "const HELP = \" import { legacy } from './lib/old.js' \";\n"
+    + "const TPL = `import { x } from './lib/gone.js'`;\n", 'utf8');
+  const result = runBuild(commented);
+  assert.equal(result.ok, true,
+    `comments and quoted examples are not references (output: ${result.output.trim().split('\n').slice(0, 5).join(' | ')})`);
+}
+// A `data-src` lazy-loading attribute is not fetched by the page, so it must not be
+// enforced as a real reference.
+{
+  const lazy = makeRepo();
+  const file = path.join(lazy, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<body>', '<body>\n  <img data-src="lazy/never.png" alt="">'), 'utf8');
+  const result = runBuild(lazy);
+  assert.equal(result.ok, true, 'a data-src attribute is not a real asset reference');
+}
+
 // ---------------------------------------------------- stray files are skipped
 // A stray note in src/ must not ship, and must not fail the build: the copy step
 // warns instead, which is the difference between noise and a broken release.

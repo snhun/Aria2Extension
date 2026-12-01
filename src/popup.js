@@ -1,6 +1,7 @@
 import {
   ext,
-  getConfig,
+  readConfig,
+  DEFAULT_CONFIG,
   getSafeProxy,
   validateProxy,
   extractFilename,
@@ -101,6 +102,21 @@ let lastStatOffline = null;
 let storageChangedDuringInit = false;
 let pauseAllMode = '';
 let dom = null;
+/**
+ * Resolvers waiting for the next completed poll (see triggerRefresh).
+ *
+ * A plain array rather than a promise chain so a caller can never be left
+ * hanging: every exit path of refreshOnce() drains it in `finally`.
+ */
+let refreshWaiters = null;
+
+/** Settle every pending triggerRefresh() awaiter. */
+function flushRefreshWaiters() {
+  if (!refreshWaiters) return;
+  const waiters = refreshWaiters;
+  refreshWaiters = null;
+  for (const resolve of waiters) resolve();
+}
 
 function initLabels() {
   const statusText = {};
@@ -465,8 +481,11 @@ async function openProxyModal(ref) {
     loaded = true;
   } catch (err) {
     if (controller.signal.aborted || editingTask?.gid !== targetGid) return;
-    dom.proxyErr.textContent = t('toastReadOptFailed', getErrorMessage(err, t('errUnknown')));
+    // Reveal, then write: `#proxyDlgErr` is `role="alert"`, and text inserted
+    // while it is still `display:none` is never announced. This is the same
+    // ordering showToast()/showConnBanner()/showMessageState() use.
     dom.proxyErr.style.display = 'block';
+    dom.proxyErr.textContent = t('toastReadOptFailed', getErrorMessage(err, t('errUnknown')));
   } finally {
     if (modalAbort === controller) modalAbort = null;
     if (!controller.signal.aborted && editingTask?.gid === targetGid) {
@@ -543,6 +562,11 @@ function createTaskNode(gid) {
     // The gid the last retry queued, or '' when nothing is pending. The guard
     // must lift once that re-queued download is gone, otherwise the card stays
     // permanently inert after the user deletes the new download.
+    // Never armed with the card's own gid: a peer that answers `addUri` with a
+    // non-string would then arm the guard with a gid the poll always contains,
+    // so `retriedSeen` resets every poll and the guard never lifts. The
+    // `?`-prefixed sentinel is not a valid gid, so it is never seen and the
+    // counter releases it after RETRY_GRACE_POLLS like any vanished download.
     retriedGid: '',
     // Polls since the re-queued gid was last seen; the guard lifts once it
     // exceeds RETRY_GRACE_POLLS.
@@ -709,22 +733,30 @@ function updateTaskNode(ref, task, seenGids = null) {
       ref.sizeText = sizeText;
       ref.sizeEl.textContent = sizeText;
     }
-    // `title` follows the error message, not the size text: for a healthy task it
-    // is always '' and writing it on every progress tick was the single largest
-    // source of pointless DOM writes in the poll. A failed multi-file torrent has
-    // no Retry button, so this is also where it explains why — setting that in
-    // the retry block alone was a dead write, overwritten here in the same pass.
-    const sizeTitle = ref.retryBlocked ? t('retryUnavailableMultiFile') : errorMessage;
-    if (ref.sizeTitle !== sizeTitle) {
-      ref.sizeTitle = sizeTitle;
-      ref.sizeEl.title = sizeTitle;
-    }
 
     const scaleStr = (pct / 100).toFixed(4);
     if (ref.scaleStr !== scaleStr) {
       ref.scaleStr = scaleStr;
       ref.fillEl.style.transform = `scaleX(${scaleStr})`;
     }
+  }
+
+  // `title` follows the error message, not the size text: for a healthy task it
+  // is always '' and writing it on every progress tick was the single largest
+  // source of pointless DOM writes in the poll.
+  //
+  // It must stay OUTSIDE the progress block above. `retryBlocked` is decided from
+  // `files`, which arrives one poll *after* the error card first renders (the
+  // detail request can fail, fault per-gid, or fall beyond DETAIL_BATCH_SIZE). When
+  // the explanation was written inside that block, the flip `false -> true` came
+  // with no change to status/lengths/errorMessage, so the guard skipped the write
+  // and the card kept the bare error code — leaving a failed multi-file torrent
+  // with neither a Retry button nor the sentence explaining why. Its own memo key
+  // is enough to keep this cheap.
+  const sizeTitle = ref.retryBlocked ? t('retryUnavailableMultiFile') : errorMessage;
+  if (ref.sizeTitle !== sizeTitle) {
+    ref.sizeTitle = sizeTitle;
+    ref.sizeEl.title = sizeTitle;
   }
 
   // A seeding task's interesting number is its upload rate, not its (zero)
@@ -885,24 +917,48 @@ function scheduleNext() {
     const multiplier = 1 << Math.min(consecutiveFails, 3);
     delay = Math.max(base, Math.min(MAX_POLL_BACKOFF_MS, base * multiplier));
   } else if (!hasRunningTasks) {
-    delay = Math.min(MAX_POLL_BACKOFF_MS, Math.max(base * 3, 4500));
+    // Idle polling is a *slowdown*, so it must never shorten the configured
+    // interval. Without the outer max(), a base above MAX_POLL_BACKOFF_MS was
+    // clamped *down* to 15s — a user who set 60s got 4x the RPC rate they asked
+    // for, on exactly the path meant to be the quietest.
+    delay = Math.max(base, Math.min(MAX_POLL_BACKOFF_MS, Math.max(base * 3, 4500)));
   }
   pollTimer = setTimeout(refreshOnce, delay);
 }
 
+/**
+ * Ask for a poll now (or right after the one in flight).
+ *
+ * Returns a promise that settles once the *requested* poll has finished, so an
+ * action handler can keep its card disabled until the UI has actually converged.
+ * Releasing the busy guard as soon as the RPC returned left a window where the
+ * card was still on screen with live buttons but the action was already done, so
+ * a normal double-click during a slow poll fired a second delete/pause — which
+ * aria2 rejects ("Active Download not found for GID#…") and the popup then
+ * reported as a failure *after* the action had succeeded.
+ */
 function triggerRefresh(resetBackoff = true) {
-  if (isClosing || !rpc || !dom) return;
+  if (isClosing || !rpc || !dom) return Promise.resolve();
   if (resetBackoff) consecutiveFails = 0;
   clearTimeout(pollTimer);
   if (isPolling) {
     needImmediateRefresh = true;
-  } else {
-    refreshOnce();
+    // The in-flight poll resolves this when its follow-up run finishes.
+    if (!refreshWaiters) refreshWaiters = [];
+    return new Promise((resolve) => refreshWaiters.push(resolve));
   }
+  return refreshOnce();
 }
 
 async function refreshOnce() {
-  if (isClosing || isPolling || document.hidden || !rpc || !dom) return;
+  // This early return must still settle any queued triggerRefresh() awaiter. A
+  // follow-up poll is queued as a microtask from the `finally` below, and the page
+  // can go hidden (or start closing) before it runs — without this, an action that
+  // awaited the refresh would never resume and its card would stay disabled.
+  if (isClosing || isPolling || document.hidden || !rpc || !dom) {
+    flushRefreshWaiters();
+    return;
+  }
   isPolling = true;
   needImmediateRefresh = false;
   clearTimeout(pollTimer);
@@ -989,7 +1045,6 @@ async function refreshOnce() {
     for (const { gid, item } of orderedTasks) {
       const status = text(item.status);
       const cached = fileDetails.get(gid);
-      const cachedFiles = Array.isArray(cached?.files) ? cached.files : [];
       // "Cached" must mean "cached *and sufficient*". aria2 legitimately answers
       // with an empty `files` array while metadata is still being fetched, and a
       // write-once cache would then pin that answer forever: `files.length === 1`
@@ -1027,7 +1082,7 @@ async function refreshOnce() {
     if (needDetail.length) {
       const asked = needDetail.slice(0, DETAIL_BATCH_SIZE);
       try {
-        const fetched = await rpc.fetchFileDetails(asked);
+        const fetched = await rpc.fetchFileDetails(asked, controller.signal);
         // A second await point in the middle of the poll. Bail out exactly like
         // the first await does if the popup closed (or the endpoint was swapped,
         // aborting the poll) while this request was in flight. Reconciliation is
@@ -1108,11 +1163,14 @@ async function refreshOnce() {
   } finally {
     if (pollAbort === controller) pollAbort = null;
     isPolling = false;
-    if (!isClosing) {
-      if (needImmediateRefresh) {
-        needImmediateRefresh = false;
-        queueMicrotask(refreshOnce);
-      } else {
+    // A queued follow-up poll has its own waiters to settle, so only drain here
+    // when this run was the last one.
+    if (needImmediateRefresh && !isClosing) {
+      needImmediateRefresh = false;
+      queueMicrotask(refreshOnce);
+    } else {
+      flushRefreshWaiters();
+      if (!isClosing) {
         scheduleNext();
       }
     }
@@ -1173,15 +1231,28 @@ document.addEventListener('DOMContentLoaded', async () => {
   };
 
   ext.storage.onChanged.addListener(onStorageChanged);
-  // Loop instead of a single retry: a write that lands during the *second*
-  // read would otherwise be dropped, pinning a stale rpcUrl/pollIntervalMs
-  // until some unrelated change came along. Bounded so it cannot spin.
-  let loadedCfg = await getConfig();
-  for (let attempt = 0; storageChangedDuringInit && !isClosing && attempt < 3; attempt++) {
+  // `readConfig()` rather than `getConfig()`: the latter substitutes the defaults
+  // when storage is unreadable, which is fine for a one-shot use but *fatal* for a
+  // value that is then cached for the life of the page (ext.js documents exactly
+  // this). A single transient `storage.get` rejection used to pin the factory
+  // endpoint with no secret for the whole popup, and `onStorageChanged` could never
+  // repair it because it only merges the keys that change later. Retry a few times
+  // and only then accept the defaults, so one bad read is not promoted to "the
+  // configuration"; the same bounded loop also covers a write that lands mid-read.
+  let loadedCfg = null;
+  for (let attempt = 0; attempt < 3 && !isClosing; attempt++) {
     storageChangedDuringInit = false;
-    loadedCfg = await getConfig();
+    try {
+      loadedCfg = await readConfig();
+      // A write that arrived while we were reading means this snapshot may be
+      // stale; loop once more rather than pinning it.
+      if (!storageChangedDuringInit) break;
+    } catch {
+      loadedCfg = null;
+    }
   }
   storageChangedDuringInit = false;
+  if (!loadedCfg) loadedCfg = { ...DEFAULT_CONFIG };
   if (isClosing) return;
   currentCfg = loadedCfg;
   pollIntervalMs = currentCfg.pollIntervalMs;
@@ -1225,7 +1296,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         // it, so without this the card looks untouched and a normal double-click
         // queues the same file twice. Remember *which* gid was queued so the
         // guard lifts as soon as that download is gone.
-        ref.retriedGid = typeof newGid === 'string' && newGid ? newGid : ref.gid;
+        ref.retriedGid = typeof newGid === 'string' && newGid ? newGid : `?${ref.gid}`;
         ref.retriedSeen = 0;
         ref.canRetry = false;
         ref.retryBtn.style.display = 'none';
@@ -1252,7 +1323,12 @@ document.addEventListener('DOMContentLoaded', async () => {
           }
         }
       }
-      triggerRefresh(true);
+      // Await the poll this starts, so the card stays disabled until it has been
+      // re-rendered or removed. Releasing the guard at RPC completion left the
+      // finished card on screen with live buttons, and a double-click in that
+      // window issued a second delete/pause that aria2 rejected — surfacing a
+      // failure toast after a successful action.
+      await triggerRefresh(true);
     } catch (err) {
       const key = act === 'delete' ? 'toastDeleteFailed' : (act === 'retry' ? 'toastRetryFailed' : 'toastActionFailed');
       showToast(t(key, getErrorMessage(err, t('errUnknown'))), true);
@@ -1482,8 +1558,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (isClosing || !editingTask || dom.proxySaveBtn.disabled) return;
     const check = validateProxy(dom.proxyInput.value);
     if (!check.ok) {
-      dom.proxyErr.textContent = t(check.errorKey);
+      // Reveal first; see the note in openProxyModal().
       dom.proxyErr.style.display = 'block';
+      dom.proxyErr.textContent = t(check.errorKey);
       return;
     }
     dom.proxyErr.style.display = 'none';
@@ -1513,7 +1590,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const newGid = await rpc.addUri(uris, options);
         // Same duplicate guard as the plain retry: this branch re-queues too, so
         // it has to arm the flag or a double-click here still queues twice.
-        liveRef.retriedGid = typeof newGid === 'string' && newGid ? newGid : gid;
+        liveRef.retriedGid = typeof newGid === 'string' && newGid ? newGid : `?${gid}`;
         liveRef.retriedSeen = 0;
         liveRef.canRetry = false;
         liveRef.retryBtn.style.display = 'none';
@@ -1561,6 +1638,9 @@ document.addEventListener('visibilitychange', () => {
     needImmediateRefresh = false;
     clearTimeout(pollTimer);
     abortInFlightPoll();
+    // The aborted poll's `finally` still runs, but nothing will start the queued
+    // follow-up while the page is hidden, so release anyone waiting on it now.
+    flushRefreshWaiters();
   } else {
     triggerRefresh(true);
   }
@@ -1573,6 +1653,8 @@ window.addEventListener('pagehide', () => {
   clearTimeout(toastTimer);
   abortInFlightPoll();
   abortModalFetch();
+  // Nothing will ever complete a pending refresh after teardown.
+  flushRefreshWaiters();
   try {
     ext.storage.onChanged.removeListener(onStorageChanged);
   } catch {}

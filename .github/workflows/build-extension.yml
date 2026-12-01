@@ -152,7 +152,16 @@ jobs:
           # pushed by hand, or left over after a deleted release, would silently
           # publish assets that do not match the commit they are tagged with.
           if existing="$(git ls-remote --tags origin "refs/tags/v${VER}")"; then
-            tag_sha="$(awk '{print $1}' <<<"$existing")"
+            # Peel an annotated tag to its commit. For an annotated tag, `ls-remote`
+            # on the plain ref prints the *tag object* id, never the commit, so
+            # comparing it to $GITHUB_SHA rejected a correctly-placed tag with a SHA
+            # that appears nowhere in `git log` — after the whole build had run.
+            # `^{}` yields the commit for an annotated tag and nothing for a
+            # lightweight one, so the plain ref is the fallback.
+            tag_sha="$(git ls-remote origin "refs/tags/v${VER}^{}" | awk '{print $1}')"
+            if [ -z "$tag_sha" ]; then
+              tag_sha="$(awk '{print $1}' <<<"$existing")"
+            fi
             if [ -n "$tag_sha" ] && [ "$tag_sha" != "$GITHUB_SHA" ]; then
               echo "::error::Tag v${VER} already exists and points at ${tag_sha}, not at $GITHUB_SHA. Delete or re-point the tag before releasing."
               exit 1

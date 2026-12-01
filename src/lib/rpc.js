@@ -330,14 +330,18 @@ export class Aria2RPC {
    * Used for the tasks whose card needs a file name or a retry URI. Returns a
    * Map of gid -> task so a gid that failed to resolve is simply absent.
    */
-  async fetchFileDetails(gids) {
+  async fetchFileDetails(gids, signal = null) {
     const list = Array.isArray(gids) ? gids.filter((gid) => typeof gid === 'string' && gid) : [];
     if (!list.length) return new Map();
     const calls = list.map((gid) => ({
       methodName: 'aria2.tellStatus',
       params: this._withToken([gid, FILE_KEYS])
     }));
-    const results = await this.call('system.multicall', [calls]);
+    // The signal matters: without it `abortInFlightPoll()` could not cancel the
+    // poll's *second* await, so after an endpoint/secret swap the old poll kept
+    // `isPolling` true for up to the full RPC timeout and delayed the first poll
+    // against the new endpoint.
+    const results = await this.call('system.multicall', [calls], signal);
     const out = new Map();
     if (!Array.isArray(results)) return out;
     for (let i = 0; i < list.length; i++) {
