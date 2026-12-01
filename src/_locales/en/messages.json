@@ -276,7 +276,7 @@
     "message": "That .torrent file is too large (8 MB max)."
   },
   "dropTorrentHint": {
-    "message": "Drop to add the .torrent file"
+    "message": "Drop to add the .torrent file or download link"
   },
   "toastAddFailed": {
     "message": "Failed to add task: $1",

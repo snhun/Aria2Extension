@@ -14,7 +14,7 @@
 - **智能下载拦截与降级保护**：Chromium 内核下通过 `onDeterminingFilename` 精准保留服务器返回的文件名；若 Aria2 RPC 不可达则自动恢复浏览器原生下载，支持最小拦截体积与排除域名配置。
 - **右键快捷发送**：网页任意链接右键即可发送至 Aria2 下载队列。
 - **灵活代理控制**：支持配置全局 HTTP/HTTPS 代理，或点击弹窗中“下载中 / 等待中 / 已暂停”的任务名称实时修改单任务代理。
-- **轻量任务管理**：支持新建 HTTP / HTTPS / FTP / 磁力链接任务，也可直接把 `.torrent` 文件拖进弹窗；暂停/继续、删除、一键清理**全部**已完成/已移除记录（出错记录会保留以便重试），出错任务直接显示 aria2 的失败原因，以及 RPC 连接测试与鉴权错误提示。
+- **轻量任务管理**：支持新建 HTTP / HTTPS / FTP / 磁力链接任务，也可把 `.torrent` 文件或下载链接直接拖进弹窗；暂停/继续、删除、一键清理**全部**已完成/已移除记录（出错记录会保留以便重试），出错任务直接显示 aria2 的失败原因，以及 RPC 连接测试与鉴权错误提示。
 - **批量操作与失败重试**：一键暂停 / 恢复全部任务；出错任务可一键重试，也可点击任务名指定代理后重试，均沿用原链接与文件名重新入队。
 - **最小权限与隐私保护**：Cookie 转发默认关闭并采用 `optional_permissions` 按需动态申请，关闭时自动释放；无广告、无遥测。
 
@@ -40,7 +40,7 @@ A pure event-driven Manifest V3 background, no content scripts and no third-part
 - **Smart Download Interception with Fallback**: Uses `onDeterminingFilename` on Chromium browsers to preserve accurate server-provided filenames; automatically resumes native browser downloads if Aria2 RPC is unreachable. Supports minimum file size thresholds and domain exclusions.
 - **Context Menu Integration**: Right-click any link on a webpage to send it directly to Aria2.
 - **Flexible Proxy Control**: Supports global HTTP/HTTPS proxy settings and real-time per-task proxy editing by clicking any active, waiting, or paused task name in the popup.
-- **Streamlined Task Management**: Add HTTP, HTTPS, FTP, or Magnet links, or drop a `.torrent` file onto the popup; pause/resume, delete, one-click cleanup of **all** completed/removed records (failed ones are kept so they can be retried), aria2's failure reason shown inline for errored tasks, plus built-in RPC connection testing and authentication diagnostics.
+- **Streamlined Task Management**: Add HTTP, HTTPS, FTP, or Magnet links, or drop a `.torrent` file / download link onto the popup; pause/resume, delete, one-click cleanup of **all** completed/removed records (failed ones are kept so they can be retried), aria2's failure reason shown inline for errored tasks, plus built-in RPC connection testing and authentication diagnostics.
 - **Bulk Actions & Retry**: Pause or resume every task in one click; failed tasks can be re-queued from the popup — optionally through a proxy chosen on the spot — keeping their original URI and filename.
 - **Privacy-First Optional Permissions**: Domain cookie forwarding is disabled by default and dynamically requests the optional `cookies` permission only when enabled, revoking it when disabled. Zero ads and zero telemetry.
 

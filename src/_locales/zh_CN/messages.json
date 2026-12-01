@@ -276,7 +276,7 @@
     "message": "种子文件过大（上限 8 MB）"
   },
   "dropTorrentHint": {
-    "message": "松开以添加 .torrent 文件"
+    "message": "松开以添加 .torrent 文件或下载链接"
   },
   "toastAddFailed": {
     "message": "添加失败：$1",

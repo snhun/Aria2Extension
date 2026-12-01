@@ -431,6 +431,10 @@ function updateTaskNode(ref, task) {
   }
 }
 
+/**
+ * The full-page empty/error box. Only for a genuinely empty list: this tears
+ * every card down, so it must not be reached from a transient RPC failure.
+ */
 function showMessageState(text, isErr = false, onActivate = null) {
   const key = `${isErr ? 1 : 0}:${text}`;
   if (lastMessageKey === key && taskNodes.size === 0) return;
@@ -455,6 +459,33 @@ function showMessageState(text, isErr = false, onActivate = null) {
     });
   }
   dom.list.replaceChildren(box);
+}
+
+let connBannerKey = '';
+
+/**
+ * Surface an RPC failure *without* discarding the last known task list. A
+ * single 3.5s timeout (routine while aria2 restarts after a proxy change) used
+ * to clear every card, drop the scroll position and — worse — clear `busyGids`
+ * while an action was still in flight, which re-enabled the buttons and let the
+ * same delete/retry fire twice. Returns false when there is nothing on screen
+ * yet, so the caller can fall back to the full-page error box.
+ */
+function showConnBanner(text) {
+  if (!dom?.connBanner) return false;
+  if (!taskNodes.size) return false;
+  if (connBannerKey !== text) {
+    connBannerKey = text;
+    dom.connBanner.textContent = text;
+  }
+  dom.connBanner.classList.add('show');
+  return true;
+}
+
+function hideConnBanner() {
+  if (connBannerKey === '') return;
+  connBannerKey = '';
+  dom?.connBanner?.classList.remove('show');
 }
 
 let footerCount = 0;
@@ -543,6 +574,7 @@ async function refreshOnce() {
     if (isClosing || controller.signal.aborted) return;
 
     consecutiveFails = 0;
+    hideConnBanner();
     // Aria2 tellWaiting includes paused tasks; only active or truly waiting tasks need fast polling.
     hasRunningTasks = active.length > 0 || waiting.some(item => item?.status === 'waiting');
     const hasPausedTasks = waiting.some(item => item?.status === 'paused');
@@ -623,7 +655,13 @@ async function refreshOnce() {
     setStatDisplay('offline', () => t('popupDisconnected'), true);
     setPauseAllMode('idle');
     const detail = getErrorMessage(err, t('errUnknown'));
-    showMessageState(`${t('popupRpcFailed', detail)} · ${t('popupRetryHint')}`, true, () => triggerRefresh(true));
+    const msg = `${t('popupRpcFailed', detail)} · ${t('popupRetryHint')}`;
+    // Keep the last good list on screen: only fall back to the full-page error
+    // box when there is nothing to preserve (first load, or a genuinely empty
+    // list). `busyGids` deliberately survives a failed poll.
+    if (!showConnBanner(msg)) {
+      showMessageState(msg, true, () => triggerRefresh(true));
+    }
   } finally {
     if (pollAbort === controller) pollAbort = null;
     isPolling = false;
@@ -675,6 +713,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     stat: document.getElementById('globalStat'),
     list: document.getElementById('list'),
     toast: document.getElementById('toast'),
+    connBanner: document.getElementById('connBanner'),
     uriInput: document.getElementById('uriInput'),
     addBtn: document.getElementById('addBtn'),
     pauseAllBtn: document.getElementById('pauseAllBtn'),
@@ -691,11 +730,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   };
 
   ext.storage.onChanged.addListener(onStorageChanged);
+  // Loop instead of a single retry: a write that lands during the *second*
+  // read would otherwise be dropped, pinning a stale rpcUrl/pollIntervalMs
+  // until some unrelated change came along. Bounded so it cannot spin.
   let loadedCfg = await getConfig();
-  if (storageChangedDuringInit && !isClosing) {
+  for (let attempt = 0; storageChangedDuringInit && !isClosing && attempt < 3; attempt++) {
     storageChangedDuringInit = false;
     loadedCfg = await getConfig();
   }
+  storageChangedDuringInit = false;
   if (isClosing) return;
   currentCfg = loadedCfg;
   pollIntervalMs = currentCfg.pollIntervalMs;
@@ -816,24 +859,33 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
+  /** Queue one link in aria2; shared by the input box and dropped links. */
+  async function addLink(url) {
+    if (isClosing || !rpc) return false;
+    const clean = typeof url === 'string' ? url.trim() : '';
+    if (!clean) return false;
+    if (!isSupportedDownloadUrl(clean)) {
+      showToast(t('errUnsupportedUrl'), true);
+      return false;
+    }
+    try {
+      await rpc.addUri(clean, buildAddOptions());
+      showToast(t('toastAdded'));
+      triggerRefresh(true);
+      return true;
+    } catch (err) {
+      showToast(t('toastAddFailed', getErrorMessage(err, t('errUnknown'))), true);
+      return false;
+    }
+  }
+
   async function submitUri() {
     if (isClosing || !rpc || dom.addBtn.disabled) return;
     const url = dom.uriInput.value.trim();
     if (!url) return;
-    if (!isSupportedDownloadUrl(url)) {
-      showToast(t('errUnsupportedUrl'), true);
-      return;
-    }
     dom.addBtn.disabled = true;
-    const options = buildAddOptions();
-
     try {
-      await rpc.addUri(url, options);
-      dom.uriInput.value = '';
-      showToast(t('toastAdded'));
-      triggerRefresh(true);
-    } catch (err) {
-      showToast(t('toastAddFailed', getErrorMessage(err, t('errUnknown'))), true);
+      if (await addLink(url)) dom.uriInput.value = '';
     } finally {
       dom.addBtn.disabled = false;
     }
@@ -867,14 +919,38 @@ document.addEventListener('DOMContentLoaded', async () => {
   const dragHasLink = (e) => Array.from(e.dataTransfer?.types ?? []).includes('text/uri-list');
   const showDrop = (on) => dom.dropOverlay.classList.toggle('show', on);
 
+  /**
+   * First usable link of a drop payload. `text/uri-list` is the standard form
+   * (one URI per line, `#` starts a comment); `text/plain` is the fallback for
+   * sources that only expose a plain string.
+   */
+  function getDroppedLink(dataTransfer) {
+    const read = (type) => {
+      try {
+        return dataTransfer?.getData(type) || '';
+      } catch {
+        return '';
+      }
+    };
+    for (const type of ['text/uri-list', 'text/plain']) {
+      for (const line of read(type).split(/\r?\n/)) {
+        const candidate = line.trim();
+        if (!candidate || candidate.startsWith('#')) continue;
+        if (isSupportedDownloadUrl(candidate)) return candidate;
+      }
+    }
+    return '';
+  }
+
   document.addEventListener('dragover', (e) => {
     const files = dragHasFiles(e);
+    const link = dragHasLink(e);
     // `drop` only fires when `dragover` was cancelled, so a dropped link would
     // otherwise navigate this popup away and close it. Claim both payloads and
     // let the drop listener below decide what to do with them.
-    if (!files && !dragHasLink(e)) return;
+    if (!files && !link) return;
     e.preventDefault();
-    if (files) showDrop(true);
+    if (files || link) showDrop(true);
   });
   document.addEventListener('dragleave', (e) => {
     if (!e.relatedTarget) showDrop(false);
@@ -884,13 +960,27 @@ document.addEventListener('DOMContentLoaded', async () => {
     // dropped link would close it and lose the user's context.
     e.preventDefault();
     showDrop(false);
-    if (!dragHasFiles(e)) return;
-    const file = e.dataTransfer?.files?.[0];
-    if (file) addTorrentFile(file);
+    if (dragHasFiles(e)) {
+      const file = e.dataTransfer?.files?.[0];
+      if (file) addTorrentFile(file);
+      return;
+    }
+    // A dropped link used to be swallowed and silently discarded. Queue the
+    // first supported one instead, which is what the overlay implies.
+    const link = getDroppedLink(e.dataTransfer);
+    if (link) addLink(link);
   });
   // An aborted drag (Esc) does not always fire dragleave with an empty
   // relatedTarget, so drop the overlay on dragend too.
   document.addEventListener('dragend', () => showDrop(false));
+
+  // A dead RPC backs off for up to 15s; a click is a much faster way to retry.
+  dom.connBanner.addEventListener('click', () => triggerRefresh(true));
+  dom.connBanner.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    triggerRefresh(true);
+  });
 
   dom.proxyDlg.addEventListener('close', () => {
     abortModalFetch();

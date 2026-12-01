@@ -1,6 +1,7 @@
 import {
   ext,
   getConfig,
+  DEFAULT_CONFIG,
   getSafeProxy,
   validateProxy,
   sanitizeHeaderValue,
@@ -62,15 +63,20 @@ function isHandled(id) {
 function ensureConfig() {
   if (cachedCfg) return Promise.resolve(cachedCfg);
   if (!cfgPromise) {
-    const version = cfgVersion;
-    const p = getConfig()
-      .then((cfg) => {
-        // A storage write landed while the read was in flight: re-read so we
-        // never pin a stale snapshot. Retrying (instead of returning another
-        // in-flight promise) keeps this chain from resolving to itself.
-        if (version !== cfgVersion) return getConfig();
-        return cfg;
-      })
+    // Loop rather than a single re-read: two writes landing inside the first
+    // read would otherwise leave a stale snapshot pinned, because the
+    // storage.onChanged handler bails out while `cachedCfg` is still null.
+    // Bounded so a runaway writer can never spin here forever.
+    const readFresh = async () => {
+      let cfg = { ...DEFAULT_CONFIG };
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const version = cfgVersion;
+        cfg = await getConfig();
+        if (version === cfgVersion) return cfg;
+      }
+      return cfg;
+    };
+    const p = readFresh()
       .then((cfg) => {
         cachedCfg = cfg;
         excludedSet = parseExcludedDomains(cfg.excludedDomains);
@@ -160,7 +166,13 @@ async function buildHeaders(url, referer, forwardCookies, { incognito = false, c
     parsedRef.hash = '';
     parsedRef.username = '';
     parsedRef.password = '';
-    const safeReferer = sanitizeHeaderValue(parsedRef.href);
+    // Browsers default to strict-origin-when-cross-origin, but a raw Referer
+    // header sent to aria2 has no such policy: passing the full page URL to a
+    // third-party host would leak the path and query string (session ids,
+    // tokens). Same-origin downloads keep the full referer so hotlink
+    // protection still works; cross-origin ones only get the bare origin.
+    const sameOrigin = parsedRef.origin === parsedTarget.origin;
+    const safeReferer = sanitizeHeaderValue(sameOrigin ? parsedRef.href : `${parsedRef.origin}/`);
     if (safeReferer) headers.push(`Referer: ${safeReferer}`);
   }
 
@@ -242,17 +254,22 @@ async function dispatchToAria2(url, { filename = '', referer = '', incognito = f
  * report a bogus "could not resume". So wait for the transition to settle and
  * only unpause when aria2 parked the group in the queue for good.
  *
- * Resolves `true` when the task is (or is about to be) running again.
+ * Resolves `true` when the task is (or is about to be) running again, and
+ * `false` when that could not be confirmed — an unreadable status is *not*
+ * evidence of success, it only means we do not know.
  */
 async function ensureResumed(client, gid) {
   const deadline = Date.now() + RESUME_BUDGET_MS;
   for (;;) {
+    // Check the budget before the request, not after: each getStatus may burn
+    // the full RPC timeout, and the popup is awaiting this via sendMessage().
+    if (Date.now() >= deadline) break;
     const live = await client.getStatus(gid).catch(() => null);
-    const status = typeof live?.status === 'string' ? live.status : '';
+    if (!live) return false;
+    const status = typeof live.status === 'string' ? live.status : '';
     // Anything but "paused" means aria2 is done with it: restarting, queued,
     // finished or already gone. None of those need an unpause.
     if (status !== 'paused') return true;
-    if (Date.now() >= deadline) break;
     await new Promise(r => setTimeout(r, RESUME_POLL_MS));
   }
   try {
@@ -262,7 +279,7 @@ async function ensureResumed(client, gid) {
     // Refused because it left the paused state in the meantime: that is the
     // restart we were waiting for, not a failure.
     const live = await client.getStatus(gid).catch(() => null);
-    return live?.status !== 'paused';
+    return typeof live?.status === 'string' && live.status !== 'paused';
   }
 }
 

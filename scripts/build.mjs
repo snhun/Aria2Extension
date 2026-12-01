@@ -10,9 +10,20 @@ const DIST_DIR = path.join(ROOT, 'dist');
 const SKIP_NAMES = new Set(['manifest.base.json', 'Thumbs.db']);
 const IGNORED_EXTENSIONS = new Set(['.map', '.md', '.log', '.bak', '.tmp', '.orig', '.rej']);
 
+// Chrome Web Store and AMO both want 1-4 dot-separated integers in 0..65535 with
+// no leading zeros. A looser regex here would pass CI and then fail at upload,
+// after the artifacts had already been published.
+const VERSION_PART_RE = /^(?:0|[1-9]\d*)$/;
+function isValidVersion(version) {
+  if (typeof version !== 'string') return false;
+  const parts = version.split('.');
+  if (parts.length < 1 || parts.length > 4) return false;
+  return parts.every((part) => VERSION_PART_RE.test(part) && Number(part) <= 65535);
+}
+
 const rawVersion = (process.env.BUILD_VERSION || '1.0.0').replace(/^v/i, '').trim();
-if (!/^\d+\.\d+\.\d+(\.\d+)?$/.test(rawVersion)) {
-  throw new Error(`Invalid BUILD_VERSION: ${rawVersion}`);
+if (!isValidVersion(rawVersion)) {
+  throw new Error(`Invalid BUILD_VERSION: ${rawVersion} (expected 1-4 dot-separated integers, each 0-65535, no leading zeros)`);
 }
 
 function readJson(file) {

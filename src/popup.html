@@ -100,6 +100,26 @@
     }
     #toast.err { background: var(--danger-soft); color: var(--danger); }
 
+    /* Persistent RPC failure notice. Unlike #toast it does not replace the
+       task list, so a single timed-out poll no longer throws away the cards
+       the user was looking at. */
+    #connBanner {
+      display: none;
+      padding: 7px 14px;
+      font-size: 12px;
+      background: var(--danger-soft);
+      color: var(--danger);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      cursor: pointer;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #connBanner.show { display: block; }
+    #connBanner:hover { text-decoration: underline; }
+    #connBanner:focus-visible { outline: 2px solid var(--danger); outline-offset: -2px; }
+
     #list {
       overflow-y: auto;
       flex: 1;
@@ -254,6 +274,7 @@
   </div>
 
   <div id="toast" role="status" aria-live="polite"></div>
+  <div id="connBanner" role="button" tabindex="0"></div>
   <div id="list"></div>
   <div id="dropOverlay" aria-hidden="true"><span data-i18n="dropTorrentHint"></span></div>
 

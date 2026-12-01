@@ -85,7 +85,10 @@ export function parseExcludedDomains(text = '') {
   const set = new Set();
   if (typeof text !== 'string' || !text) return set;
   for (const raw of text.split(/\r?\n/)) {
-    let s = raw.replace(/\s+#.*$/, '').trim().toLowerCase();
+    // Both `#` and `//` start a comment, and either may trail a rule. Stripping
+    // only `#` used to leave "example.com // note" with an inner space, which
+    // the whitespace check below then dropped — silently un-excluding the host.
+    let s = raw.replace(/\s+#.*$/, '').replace(/\s+\/\/.*$/, '').trim().toLowerCase();
     if (!s || s.startsWith('#') || s.startsWith('//')) continue;
     if (s.includes('://')) {
       try {

@@ -18,11 +18,10 @@ const TASK_KEYS = Object.freeze([
 const TASK_STATUS_KEYS = Object.freeze(['status']);
 
 class RpcError extends Error {
-  constructor(message, nonRetryable = false) {
+  constructor(message) {
     super(message);
     this.name = 'RpcError';
     this.isFormatted = true;
-    this.nonRetryable = nonRetryable;
   }
 }
 
@@ -86,7 +85,7 @@ function toRpcError(err) {
   if (err instanceof SyntaxError) return new RpcError(t('errBadRpcResponse'));
   const msg = typeof err === 'string' ? err : (err?.message || t('errUnknown'));
   if (/failed to fetch|networkerror|load failed/i.test(msg)) return new RpcError(t('errNetwork'));
-  if (/unauthorized/i.test(msg)) return new RpcError(t('errUnauthorized'), true);
+  if (/unauthorized/i.test(msg)) return new RpcError(t('errUnauthorized'));
   return new RpcError(msg);
 }
 
@@ -111,7 +110,7 @@ export class Aria2RPC {
 
   async call(method, params = [], signal = null) {
     if (!this._isValidUrl) {
-      throw new RpcError(t('errInvalidRpcUrl'), true);
+      throw new RpcError(t('errInvalidRpcUrl'));
     }
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
