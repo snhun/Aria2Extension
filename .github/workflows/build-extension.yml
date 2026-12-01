@@ -1,13 +1,10 @@
 name: Build Aria2Extension
 
 on:
-  # Every push/PR runs the validators only; a release still needs the manual
-  # dispatch below. Keeping them together means a broken locale key, HTML
-  # reference or module specifier fails on the PR that introduced it instead of
-  # at release time, when the failure is most expensive.
-  push:
-    branches: [main]
-  pull_request:
+  # Manual dispatch ONLY. Pushing to main must never start a run: the validators
+  # are cheap to run locally (`npm test` + `node scripts/build.mjs`), and an
+  # automatic run on every push buries the one run that matters — the release
+  # build — under noise.
   workflow_dispatch:
     inputs:
       version:
@@ -32,7 +29,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Validation only: runs on push/PR and on a manual dispatch.
+  # Validation gate: build + test before anything is packaged.
   verify:
     runs-on: ubuntu-latest
     steps:
@@ -56,10 +53,10 @@ jobs:
       - name: Test
         run: npm test
 
-  # Release path: manual dispatch only.
+  # Release path. `needs: verify` is the only gate now that dispatch is the sole
+  # trigger, so the explicit event check is redundant and was dropped.
   build:
     needs: verify
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
