@@ -320,6 +320,44 @@ expectFailure('a JS file with a syntax error', (repo) => {
   fs.appendFileSync(file, '\nconst broken = (;\n', 'utf8');
 }, /Syntax error in options\.js/);
 
+// 10. A *bare* specifier ("lib/i18n.js") has no import map to resolve it in an
+//     extension page, so it throws "Failed to resolve module specifier" at load.
+expectFailure('a JS file with a bare (non-relative) import specifier', (repo) => {
+  const file = path.join(repo, 'src', 'options.js');
+  const source = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, source.replace(/from '\.\/lib\/rpc\.js'/, "from 'lib/rpc.js'"), 'utf8');
+}, /Unresolved module imports[\s\S]*bare specifier/);
+// 11. A dynamic import() only fails when that line runs — possibly long after
+//     release, on a path nobody exercised — so it must be checked statically.
+expectFailure('a JS file with a dynamic import() of a missing module', (repo) => {
+  fs.writeFileSync(
+    path.join(repo, 'src', 'lib', 'lazy.js'),
+    "export const load = () => import('./never-shipped.js');\n",
+    'utf8'
+  );
+}, /Unresolved module imports[\s\S]*never-shipped\.js/);
+// 12. A root-absolute reference ("/icons/x.png") means the *package* root in an
+//     extension page. Resolving it against the filesystem root used to report a
+//     perfectly valid asset as escaping the package — a false failure, so this
+//     asserts it is accepted rather than rejected.
+const rootRefRepo = makeRepo();
+{
+  const file = path.join(rootRefRepo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  const [, rel] = html.match(/src="(icons\/[^"]+)"/) ?? [];
+  assert.ok(rel, 'the popup references a relative icon path to make absolute');
+  fs.writeFileSync(file, html.replace(`src="${rel}"`, `src="/${rel}"`), 'utf8');
+}
+const rootRefBuild = runBuild(rootRefRepo);
+assert.equal(rootRefBuild.status, 0,
+  `a root-absolute reference to a shipped asset must build (output: ${rootRefBuild.output.trim().split('\n').slice(0, 6).join(' | ')})`);
+// ...and it must still catch a root-absolute reference that points nowhere.
+expectFailure('a root-absolute HTML reference to a missing asset', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace(/(src=")(icons\/[^"]+)"/, '$1/missing-dir/icon.png"'), 'utf8');
+}, /HTML references missing assets[\s\S]*missing-dir/);
+
 // ---------------------------------------------------- stray files are skipped
 // A stray note in src/ must not ship, and must not fail the build: the copy step
 // warns instead, which is the difference between noise and a broken release.
@@ -330,4 +368,4 @@ assert.equal(strayBuild.status, 0, 'a stray markdown file in src/ does not fail 
 assert.match(strayBuild.output, /Skipping stray file: notes\.md/, 'the build warns about the stray file it skipped');
 assert.equal(fs.existsSync(path.join(strayRepo, 'dist', 'Aria2-Download-Chromium', 'notes.md')), false, 'the stray file is not packaged');
 
-console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping)');
+console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, and root-absolute HTML references both accepted and rejected)');
