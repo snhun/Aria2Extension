@@ -323,11 +323,23 @@ async function ensureResumed(client, gid, deadline = Date.now() + RESUME_BUDGET_
   // the unpause: exiting the loop is not evidence of anything on its own.
   let sawPaused = false;
 
+  // The controller is only aborted in the `finally` below, so without a timer
+  // each read was bounded only by the RPC's own 3.5s timeout — the loop could
+  // overrun the budget by a full timeout (measured 3503ms against 1200ms).
+  const budgetTimer = setTimeout(() => controller.abort(), Math.max(0, remaining()));
+
   try {
     for (;;) {
       if (remaining() <= 0) break;
       const live = await client.getStatus(gid, signal).catch(() => null);
-      if (!live) return false;
+      // An unreadable read says nothing about the task, but it must not discard a
+      // "paused" we already confirmed: the repair below is exactly what that
+      // observation is for, and bailing here left the task parked with no
+      // unpause at all.
+      if (!live) {
+        if (sawPaused) break;
+        return false;
+      }
       const status = typeof live.status === 'string' ? live.status : '';
       // Anything but "paused" means aria2 is done with it: restarting, queued,
       // finished or already gone. None of those need an unpause.
@@ -371,6 +383,7 @@ async function ensureResumed(client, gid, deadline = Date.now() + RESUME_BUDGET_
       clearTimeout(repairTimer);
     }
   } finally {
+    clearTimeout(budgetTimer);
     controller.abort();
   }
 }
@@ -418,6 +431,13 @@ async function handleApplyTaskProxy({ gid, proxy }) {
     // snapshot from the last poll, and treating it as evidence is what caused a
     // deliberately paused task to be revived. Only a live "active" read justifies
     // the resume dance.
+    //
+    // When the status could not be read at all we have observed nothing, so the
+    // result must not claim a resume either: aria2 pauses the group on
+    // `changeOption` and restarts it itself, and the popup only warns on
+    // `resumed === false`. Reporting `true` there told the user everything was
+    // fine while the task could be sitting parked.
+    if (!before) return { proxy: check.value, resumed: false };
     const resumed = wasActive ? await ensureResumed(rpc, gid, deadline) : true;
     return { proxy: check.value, resumed };
   } finally {

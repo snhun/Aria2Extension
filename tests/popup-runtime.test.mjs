@@ -39,10 +39,14 @@ const STAT = (over = {}) => ({
  * shape aria2 returns: `[result]` per merged call, in request order.
  */
 function dashboard({ active = [], waiting = [], stopped = [], stat = {} } = {}) {
+  // The dashboard is five merged calls: stat, active, waiting-tail, waiting-head,
+  // stopped. `waiting` models the TAIL window; the head window is empty here
+  // unless a test asks for it explicitly.
   return [
     [STAT({ numActive: String(active.length), numWaiting: String(waiting.length), numStopped: String(stopped.length), ...stat })],
     [active],
     [waiting],
+    [[]],
     [stopped]
   ];
 }
@@ -429,6 +433,10 @@ async function tick(ms = 5) {
   const [uris, options] = add.body.params;
   assert.deepEqual(uris, ['http://mirror/movie.mkv'], 'retry replays the original URI list');
   assert.equal(options.out, 'movie.mkv', 'retry keeps the original file name as `out`');
+  // `out` is resolved against `--dir`, so the pair must travel together or the
+  // retry lands in aria2's global directory and restarts from zero.
+  assert.equal(options.dir, undefined,
+    'a task without a per-task directory sends no `dir` (aria2 uses its global one)');
   env.close();
 }
 
@@ -603,6 +611,38 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// `seeder` is aria2's own answer and must win over the upload-rate heuristic: a
+// seeder with no peers right now uploads at 0 B/s but is still seeding.
+{
+  const mk = (gid, over) => ({
+    gid, status: 'active', totalLength: '4800000', completedLength: '4800000',
+    downloadSpeed: '0', bittorrent: { info: { name: 'Show' } }, ...over
+  });
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') {
+        return dashboard({ active: [
+          mk('idle', { seeder: 'true', uploadSpeed: '0' }),
+          mk('busy', { seeder: 'true', uploadSpeed: '894566' }),
+          mk('notseeder', { seeder: 'false', uploadSpeed: '894566' }),
+          mk('legacy', { uploadSpeed: '894566' })
+        ] });
+      }
+      return 'OK';
+    }
+  });
+  assert.equal(readCard(cardFor(env.dom.list, 'idle')).badge, 'statusSeeding',
+    'an idle seeder (no peers, 0 B/s) is still seeding');
+  assert.equal(readCard(cardFor(env.dom.list, 'idle')).speed, '', 'and shows no misleading speed');
+  assert.equal(readCard(cardFor(env.dom.list, 'busy')).badge, 'statusSeeding', 'an uploading seeder is seeding');
+  assert.equal(readCard(cardFor(env.dom.list, 'notseeder')).badge, 'statusActive',
+    'aria2 saying seeder=false wins over upload traffic');
+  assert.equal(readCard(cardFor(env.dom.list, 'legacy')).badge, 'statusSeeding',
+    'a daemon that omits seeder still falls back to the upload rate');
+  env.close();
+}
+
 // An unrecognised status must render a translated label, not aria2's raw token,
 // and must not remove the pause/resume control.
 {
@@ -618,19 +658,81 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// The detail-fetch budget must be recoverable: a gid that missed its attempts
+// while running must get a fresh budget when its status transitions, otherwise a
+// card that becomes retryable still shows no Retry button. The reset has to
+// happen *before* the budget is consulted in the same poll.
+{
+  const isDetail = (body) => body.method === 'system.multicall'
+    && body.params[0].every((c) => c.methodName === 'aria2.tellStatus');
+  let detailFails = true;
+  let status = 'active';
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method !== 'system.multicall') return 'OK';
+      if (isDetail(body)) {
+        if (detailFails) return body.params[0].map(() => [{ code: 1, message: 'not ready' }]);
+        return body.params[0].map(() => [{ files: [{ path: '/dl/m.mkv', uris: [{ uri: 'http://h/m.mkv' }] }] }]);
+      }
+      return [[
+        { numActive: status === 'active' ? '1' : '0', numWaiting: '0', numStopped: status === 'error' ? '1' : '0', downloadSpeed: '0', uploadSpeed: '0' }
+      ], [
+        status === 'active' ? [{ gid: 'f1', status: 'active', totalLength: '1', completedLength: '0', downloadSpeed: '0' }] : []
+      ], [[]], [[]], [
+        status === 'error' ? [{ gid: 'f1', status: 'error', errorCode: '1', totalLength: '0', completedLength: '0' }] : []
+      ]];
+    }
+  });
+  const retryBtn = () => cardFor(env.dom.list, 'f1').children
+    .find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'retry');
+
+  // `style.display === 'none'` means explicitly hidden; anything else means the
+  // node is in its default (visible) state.
+  const retryVisible = () => retryBtn().style.display !== 'none';
+
+  for (let i = 0; i < 5; i++) await env.refresh();
+  assert.equal(retryVisible(), false, 'while running and unreadable there is nothing to retry');
+
+  status = 'error';
+  detailFails = false;
+  await env.refresh();
+  assert.equal(retryVisible(), true,
+    'a status transition resets the detail budget, so a now-retryable card gets its Retry button');
+  env.close();
+}
+
 // ---------------------------------------------------------- multi-link paste
 // Pasting a list of links used to report "unsupported link protocol" because the
 // whole text was validated as one URL.
 {
-  const env = await loadPopup({ rpcHandler: (body) => dashboard({}) });
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      // The batch add is a multicall of addUri calls; answer it with gids.
+      if (body.method === 'system.multicall'
+        && body.params[0].every((c) => c.methodName === 'aria2.addUri')) {
+        return body.params[0].map((_, i) => [`gid${i}`]);
+      }
+      return dashboard({});
+    }
+  });
   env.requests.length = 0;
   env.dom.uriInput.value = 'https://a.example/1.bin\nhttps://a.example/2.bin';
   env.dom.addBtn.click();
   await tick(10);
-  const add = env.requests.find((r) => r.body.method === 'aria2.addUri');
-  assert.ok(add, 'a pasted list of links is queued instead of rejected');
-  assert.deepEqual(add.body.params[0], ['https://a.example/1.bin', 'https://a.example/2.bin'],
-    'every supported link in the paste is queued');
+  // Each link must be its OWN `aria2.addUri` call. A single call with a
+  // multi-element `uris` array declares them as mirrors of one resource — the
+  // manual warns that mixing different resources "may fail or be corrupted
+  // without aria2 complaining".
+  const batch = env.requests.find((r) => r.body.method === 'system.multicall'
+    && r.body.params[0].every((c) => c.methodName === 'aria2.addUri'));
+  assert.ok(batch, 'a pasted list of links is queued instead of rejected');
+  assert.equal(batch.body.params[0].length, 2, 'one sub-call per pasted link');
+  for (const call of batch.body.params[0]) {
+    assert.equal(call.params[0].length, 1, 'each sub-call carries exactly one URI, not a mirror set');
+  }
+  assert.deepEqual(batch.body.params[0].map((c) => c.params[0][0]),
+    ['https://a.example/1.bin', 'https://a.example/2.bin'], 'every supported link is queued');
   assert.equal(env.dom.uriInput.value, '', 'the input is cleared after the batch add');
   env.close();
 }
@@ -703,6 +805,43 @@ async function tick(ms = 5) {
   assert.ok(env.requests.length >= 1, 'a config change triggers an immediate refresh without waiting out the interval');
   assert.deepEqual([...new Set(env.requests.map((r) => r.url))], ['http://other:6801/jsonrpc'],
     'every request after the change uses the new endpoint, with no reload');
+  env.close();
+}
+
+// -------------------------------------------------- paused task stays visible
+// aria2 moves a just-paused task to the FRONT of the waiting queue ("If the
+// download was active, the download is placed in the front of waiting queue").
+// A tail-only window hides it as soon as the queue is longer than one page, so
+// the card would vanish instead of turning "Paused" — taking Resume/Delete with
+// it. The dashboard therefore also asks for the queue head.
+{
+  const paused = { gid: 'justpaused', status: 'paused', totalLength: '100', completedLength: '40', downloadSpeed: '0' };
+  const tailRows = Array.from({ length: 20 }, (_, i) => ({
+    gid: `w${i}`, status: 'waiting', totalLength: '100', completedLength: '0', downloadSpeed: '0'
+  }));
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method !== 'system.multicall') return 'OK';
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      const calls = body.params[0];
+      if (calls.length === 5) {
+        return [
+          [{ numActive: '0', numWaiting: '21', numStopped: '0', downloadSpeed: '0', uploadSpeed: '0' }],
+          [[]],
+          [tailRows],
+          [[paused]],   // queue head holds the just-paused task
+          [[]]
+        ];
+      }
+      return dashboard({});
+    }
+  });
+  assert.equal(cardGids(env.dom.list).includes('justpaused'), true,
+    'a task paused into the front of a long queue stays visible');
+  const card = readCard(cardFor(env.dom.list, 'justpaused'));
+  assert.equal(card.badge, 'statusPaused', 'and it is shown as paused, not dropped');
+  assert.notEqual(card.buttons.find((b) => b.act === 'toggle').display, 'none',
+    'its Resume button is reachable');
   env.close();
 }
 
@@ -796,4 +935,4 @@ async function tick(ms = 5) {
   env.close();
 }
 
-console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling, unknown-status fallback, multi-link paste, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, and malformed RPC payload tolerance)');
+console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, and malformed RPC payload tolerance)');

@@ -45,8 +45,17 @@ function isSeeding(task, status) {
   const total = Number(task.totalLength);
   const done = Number(task.completedLength);
   if (!Number.isFinite(total) || total <= 0 || done < total) return false;
-  const up = Number(task.uploadSpeed);
-  return Number.isFinite(up) && up > 0;
+  // `seeder` is aria2's own answer ("true if the local endpoint is a seeder"),
+  // so prefer it when present.
+  const seeder = text(task.seeder);
+  if (seeder === 'true') return true;
+  if (seeder === 'false') return false;
+  // No `seeder` key (older daemon). The download is provably finished here — a
+  // torrent at 100% that is still `active` is seeding, whether or not anyone is
+  // currently leeching from us. Requiring `uploadSpeed > 0` made the badge flap
+  // between "Seeding" and "Downloading" on every poll where the rate hit zero,
+  // which is the normal state of a torrent nobody is pulling from.
+  return true;
 }
 
 const taskNodes = new Map();
@@ -290,6 +299,16 @@ function getTaskName(task) {
   return typeof task.gid === 'string' ? task.gid : String(task.gid ?? '');
 }
 
+// How many gids one detail request may cover. Bounds the multicall size while
+// staying well above the 60 rows the popup can render.
+const DETAIL_BATCH_SIZE = 50;
+
+/** A detail answer that can actually name a task / build a retry. */
+function isUsableDetail(detail) {
+  const files = detail?.files;
+  return Array.isArray(files) && files.length > 0 && files[0] && typeof files[0] === 'object';
+}
+
 /**
  * True when `getTaskName()` could only produce a placeholder.
  *
@@ -520,7 +539,7 @@ function createTaskNode(gid) {
     rawTotal: null, rawDone: null, rawSpeed: null,
     sizeText: '', sizeTitle: null, speedText: '', scaleStr: '0.0000', errorMessage: '', seeding: false,
     retryBlocked: false,
-    uris: [], retryOut: '', canRetry: null, proxyMode: 'none',
+    uris: [], retryOut: '', retryDir: '', canRetry: null, proxyMode: 'none',
     // The gid the last retry queued, or '' when nothing is pending. The guard
     // must lift once that re-queued download is gone, otherwise the card stays
     // permanently inert after the user deletes the new download.
@@ -580,8 +599,13 @@ function updateTaskNode(ref, task, seenGids = null) {
     // directory, and a "[METADATA]…" placeholder is not a name either.
     const retryBase = fileEntryName(files[0]);
     ref.retryOut = retryBase && !isPlaceholderName(retryBase) ? retryBase : '';
+    // `out` alone is not enough: aria2 resolves it against `--dir`, so a task
+    // that was added with a per-task directory must carry that directory too or
+    // the retry lands somewhere else and restarts from zero.
+    ref.retryDir = text(task.dir).trim();
   } else if (ref.retryOut) {
     ref.retryOut = '';
+    ref.retryDir = '';
   }
   // Lift the retry guard once the re-queued download is no longer around. The
   // counter is a plain "how many polls since I last saw it": it covers a gid that
@@ -601,11 +625,7 @@ function updateTaskNode(ref, task, seenGids = null) {
     ref.canRetry = showRetry;
     ref.retryBtn.style.display = showRetry ? '' : 'none';
   }
-  if (ref.retryBlocked !== retryBlocked) {
-    ref.retryBlocked = retryBlocked;
-    // The button is hidden, so the reason has to live on the card itself.
-    if (retryBlocked) ref.sizeEl.title = t('retryUnavailableMultiFile');
-  }
+  if (ref.retryBlocked !== retryBlocked) ref.retryBlocked = retryBlocked;
 
   const isEditable = proxyMode !== 'none';
   const nameChanged = ref.name !== name;
@@ -639,12 +659,6 @@ function updateTaskNode(ref, task, seenGids = null) {
   if (statusChanged || ref.seeding !== seeding) {
     ref.seeding = seeding;
     ref.status = status;
-    // A real status *transition* is new information: give the detail fetch a
-    // fresh budget, otherwise a gid that missed three early polls could never be
-    // described again even after it becomes retryable. The first render ('' ->
-    // 'active') is not a transition and must not keep resetting the budget, or
-    // the cap would never apply at all.
-    if (statusChanged && ref.status !== '') detailAttempts.delete(ref.gid);
     // A task that moved on is no longer "already retried": if the re-queued copy
     // fails again the user must be able to retry it once more.
     ref.retriedGid = '';
@@ -697,10 +711,13 @@ function updateTaskNode(ref, task, seenGids = null) {
     }
     // `title` follows the error message, not the size text: for a healthy task it
     // is always '' and writing it on every progress tick was the single largest
-    // source of pointless DOM writes in the poll.
-    if (ref.sizeTitle !== errorMessage) {
-      ref.sizeTitle = errorMessage;
-      ref.sizeEl.title = errorMessage;
+    // source of pointless DOM writes in the poll. A failed multi-file torrent has
+    // no Retry button, so this is also where it explains why — setting that in
+    // the retry block alone was a dead write, overwritten here in the same pass.
+    const sizeTitle = ref.retryBlocked ? t('retryUnavailableMultiFile') : errorMessage;
+    if (ref.sizeTitle !== sizeTitle) {
+      ref.sizeTitle = sizeTitle;
+      ref.sizeEl.title = sizeTitle;
     }
 
     const scaleStr = (pct / 100).toFixed(4);
@@ -978,11 +995,19 @@ async function refreshOnce() {
       // write-once cache would then pin that answer forever: `files.length === 1`
       // can never hold, so a perfectly retryable single-file failure showed no
       // Retry button for the rest of the popup's life.
-      const usable = cachedFiles.length > 0
-        && cachedFiles[0] && typeof cachedFiles[0] === 'object';
+      const usable = isUsableDetail(cached);
       // Only a settled task has immutable files. Anything still running can be
       // renamed by Content-Disposition / --auto-file-renaming, so its name must
       // stay refreshable rather than frozen at the first observation.
+      // A real status *transition* is new information, so it gets a fresh detail
+      // budget. This must happen here, not in updateTaskNode(): the budget is
+      // consulted while building this list, which runs first, so a reset there
+      // would only take effect one poll late (and could leave a now-retryable
+      // card with no Retry button). The first render ('' -> 'active') is not a
+      // transition and must not keep resetting the cap.
+      const ref = taskNodes.get(gid);
+      const prevStatus = ref ? ref.status : '';
+      if (prevStatus !== '' && prevStatus !== status) detailAttempts.delete(gid);
       const attempts = detailAttempts.get(gid) ?? 0;
       if (attempts >= MAX_DETAIL_ATTEMPTS) continue;
       if (status === 'error') {
@@ -1000,8 +1025,9 @@ async function refreshOnce() {
       // final, so its cached entry is always right.
     }
     if (needDetail.length) {
+      const asked = needDetail.slice(0, DETAIL_BATCH_SIZE);
       try {
-        const fetched = await rpc.fetchFileDetails(needDetail.slice(0, 50));
+        const fetched = await rpc.fetchFileDetails(asked);
         // A second await point in the middle of the poll. Bail out exactly like
         // the first await does if the popup closed (or the endpoint was swapped,
         // aborting the poll) while this request was in flight. Reconciliation is
@@ -1009,21 +1035,25 @@ async function refreshOnce() {
         // future edit that adds a side effect after this point would otherwise
         // run against a torn-down page.
         if (isClosing || controller.signal.aborted) return;
-        for (const [gid, detail] of fetched) {
-          fileDetails.set(gid, detail);
-          detailAttempts.delete(gid);
-        }
-        // Count the misses so a gid that can never be described is eventually
-        // left alone instead of occupying the front of the queue forever.
-        for (const gid of needDetail.slice(0, 50)) {
-          if (!fetched.has(gid)) detailAttempts.set(gid, (detailAttempts.get(gid) ?? 0) + 1);
+        for (const gid of asked) {
+          const detail = fetched.get(gid);
+          if (isUsableDetail(detail)) {
+            // Only a *usable* answer ends the retrying. An empty `files` array is
+            // a legitimate "not ready yet" answer and must be asked again, but it
+            // must not be re-asked forever either — it is charged as a miss below.
+            fileDetails.set(gid, detail);
+            detailAttempts.delete(gid);
+          } else {
+            detailAttempts.set(gid, (detailAttempts.get(gid) ?? 0) + 1);
+          }
         }
       } catch {
-        // The detail request is an optimisation: the poll already succeeded, so
-        // a failure here must not turn the whole refresh into an error state.
-        for (const gid of needDetail.slice(0, 50)) {
-          detailAttempts.set(gid, (detailAttempts.get(gid) ?? 0) + 1);
-        }
+        // The whole request failed (transport/timeout), which says nothing about
+        // any individual gid. Charging every gid for one network hiccup used to
+        // exhaust the budget for the entire batch — after three hiccups a failed
+        // task lost its Retry button *permanently* and a plain download stayed
+        // titled with its gid, which is exactly the bug this cache was added to
+        // fix. The poll already succeeded, so just leave the budget untouched.
       }
     }
 
@@ -1189,6 +1219,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!ref.uris.length || ref.retriedGid) return;
         const options = buildAddOptions();
         if (ref.retryOut) options.out = ref.retryOut;
+        if (ref.retryDir) options.dir = ref.retryDir;
         const newGid = await activeRpc.addUri(ref.uris, options);
         // The failed record stays in aria2's stopped list until the user deletes
         // it, so without this the card looks untouched and a normal double-click
@@ -1309,7 +1340,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       // People paste several links at once (a download list, a chat message).
       // Validating the whole text as a single URL reported "unsupported protocol"
       // for a perfectly good pair of links, so each line is handled on its own.
-      const candidates = raw.split(/\s+/).filter(Boolean);
+      // Split on LINE BREAKS only. Splitting on any whitespace mangled a URL
+      // that legitimately contains a space ("http://host/my file.pdf" became
+      // "http://host/my" — a different resource, queued silently), and truncated
+      // a magnet's `dn` parameter at its first space.
+      const candidates = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
       if (candidates.length > 1) {
         const accepted = candidates.filter((c) => isSupportedDownloadUrl(c));
         if (!accepted.length) {
@@ -1317,8 +1352,12 @@ document.addEventListener('DOMContentLoaded', async () => {
           return;
         }
         try {
-          await rpc.addUri(accepted, buildAddOptions());
-          showToast(t('toastAddedMany', String(accepted.length)));
+          // One addUri per link: a single multi-element `uris` array would tell
+          // aria2 these are MIRRORS of one resource, so it would download one
+          // file (and may corrupt or fail it silently).
+          const gids = await rpc.addUriList(accepted, buildAddOptions());
+          if (!gids.length) throw new Error(t('errUnknown'));
+          showToast(t('toastAddedMany', String(gids.length)));
           dom.uriInput.value = '';
           triggerRefresh(true);
         } catch (err) {
@@ -1470,6 +1509,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!uris.length) throw new Error(t('toastProxyNotEditable'));
         const options = buildAddOptions(proxyVal);
         if (liveRef.retryOut) options.out = liveRef.retryOut;
+        if (liveRef.retryDir) options.dir = liveRef.retryDir;
         const newGid = await rpc.addUri(uris, options);
         // Same duplicate guard as the plain retry: this branch re-queues too, so
         // it has to arm the flag or a double-click here still queues twice.

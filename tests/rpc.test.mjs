@@ -113,15 +113,15 @@ assert.equal(JSON.stringify(noSecret._withToken(['x'])), JSON.stringify(['x']), 
 // ------------------------------------------------------------- multicall shape
 // The popup's poll is one HTTP round trip: four aria2 methods merged with the
 // token prepended per call, not once at the top level.
-installFetch(() => resultResponse([[], [], [], []]));
+installFetch(() => resultResponse([[], [], [], [], []]));
 const dashboardClient = new Aria2RPC(RPC_URL);
 await dashboardClient.fetchDashboard();
 assert.equal(captured[0].body.method, 'system.multicall', 'the dashboard poll uses system.multicall');
 assert.equal(captured[0].body.params.length, 1, 'system.multicall takes exactly one argument: the call list');
 const batch = batchOf(captured[0]);
 assert.equal(Array.isArray(batch), true, 'the multicall argument is an array of calls');
-assert.equal(batch.length, 4, 'exactly four aria2 methods are merged into one request');
-assert.deepEqual(batch.map((call) => call.methodName), ['aria2.getGlobalStat', 'aria2.tellActive', 'aria2.tellWaiting', 'aria2.tellStopped'], 'the batch asks for the global stat plus the three task lists');
+assert.equal(batch.length, 5, 'the global stat, three task lists and the queue head are merged into one request');
+assert.deepEqual(batch.map((call) => call.methodName), ['aria2.getGlobalStat', 'aria2.tellActive', 'aria2.tellWaiting', 'aria2.tellWaiting', 'aria2.tellStopped'], 'the batch asks for the global stat, the three task lists and the queue head');
 assert.deepEqual(batch[0].params, [], 'getGlobalStat takes no parameters and gets no token without a secret');
 assert.equal(batch[1].params.length, 1, 'tellActive is called with a single argument: the key list');
 assert.equal(Array.isArray(batch[1].params[0]), true, 'the key list is an array, which is what aria2 expects');
@@ -129,13 +129,18 @@ assert.equal(Array.isArray(batch[1].params[0]), true, 'the key list is an array,
 // `tellWaiting(0, 1)` returns the first entry — the one that runs next), so a
 // poll of the oldest 20 would never show a newly queued download. The waiting
 // list must be windowed from the back, exactly like the stopped list.
-assert.deepEqual(batch[2].params.slice(0, 2), [-1, 20], 'tellWaiting uses offset -1 so the newest queued tasks are shown');
-assert.deepEqual(batch[3].params.slice(0, 2), [-1, 20], 'tellStopped uses offset -1, i.e. the newest N records');
+// Two windows over the waiting queue: the tail (newest) and the head. aria2 moves
+// a just-paused task to the FRONT of the queue, so a tail-only window would hide
+// it entirely once the queue is longer than one page.
+assert.deepEqual(batch[2].params.slice(0, 2), [-1, 20], 'tellWaiting tail uses offset -1 so the newest queued tasks are shown');
+assert.deepEqual(batch[3].params.slice(0, 2), [0, 20], 'tellWaiting head uses offset 0 so a just-paused task stays visible');
+assert.deepEqual(batch[4].params.slice(0, 2), [-1, 20], 'tellStopped uses offset -1, i.e. the newest N records');
 // Every list request must ask for the same field set: the popup renders one card
 // per row from a single shared shape, so a field missing from one of the three
 // lists would render as a differently-shaped card.
 assert.deepEqual(batch[1].params[0], batch[2].params[2], 'tellActive and tellWaiting ask for the same task fields');
-assert.deepEqual(batch[2].params[2], batch[3].params[2], 'tellWaiting and tellStopped ask for the same task fields');
+assert.deepEqual(batch[2].params[2], batch[3].params[2], 'both waiting windows ask for the same task fields');
+assert.deepEqual(batch[3].params[2], batch[4].params[2], 'tellWaiting and tellStopped ask for the same task fields');
 for (const field of ['gid', 'status', 'totalLength', 'completedLength', 'downloadSpeed', 'bittorrent', 'errorCode', 'errorMessage']) {
   assert.equal(batch[1].params[0].includes(field), true, `the poll asks for ${field}, which the popup renders`);
 }
@@ -144,16 +149,46 @@ for (const field of ['gid', 'status', 'totalLength', 'completedLength', 'downloa
 // 5,000-file torrent made the dashboard response ~450 KB (~1 GB/h of loopback
 // traffic at the default interval) to render one card. It is fetched on demand
 // through fetchFileDetails() instead.
-for (const call of [batch[1], batch[2], batch[3]]) {
+for (const call of [batch[1], batch[2], batch[3], batch[4]]) {
   assert.equal(call.params[call.params.length - 1].includes('files'), false,
     `${call.methodName} must not ask for the per-file array on every poll`);
 }
 // With a secret the token goes into *each* call, not once around the batch.
-installFetch(() => resultResponse([[], [], [], []]));
+installFetch(() => resultResponse([[], [], [], [], []]));
 await new Aria2RPC(RPC_URL, 's3cret').fetchDashboard();
 const secureBatch = batchOf(captured[0]);
-assert.deepEqual(secureBatch.map((call) => call.params[0]), ['token:s3cret', 'token:s3cret', 'token:s3cret', 'token:s3cret'], 'every merged call carries the token');
+assert.deepEqual(secureBatch.map((call) => call.params[0]), ['token:s3cret', 'token:s3cret', 'token:s3cret', 'token:s3cret', 'token:s3cret'], 'every merged call carries the token');
 assert.deepEqual(secureBatch[2].params.slice(1, 3), [-1, 20], 'the token is prepended, it does not replace the waiting offset');
+
+// --------------------------------------------- adding several independent links
+// `addUri(uris)` means "mirrors of ONE resource" (manual: mixing different
+// resources "may fail or be corrupted without aria2 complaining"), so adding
+// several independent downloads must be one addUri per link.
+installFetch(() => resultResponse([['g1'], ['g2'], { code: 2, message: 'bad' }]));
+const batchGids = await new Aria2RPC(RPC_URL).addUriList(['https://a/1', 'https://a/2', 'https://a/3']);
+assert.deepEqual(batchGids, ['g1', 'g2'],
+  'each accepted link yields its own gid, and a rejected sub-call is skipped');
+const addBatch = batchOf(captured[0]);
+assert.equal(captured[0].body.method, 'system.multicall', 'the batch is one HTTP request');
+assert.equal(addBatch.length, 3, 'one sub-call per link');
+for (const call of addBatch) {
+  assert.equal(call.methodName, 'aria2.addUri', 'each sub-call is an addUri');
+  assert.equal(call.params[0].length, 1,
+    'each sub-call passes a SINGLE-element uris array, so aria2 does not treat them as mirrors');
+}
+assert.deepEqual(addBatch.map((c) => c.params[0][0]), ['https://a/1', 'https://a/2', 'https://a/3'],
+  'the links stay in input order');
+// A single link short-circuits to a plain call (no multicall overhead).
+installFetch(() => resultResponse('only-gid'));
+const single = await new Aria2RPC(RPC_URL).addUriList(['https://a/only']);
+assert.deepEqual(single, ['only-gid'], 'a single link returns its gid');
+assert.equal(captured[0].body.method, 'aria2.addUri', 'a single link does not use a multicall');
+assert.deepEqual(captured[0].body.params[0], ['https://a/only'], 'and still passes a one-element array');
+// Nothing to add means no request at all.
+installFetch(() => resultResponse([]));
+assert.deepEqual(await new Aria2RPC(RPC_URL).addUriList([]), [], 'an empty list issues no request');
+assert.deepEqual(await new Aria2RPC(RPC_URL).addUriList(['', null, 5]), [], 'junk links issue no request');
+assert.equal(captured.length, 0, 'no request is made when there is nothing to add');
 
 // ------------------------------------------------- batched file-detail lookup
 // `fetchFileDetails()` is the on-demand replacement for putting `files` in the
@@ -184,16 +219,23 @@ assert.equal(captured.length, 0, 'no request is made when there is nothing to as
 // ------------------------------------------------------------- result shaping
 // aria2 answers a multicall with one `[result]` array per call. Anything missing
 // must degrade to an empty value: the popup renders every field itself.
-installFetch(() => resultResponse([[], [], [], []]));
+installFetch(() => resultResponse([[], [], [], [], []]));
 const emptyDash = await new Aria2RPC(RPC_URL).fetchDashboard();
 assert.deepEqual(emptyDash, { stat: {}, active: [], waiting: [], stopped: [] }, 'a missing stat degrades to {} and missing lists to []');
 const stat = { downloadSpeed: '1024', numActive: '1' };
-installFetch(() => resultResponse([[stat], [[{ gid: 'a' }]], [[{ gid: 'b' }]], []]));
+// Results are: stat, active, waiting-tail, waiting-head, stopped.
+installFetch(() => resultResponse([[stat], [[{ gid: 'a' }]], [[{ gid: 'tail' }]], [[{ gid: 'head' }]], [[{ gid: 'done' }]]]));
 const filledDash = await new Aria2RPC(RPC_URL).fetchDashboard();
 assert.deepEqual(filledDash.stat, stat, 'the global stat object is returned as-is');
 assert.equal(filledDash.active[0].gid, 'a', 'active tasks come from the second call');
-assert.equal(filledDash.waiting[0].gid, 'b', 'waiting tasks come from the third call');
-assert.deepEqual(filledDash.stopped, [], 'an empty stopped list stays an empty array');
+assert.deepEqual(filledDash.waiting.map((t) => t.gid), ['head', 'tail'],
+  'the queue head is listed before the tail window, so a just-paused task is visible');
+assert.equal(filledDash.stopped[0].gid, 'done', 'stopped tasks come from the last call');
+// The two waiting windows overlap when the queue is short; a gid must not repeat.
+installFetch(() => resultResponse([[], [], [[{ gid: 'x' }, { gid: 'y' }]], [[{ gid: 'x' }]], []]));
+const dedupedDash = await new Aria2RPC(RPC_URL).fetchDashboard();
+assert.deepEqual(dedupedDash.waiting.map((t) => t.gid), ['x', 'y'],
+  'an overlapping queue head/tail window lists each task once');
 // A single "gid" string result (aria2.addUri) is returned untouched.
 installFetch(() => resultResponse('gid123'));
 assert.equal(await new Aria2RPC(RPC_URL).addUri('https://example.com/f.zip'), 'gid123', 'addUri hands back the gid string');
@@ -203,19 +245,19 @@ assert.equal(await new Aria2RPC(RPC_URL).addUri('https://example.com/f.zip'), 'g
 // ({code, message}) in the slot where the array would be. Reading that slot as
 // a task list is how a broken (or unauthenticated) aria2 ends up rendering as an
 // empty, healthy popup.
-installFetch(() => resultResponse([{ code: 1, message: 'No such method' }, [], [], []]));
+installFetch(() => resultResponse([{ code: 1, message: 'No such method' }, [], [], [], []]));
 const perCallError = await capture(new Aria2RPC(RPC_URL).fetchDashboard());
 assert.ok(perCallError.error, 'a per-call error object rejects the dashboard request');
 assert.equal(perCallError.error.message, 'No such method', 'the per-call error message is surfaced verbatim');
 assert.equal(perCallError.error.name, 'RpcError', 'errors are RpcError instances so callers can recognise them');
 // The error can appear in any slot, not only in the first one.
-installFetch(() => resultResponse([[], [], { code: 3, message: 'Resource not found' }, []]));
+installFetch(() => resultResponse([[], [], { code: 3, message: 'Resource not found' }, [], []]));
 const laterSlotError = await capture(new Aria2RPC(RPC_URL).fetchDashboard());
 assert.equal(laterSlotError.error?.message, 'Resource not found', 'a per-call error in any slot rejects the dashboard request');
 // A code with no message still has to produce an error, not an empty list. The
 // message text is the i18n key for "Error code $1" (t() falls back to the key
 // under Node), so what this pins is that the code path is taken at all.
-installFetch(() => resultResponse([{ code: 9 }, [], [], []]));
+installFetch(() => resultResponse([{ code: 9 }, [], [], [], []]));
 const codeOnlyError = await capture(new Aria2RPC(RPC_URL).fetchDashboard());
 assert.ok(codeOnlyError.error, 'a per-call error carrying only a code still rejects');
 assert.equal(codeOnlyError.error.message, 'errCode', 'a code-only error is reported through the errCode message');
@@ -379,18 +421,29 @@ assert.equal(captured[0].url, RPC_URL, 'a padded endpoint is trimmed before the 
 // The page sizes come from the popup, but the client is the last line of defence:
 // aria2 would happily be asked for 5000 records, and a 0/negative/NaN limit would
 // come back as "everything" or as an error.
+// Call order: 0 stat, 1 active, 2 waiting-tail, 3 waiting-head, 4 stopped.
 async function dashboardParams(maxWaiting, maxStopped) {
-  installFetch(() => resultResponse([[], [], [], []]));
+  installFetch(() => resultResponse([[], [], [], [], []]));
   await new Aria2RPC(RPC_URL).fetchDashboard(maxWaiting, maxStopped);
   const calls = batchOf(captured[0]);
-  return { waiting: calls[2].params.slice(0, 2), stopped: calls[3].params.slice(0, 2) };
+  return {
+    tail: calls[2].params.slice(0, 2),
+    head: calls[3].params.slice(0, 2),
+    stopped: calls[4].params.slice(0, 2)
+  };
 }
-assert.deepEqual(await dashboardParams(5, 3), { waiting: [-1, 5], stopped: [-1, 3] }, 'explicit page sizes are passed through');
-assert.deepEqual(await dashboardParams(0, 5), { waiting: [-1, 20], stopped: [-1, 5] }, 'a zero waiting limit falls back to the default, not to 0');
-assert.deepEqual(await dashboardParams(5000, 5000), { waiting: [-1, 1000], stopped: [-1, 1000] }, 'a huge page size is clamped to 1000');
-assert.deepEqual(await dashboardParams(-5, -5), { waiting: [-1, 20], stopped: [-1, 20] }, 'a negative page size falls back to the default');
-assert.deepEqual(await dashboardParams('7', '9'), { waiting: [-1, 7], stopped: [-1, 9] }, 'numeric strings are accepted (values may come from storage)');
-assert.deepEqual(await dashboardParams('abc', undefined), { waiting: [-1, 20], stopped: [-1, 20] }, 'an unparsable page size falls back to the default');
+// Both waiting windows share the page size and must clamp identically.
+assert.deepEqual(await dashboardParams(5, 3),
+  { tail: [-1, 5], head: [0, 5], stopped: [-1, 3] }, 'explicit page sizes reach every window');
+assert.deepEqual(await dashboardParams(0, 5),
+  { tail: [-1, 20], head: [0, 20], stopped: [-1, 5] }, 'a zero waiting limit falls back to the default, not to 0');
+assert.deepEqual(await dashboardParams(5000, 5000),
+  { tail: [-1, 1000], head: [0, 1000], stopped: [-1, 1000] }, 'a huge page size is clamped to 1000');
+assert.deepEqual(await dashboardParams(-5, -5),
+  { tail: [-1, 20], head: [0, 20], stopped: [-1, 20] }, 'a negative page size falls back to the default');
+assert.deepEqual(await dashboardParams('7', '9'),
+  { tail: [-1, 7], head: [0, 7], stopped: [-1, 9] }, 'numeric strings are accepted (values may come from storage)');
+assert.deepEqual(await dashboardParams('abc', undefined), { tail: [-1, 20], head: [0, 20], stopped: [-1, 20] }, 'an unparsable page size falls back to the default');
 
 // ------------------------------------------------------------- bulk operations
 // Removing stopped records is one multicall: the popup's "clear all" must not
@@ -460,4 +513,4 @@ assert.deepEqual(captured[0].body.params, ['BASE64', ['https://example.com/a.tor
 uninstallFetch();
 assert.equal(globalThis.fetch, realFetch, 'the global fetch is restored when the suite finishes');
 
-console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, four-call multicall payload with shared task field list, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, batched on-demand file-detail lookup with per-call fault tolerance, single-request bulk removal with per-call failure tolerance, stopped-record listing and the remaining task-level method parameter shapes)');
+console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, four-call multicall payload with shared task field list, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, independent multi-link add as one addUri per link, batched on-demand file-detail lookup with per-call fault tolerance, single-request bulk removal with per-call failure tolerance, stopped-record listing and the remaining task-level method parameter shapes)');

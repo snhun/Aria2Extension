@@ -13,9 +13,19 @@ const TASK_KEYS = Object.freeze([
   'completedLength',
   'downloadSpeed',
   // aria2 keeps a finished torrent at `status: "active"` while it seeds, so
-  // without `uploadSpeed` a seeding task is indistinguishable from a stalled
-  // download: it rendered as "Downloading · 100% · ↓ 0 B/s".
+  // without these a seeding task is indistinguishable from a stalled download:
+  // it rendered as "Downloading · 100% · ↓ 0 B/s".
+  //   * `seeder` is the authoritative signal — the manual: "true if the local
+  //     endpoint is a seeder. Otherwise false. BitTorrent only."
+  //   * `uploadSpeed` is the fallback for a seeder that is momentarily idle
+  //     (no peers), where the flag is set but the rate is 0.
   'uploadSpeed',
+  'seeder',
+  // `--out` is relative to `--dir` and the pair is what identifies the partial
+  // file and its `.aria2` control file. Without `dir`, a retry of a task that was
+  // added with a per-task directory re-creates it under aria2's global `--dir`
+  // instead, orphaning the partial file and restarting from zero.
+  'dir',
   'bittorrent',
   'errorCode',
   'errorMessage'
@@ -208,13 +218,20 @@ export class Aria2RPC {
       // would show the twenty oldest and the download the user just added would
       // never appear in the popup at all — only the "N more" footer would move.
       { methodName: 'aria2.tellWaiting', params: this._withToken([-1, waitingLimit, TASK_KEYS]) },
+      // ...and ALSO the head of the queue. The manual: "If the download was
+      // active, the download is placed in the front of waiting queue" — so pausing
+      // a task moves it to index 0, which the tail window above excludes as soon
+      // as the queue is longer than one page. The card would vanish instead of
+      // turning "Paused", taking its Resume/Delete with it. Two windows cover both
+      // ends; the popup dedupes by gid.
+      { methodName: 'aria2.tellWaiting', params: this._withToken([0, waitingLimit, TASK_KEYS]) },
       // aria2 stores results oldest-first; a negative offset returns the newest
       // N in newest-first order.
       { methodName: 'aria2.tellStopped', params: this._withToken([-1, stoppedLimit, TASK_KEYS]) }
     ];
     const results = await this.call('system.multicall', [calls], signal);
 
-    if (!Array.isArray(results) || results.length < 4) {
+    if (!Array.isArray(results) || results.length < 5) {
       throw new RpcError(t('errBadRpcResponse'));
     }
 
@@ -225,16 +242,71 @@ export class Aria2RPC {
     }
 
     const stat = results[0]?.[0];
+    const tail = Array.isArray(results[2]?.[0]) ? results[2][0] : [];
+    const head = Array.isArray(results[3]?.[0]) ? results[3][0] : [];
+    // Queue head first (it holds the next-to-run and every just-paused task),
+    // then the tail window, deduped so an overlap is only listed once.
+    const waiting = [];
+    const seen = new Set();
+    for (const row of [...head, ...tail]) {
+      const gid = typeof row?.gid === 'string' ? row.gid : null;
+      if (!gid || seen.has(gid)) continue;
+      seen.add(gid);
+      waiting.push(row);
+    }
     return {
       stat: stat && typeof stat === 'object' ? stat : {},
       active: Array.isArray(results[1]?.[0]) ? results[1][0] : [],
-      waiting: Array.isArray(results[2]?.[0]) ? results[2][0] : [],
-      stopped: Array.isArray(results[3]?.[0]) ? results[3][0] : []
+      waiting,
+      stopped: Array.isArray(results[4]?.[0]) ? results[4][0] : []
     };
   }
 
+  /**
+   * Add ONE download. `uris` is a list of mirrors of the *same* resource — the
+   * manual is explicit: "uris is an array of HTTP/FTP/SFTP/BitTorrent URIs
+   * (strings) pointing to the same resource. If you mix URIs pointing to
+   * different resources, then the download may fail or be corrupted without
+   * aria2 complaining."
+   *
+   * For several independent downloads use `addUriList()`.
+   */
   addUri(uris, options = {}) {
     return this.call('aria2.addUri', [Array.isArray(uris) ? uris : [uris], options]);
+  }
+
+  /**
+   * Add several *independent* downloads, one `aria2.addUri` each, batched into a
+   * single `system.multicall` request.
+   *
+   * Passing them all in one `uris` array would declare them as mirrors of one
+   * resource — aria2 would download a single file (and may silently corrupt or
+   * fail it). Each link therefore gets its own sub-call.
+   *
+   * Returns the gids that were accepted, in input order; a rejected link is
+   * simply absent (its sub-call carries an error struct).
+   */
+  async addUriList(uris, options = {}) {
+    const list = Array.isArray(uris) ? uris.filter((uri) => typeof uri === 'string' && uri) : [];
+    if (!list.length) return [];
+    if (list.length === 1) {
+      const gid = await this.addUri(list[0], options);
+      return [gid];
+    }
+    const calls = list.map((uri) => ({
+      methodName: 'aria2.addUri',
+      params: this._withToken([[uri], options])
+    }));
+    const results = await this.call('system.multicall', [calls]);
+    const gids = [];
+    if (Array.isArray(results)) {
+      for (const row of results) {
+        // `[result]` on success; a bare error struct (or anything else) on
+        // failure, which must not be mistaken for a gid.
+        if (Array.isArray(row) && typeof row[0] === 'string' && row[0]) gids.push(row[0]);
+      }
+    }
+    return gids;
   }
 
   /** `torrent` is the raw .torrent file, base64-encoded. */
