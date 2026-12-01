@@ -32,6 +32,23 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
+/**
+ * The placeholder shape of a locale file, per key.
+ *
+ * `declared` is the placeholder index set; `used` is the `$n` references in the
+ * message. Both are compared across locales so a translation that drops an
+ * argument is caught at build time instead of shipping silently.
+ */
+function placeholderShape(messages) {
+  const shape = new Map();
+  for (const [key, entry] of Object.entries(messages)) {
+    const declared = Object.keys(entry?.placeholders ?? {}).sort().join(',');
+    const used = [...new Set([...String(entry?.message ?? '').matchAll(/\$(\d+)/g)].map((m) => m[1]))].sort().join(',');
+    shape.set(key, { declared, used });
+  }
+  return shape;
+}
+
 function validateLocales(localesDir, defaultLocale) {
   const langs = fs.readdirSync(localesDir, { withFileTypes: true })
     .filter(d => d.isDirectory())
@@ -43,6 +60,7 @@ function validateLocales(localesDir, defaultLocale) {
 
   let baseLang = '';
   let baseKeys = null;
+  let basePlaceholders = null;
   for (const lang of langs) {
     const file = path.join(localesDir, lang, 'messages.json');
     const data = readJson(file);
@@ -61,11 +79,28 @@ function validateLocales(localesDir, defaultLocale) {
     if (!baseKeys) {
       baseLang = lang;
       baseKeys = keys;
+      basePlaceholders = placeholderShape(data);
     } else {
       const missing = [...baseKeys].filter(k => !keys.has(k));
       const extra = [...keys].filter(k => !baseKeys.has(k));
       if (missing.length || extra.length) {
         throw new Error(`Locale mismatch (${lang} vs ${baseLang}): missing=[${missing}] extra=[${extra}]`);
+      }
+      // Same keys is not the same message. A translator that drops `$3` from a
+      // three-argument string silently loses data for that whole language, and
+      // the key-set comparison above cannot see it.
+      const shape = placeholderShape(data);
+      const shapeProblems = [];
+      for (const key of baseKeys) {
+        const base = basePlaceholders.get(key);
+        const mine = shape.get(key);
+        if (!base || !mine) continue;
+        if (base.declared !== mine.declared || base.used !== mine.used) {
+          shapeProblems.push(`${key}: ${baseLang}=${base.declared} used=${base.used} / ${lang}=${mine.declared} used=${mine.used}`);
+        }
+      }
+      if (shapeProblems.length) {
+        throw new Error(`Locale placeholder mismatch (${lang} vs ${baseLang}):\n  ${shapeProblems.join('\n  ')}`);
       }
     }
   }
@@ -85,20 +120,67 @@ function validateManifestMessages(manifest, localesDir, defaultLocale) {
 /** Every file the manifest points at must actually exist in the packaged dir. */
 function validateManifestAssets(outDir, manifest) {
   const refs = new Set();
+  const iconRefs = [];
   const add = (value) => {
     if (typeof value === 'string' && value && !value.startsWith('__MSG_')) refs.add(value);
   };
-  for (const size of Object.values(manifest.icons ?? {})) add(size);
-  for (const size of Object.values(manifest.action?.default_icon ?? {})) add(size);
+  const addIcon = (declared, value) => {
+    if (typeof value === 'string' && value && !value.startsWith('__MSG_')) {
+      refs.add(value);
+      iconRefs.push({ declared, value });
+    }
+  };
+  for (const [size, value] of Object.entries(manifest.icons ?? {})) addIcon(size, value);
+  for (const [size, value] of Object.entries(manifest.action?.default_icon ?? {})) addIcon(size, value);
   add(manifest.action?.default_popup);
   add(manifest.options_ui?.page);
   add(manifest.background?.service_worker);
   for (const script of manifest.background?.scripts ?? []) add(script);
 
   for (const ref of refs) {
-    if (!fs.existsSync(path.join(outDir, ref))) {
+    // A manifest path is package-relative. `../../x.png` happens to exist on the
+    // build machine, so a bare existsSync() would happily accept a reference the
+    // browser can never load.
+    if (path.isAbsolute(ref) || /^[a-z][a-z0-9+.-]*:/i.test(ref)) {
+      throw new Error(`Manifest reference must be package-relative: ${ref}`);
+    }
+    const target = path.join(outDir, ref);
+    if (!target.startsWith(outDir + path.sep)) {
+      throw new Error(`Manifest reference escapes the package: ${ref}`);
+    }
+    if (!fs.existsSync(target)) {
       throw new Error(`Manifest references missing file: ${ref}`);
     }
+  }
+
+  for (const { declared, value } of iconRefs) {
+    validatePngIcon(path.join(outDir, value), declared, value);
+  }
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * A declared icon must be a real PNG of the declared size.
+ *
+ * `existsSync()` alone accepts a truncated or ASCII-corrupted file, and Chrome
+ * refuses to load the whole extension with "Could not load icon" — a failure
+ * that only surfaces on a user's machine, after the store accepted the upload.
+ */
+function validatePngIcon(file, declaredSize, ref) {
+  const head = fs.readFileSync(file).subarray(0, 24);
+  if (head.length < 24 || !head.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    throw new Error(`Icon ${ref} is not a PNG (bad signature)`);
+  }
+  // IHDR is always the first chunk: width and height are big-endian at 16/20.
+  if (head.subarray(12, 16).toString('latin1') !== 'IHDR') {
+    throw new Error(`Icon ${ref} has no leading IHDR chunk`);
+  }
+  const width = head.readUInt32BE(16);
+  const height = head.readUInt32BE(20);
+  const expected = Number(declaredSize);
+  if (!Number.isFinite(expected) || width !== expected || height !== expected) {
+    throw new Error(`Icon ${ref} is ${width}x${height}, but the manifest declares ${declaredSize}x${declaredSize}`);
   }
 }
 
@@ -135,6 +217,10 @@ function collectFiles(dir, extension, out = []) {
 
 const LOCAL_REF_RE = /(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
 const ABSOLUTE_REF_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i;
+// A *network* URL in an extension page is not "absolute, therefore fine": MV3
+// blocks remote script, and a remote stylesheet/image silently breaks the page
+// (or leaks a request) instead of failing the build.
+const REMOTE_REF_RE = /^(?:https?|wss?|ftp|data|blob|filesystem):/i;
 
 /**
  * Every relative asset a packaged page points at must actually ship next to it.
@@ -146,7 +232,14 @@ function validateHtmlAssets(outDir) {
     const html = fs.readFileSync(page, 'utf8');
     for (const match of html.matchAll(LOCAL_REF_RE)) {
       const ref = (match[1] ?? match[2] ?? '').trim();
-      if (!ref || ABSOLUTE_REF_RE.test(ref)) continue;
+      if (!ref || ABSOLUTE_REF_RE.test(ref)) {
+        // MV3's CSP forbids remote script outright; catching it here turns a
+        // dead popup into a build failure.
+        if (ref && REMOTE_REF_RE.test(ref) && /^\s*(?:src|href)/i.test(match[0])) {
+          problems.push(`${path.relative(outDir, page)} -> ${ref} (remote reference blocked by the MV3 CSP)`);
+        }
+        continue;
+      }
       // A leading "/" in an extension page means the *package* root (the page is
       // served from the extension origin), so it must not be resolved against
       // the filesystem root — doing that reported a perfectly valid
@@ -187,6 +280,63 @@ function validateScriptSyntax(outDir) {
 const STATIC_IMPORT_RE = /(?:^|[\s;])(?:import|export)\s+(?:[^'"]*?\sfrom\s*)?['"]([^'"]+)['"]/g;
 const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
 
+// Named-binding forms. `export *` re-exports everything and cannot be checked
+// statically, so it is detected separately and skips the binding comparison.
+const IMPORT_BINDINGS_RE = /\bimport\s+(?:([\w$]+)\s*,?\s*)?(?:\*\s*as\s+[\w$]+\s*)?(?:\{([^}]*)\})?\s*from\s*['"]([^'"]+)['"]/g;
+const REEXPORT_BINDINGS_RE = /\bexport\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/g;
+const EXPORT_STAR_RE = /\bexport\s*\*\s*(?:as\s+[\w$]+\s*)?from\s*['"]/;
+const EXPORT_NAMES_RE = /\bexport\s+(?:async\s+)?(?:function\s*\*?|class|const|let|var)\s+([\w$]+)/g;
+const EXPORT_LIST_RE = /\bexport\s*\{([^}]*)\}/g;
+
+/**
+ * The set of names a module actually exports.
+ *
+ * `export * from` makes the names unknowable without resolving the whole
+ * re-export graph, so it is reported as `hasStar` and the caller skips the
+ * comparison rather than risking a false positive that blocks every build.
+ */
+function collectExportNames(source) {
+  const names = new Set();
+  for (const match of source.matchAll(EXPORT_NAMES_RE)) names.add(match[1]);
+  // `export { a, b as c }` — the *exported* name is the one after `as`.
+  for (const match of source.matchAll(EXPORT_LIST_RE)) {
+    for (const entry of match[1].split(',')) {
+      const part = entry.trim();
+      if (!part) continue;
+      const alias = /\bas\s+([\w$]+)$/.exec(part);
+      names.add(alias ? alias[1] : part.replace(/\s+/g, ''));
+    }
+  }
+  return { names, hasStar: EXPORT_STAR_RE.test(source) };
+}
+
+/** The named bindings one module imports from `specifier`. */
+function collectImportBindings(source, specifier) {
+  const names = new Set();
+  let hasDefault = false;
+  for (const match of source.matchAll(IMPORT_BINDINGS_RE)) {
+    if (match[3] !== specifier) continue;
+    if (match[1]) hasDefault = true;
+    for (const entry of (match[2] ?? '').split(',')) {
+      const part = entry.trim();
+      if (!part) continue;
+      // `a as b` imports the *exported* name `a`.
+      const alias = /^([\w$]+)\s+as\s+[\w$]+$/.exec(part);
+      names.add(alias ? alias[1] : part);
+    }
+  }
+  for (const match of source.matchAll(REEXPORT_BINDINGS_RE)) {
+    if (match[2] !== specifier) continue;
+    for (const entry of match[1].split(',')) {
+      const part = entry.trim();
+      if (!part) continue;
+      const alias = /^([\w$]+)\s+as\s+[\w$]+$/.exec(part);
+      names.add(alias ? alias[1] : part);
+    }
+  }
+  return { names, hasDefault };
+}
+
 /**
  * Syntax checking does not resolve module specifiers, so a renamed file would
  * only fail later as "Failed to load extension" inside the browser.
@@ -218,6 +368,21 @@ function validateModuleImports(outDir) {
         : path.resolve(path.dirname(file), spec);
       if (!target.startsWith(outDir + path.sep) || !fs.existsSync(target)) {
         problems.push(`${path.relative(outDir, file)} -> ${spec}`);
+        continue;
+      }
+      // Resolving the file is not enough. A *renamed export* leaves every
+      // importer throwing "does not provide an export named ..." the moment the
+      // page loads, while the build stays green because the file still exists.
+      const exported = collectExportNames(fs.readFileSync(target, 'utf8'));
+      if (exported.hasStar) continue;
+      const imported = collectImportBindings(source, spec);
+      if (imported.hasDefault && !exported.names.has('default')) {
+        problems.push(`${path.relative(outDir, file)} -> ${spec} (no default export)`);
+      }
+      for (const name of imported.names) {
+        if (!exported.names.has(name)) {
+          problems.push(`${path.relative(outDir, file)} -> ${spec} (no export named '${name}')`);
+        }
       }
     }
   }
@@ -253,6 +418,41 @@ function validateI18nKeys(outDir, localesDir, defaultLocale) {
   }
   if (missing.size) {
     throw new Error(`Missing locale keys:\n  ${[...missing].join('\n  ')}`);
+  }
+}
+
+/**
+ * Manifest fields Chrome rejects at load time, checked before packaging.
+ *
+ * These are the failures a store review catches *after* upload: the artifact is
+ * accepted by the packaging step, then refused by the browser.
+ */
+function validateManifestSemantics(manifest, label) {
+  if (manifest.manifest_version !== 3) {
+    throw new Error(`${label}: manifest_version must be 3 (got ${manifest.manifest_version})`);
+  }
+  const csp = manifest.content_security_policy?.extension_pages;
+  if (typeof csp !== 'string' || !csp.trim()) {
+    throw new Error(`${label}: content_security_policy.extension_pages is required for MV3`);
+  }
+  // MV3 allows only 'self', 'none', 'wasm-unsafe-eval' and localhost sources in
+  // script-src. Anything else ("'unsafe-inline'", "'unsafe-eval'", a remote
+  // host) is rejected by Chrome with "Insecure CSP value".
+  for (const directive of csp.split(';')) {
+    const parts = directive.trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) continue;
+    const name = parts[0].toLowerCase();
+    for (const source of parts.slice(1)) {
+      const lower = source.toLowerCase();
+      const allowed = lower === "'self'" || lower === "'none'" || lower === "'wasm-unsafe-eval'"
+        || /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/?$/.test(lower);
+      if (!allowed) {
+        throw new Error(`${label}: CSP directive ${name} contains a source MV3 rejects: ${source}`);
+      }
+    }
+  }
+  if (manifest.background?.service_worker && manifest.background?.scripts) {
+    throw new Error(`${label}: background must not declare both service_worker and scripts`);
   }
 }
 
@@ -293,6 +493,7 @@ fs.rmSync(DIST_DIR, { recursive: true, force: true });
 for (const [folderName, manifest] of Object.entries(TARGETS)) {
   const outDir = path.join(DIST_DIR, folderName);
   copyDir(SRC_DIR, outDir);
+  validateManifestSemantics(manifest, folderName);
   validateManifestAssets(outDir, manifest);
   validateHtmlAssets(outDir);
   validateScriptSyntax(outDir);

@@ -65,11 +65,20 @@ function initLabels() {
   };
 }
 
+/**
+ * Show a transient message.
+ *
+ * Order matters for `#toast`, which is a `role="status"` live region: a screen
+ * reader only announces content that *changes while the region is in the
+ * accessibility tree*. Writing `textContent` first and revealing the node after
+ * means the text is inserted while `display:none`, so nothing is announced and
+ * every toast is silent for assistive technology. Reveal, then write.
+ */
 function showToast(msg, isErr = false) {
   if (isClosing || !dom) return;
-  dom.toast.textContent = msg;
   dom.toast.className = isErr ? 'err' : '';
   dom.toast.style.display = 'block';
+  dom.toast.textContent = msg;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { dom.toast.style.display = 'none'; }, 2800);
 }
@@ -124,16 +133,46 @@ const isPlaceholderName = (name) => name.startsWith(METADATA_PREFIX);
 const stripPlaceholderName = (name) => (isPlaceholderName(name) ? name.slice(METADATA_PREFIX.length).trim() : name);
 
 /**
+ * The path component of a URI, with the query, fragment and authority removed.
+ *
+ * `extractFilename('http://mirror/')` returns "mirror" because the URL's
+ * authority looks like a path segment once the scheme is gone. Splitting the
+ * path off explicitly is what keeps a root request from being named after its
+ * host. A non-hierarchical URI (magnet:) has no authority to strip.
+ */
+function uriPathPart(uri) {
+  const withoutQuery = uri.split(/[?#]/)[0];
+  const schemeMatch = /^[a-z][a-z0-9+.-]*:\/\//i.exec(withoutQuery);
+  if (!schemeMatch) return withoutQuery;
+  const afterScheme = withoutQuery.slice(schemeMatch[0].length);
+  // The authority ends at the first `/`; with no `/` there is no path at all.
+  const slash = afterScheme.indexOf('/');
+  return slash === -1 ? '' : afterScheme.slice(slash);
+}
+
+/**
  * The file name aria2 will use, taken from the *file entry* rather than its path.
  *
- * `files[0].path` is the full target path, so for a task whose name is not known
- * yet it is just the download directory (`/downloads/`) and `extractFilename()`
- * dutifully returns the directory's own name — which then showed up as the task
- * title, and worse, was fed back as `out` on retry (renaming the download to
- * "downloads"). `files[0].uris[0].uri` is the *file* URI with the trailing path
- * segment removed (aria2's `FileEntry::getBasename`), which is exactly the name.
- * Only when that is unusable does the path get consulted, and then only if it
- * actually names a file rather than a directory.
+ * `files[0].path` is the name aria2 actually writes: the manual defines it as
+ * "the value of the path key of the first struct whose selected key is true in
+ * the response of aria2.getFiles", and it may change during an HTTP download
+ * "because of redirection or Content-Disposition header". That is exactly what
+ * the extension wants, because `background.js` passes the browser's filename as
+ * `out` in the first place.
+ *
+ * `files[0].uris[0].uri` is NOT that name — it is the *original request* URI
+ * (the manual's own example pairs `path: "/downloads/file"` with
+ * `uri: "http://example.org/file"`). For a server that answers
+ * `download.php?id=7` with `Content-Disposition: report.pdf`, the URI basename
+ * is "download.php" while the file on disk is "report.pdf". Preferring the URI
+ * therefore titled the card with a URL slug and, far worse, re-queued Retry with
+ * `out=download.php`: aria2 keys resumption off `<path>.aria2`, so the retry
+ * started a *second* file from zero and orphaned the partial one.
+ *
+ * So the path is consulted first — but only when it actually names a file rather
+ * than a directory, because an unresolved task reports just the download
+ * directory (`/downloads/`) and `extractFilename()` would hand back "downloads".
+ * The URI is the fallback for a task whose path is still a directory.
  *
  * SECURITY: this value can be handed to aria2 as `out`, and aria2 treats `out`
  * as a path relative to `--dir` with no validation of its own (manual: "always
@@ -141,11 +180,29 @@ const stripPlaceholderName = (name) => (isPlaceholderName(name) ? name.slice(MET
  * `http://host/%2e%2e%2f.bashrc` percent-decodes to `../.bashrc` and would let a
  * remote server choose where the file lands. So the result is reduced to a bare
  * final segment, and anything that is still not a plain file name is dropped.
+ *
+ * A URI whose path is empty or `/` has no file name at all: `extractFilename()`
+ * would then hand back the *host* (`http://mirror/` -> "mirror"), which became
+ * both the task title and the `out` value on retry — renaming the download to
+ * the server's hostname. The authority must be stripped before taking the
+ * basename so only a real path segment can ever be returned.
  */
 function fileEntryName(file) {
+  // The on-disk name wins: it is what aria2 wrote and what a retry must reuse.
+  // `path` is a directory when it ends in a separator; extractFilename() strips
+  // that and would hand back the directory name, so check the raw value first.
+  const rawPath = text(file?.path);
+  if (rawPath && !/[\\/]$/.test(rawPath)) {
+    const fromPath = extractFilename(rawPath);
+    // `extractFilename()` already rejects "." / ".." / empty, but a bare drive
+    // letter ("C:") is still not a file name.
+    if (fromPath && !fromPath.endsWith(':')) return fromPath;
+  }
+  // Fall back to the request URI: it at least names the resource when the path
+  // is still only the download directory.
   const uriName = text(file?.uris?.[0]?.uri);
   if (uriName) {
-    const base = extractFilename(uriName.split(/[?#]/)[0]);
+    const base = extractFilename(uriPathPart(uriName));
     if (base && !base.endsWith(':')) {
       let decoded = base;
       try {
@@ -158,11 +215,7 @@ function fileEntryName(file) {
       if (safe) return safe;
     }
   }
-  // `path` is a directory when it ends in a separator; extractFilename() strips
-  // that and would hand back the directory name, so check the raw value first.
-  const rawPath = text(file?.path);
-  if (!rawPath || /[\\/]$/.test(rawPath)) return '';
-  return extractFilename(rawPath);
+  return '';
 }
 
 function getTaskName(task) {
@@ -382,7 +435,7 @@ function createTaskNode(gid) {
     status: '', name: '', nameSig: null,
     rawTotal: null, rawDone: null, rawSpeed: null,
     sizeText: '', speedText: '', scaleStr: '0.0000', errorMessage: '',
-    uris: [], retryOut: '', canRetry: null, proxyMode: 'none'
+    uris: [], retryOut: '', canRetry: null, proxyMode: 'none', retried: false
   };
 }
 
@@ -425,9 +478,10 @@ function updateTaskNode(ref, task) {
   } else if (ref.retryOut) {
     ref.retryOut = '';
   }
-  if (ref.canRetry !== canRetry) {
-    ref.canRetry = canRetry;
-    ref.retryBtn.style.display = canRetry ? '' : 'none';
+  const showRetry = canRetry && !ref.retried;
+  if (ref.canRetry !== showRetry) {
+    ref.canRetry = showRetry;
+    ref.retryBtn.style.display = showRetry ? '' : 'none';
   }
 
   const isEditable = proxyMode !== 'none';
@@ -460,6 +514,9 @@ function updateTaskNode(ref, task) {
 
   if (statusChanged) {
     ref.status = status;
+    // A task that moved on is no longer "already retried": if the re-queued copy
+    // fails again the user must be able to retry it once more.
+    ref.retried = false;
     ref.badgeEl.className = `badge ${status}`;
     ref.badgeEl.textContent = labels.statusText[status] || status;
     ref.fillEl.className = `fill ${status}`;
@@ -538,10 +595,12 @@ function showMessageState(text, isErr = false, onActivate = null) {
   if (dom.listFooter) dom.listFooter.remove();
   const box = document.createElement('div');
   box.className = isErr ? 'empty err' : 'empty';
-  box.textContent = text;
   if (isErr) {
     // #toast is the only live region otherwise, and it is not used for this
-    // message; without this a screen reader never learns polling died.
+    // message; without this a screen reader never learns polling died. The text
+    // is written *after* the node is in the document for the same reason as
+    // showToast(): a live region only announces changes made while it is
+    // attached, and filling a detached node announces nothing.
     box.setAttribute('aria-live', 'polite');
   }
   if (onActivate) {
@@ -558,6 +617,8 @@ function showMessageState(text, isErr = false, onActivate = null) {
     });
   }
   dom.list.replaceChildren(box);
+  // Attached first, then filled: see the comment above.
+  box.textContent = text;
 }
 
 let connBannerKey = '';
@@ -573,11 +634,15 @@ let connBannerKey = '';
 function showConnBanner(text) {
   if (!dom?.connBanner) return false;
   if (!taskNodes.size) return false;
+  // Reveal before writing: `#connBanner` is a live region, and text inserted
+  // while it is still `display:none` is never announced. This is the banner that
+  // tells a screen-reader user that polling died, so silence here is the worst
+  // case.
+  dom.connBanner.classList.add('show');
   if (connBannerKey !== text) {
     connBannerKey = text;
     dom.connBanner.textContent = text;
   }
-  dom.connBanner.classList.add('show');
   return true;
 }
 
@@ -704,9 +769,15 @@ async function refreshOnce() {
     for (const group of groups) {
       for (let i = 0; i < group.length; i++) {
         const item = group[i];
-        if (!item?.gid || seenGids.has(item.gid)) continue;
-        seenGids.add(item.gid);
-        orderedTasks.push(item);
+        if (!item || item.gid === undefined || item.gid === null) continue;
+        // Normalise once, here: `taskNodes` is keyed by this value and the click
+        // handler looks it up from `card.dataset.gid`, which is always a string.
+        // A numeric gid from a misbehaving peer rendered a perfectly normal card
+        // whose buttons then did nothing at all — no RPC, no toast, no error.
+        const gid = typeof item.gid === 'string' ? item.gid : String(item.gid);
+        if (!gid || seenGids.has(gid)) continue;
+        seenGids.add(gid);
+        orderedTasks.push({ gid, item });
       }
     }
 
@@ -733,15 +804,15 @@ async function refreshOnce() {
 
     let cursor = dom.list.firstElementChild;
     for (let i = 0; i < orderedTasks.length; i++) {
-      const item = orderedTasks[i];
-      let ref = taskNodes.get(item.gid);
+      const { gid, item } = orderedTasks[i];
+      let ref = taskNodes.get(gid);
       if (!ref) {
-        ref = createTaskNode(item.gid);
+        ref = createTaskNode(gid);
         // A poll can drop a card and later recreate it while its action is
         // still in flight; without this the fresh buttons would look enabled
         // and only silently ignore clicks.
-        if (busyGids.has(item.gid)) applyCardBusy(ref, true);
-        taskNodes.set(item.gid, ref);
+        if (busyGids.has(gid)) applyCardBusy(ref, true);
+        taskNodes.set(gid, ref);
       }
       try {
         updateTaskNode(ref, item);
@@ -881,10 +952,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     setCardBusy(ref.gid, true);
     try {
       if (act === 'retry') {
-        if (!ref.uris.length) return;
+        if (!ref.uris.length || ref.retried) return;
         const options = buildAddOptions();
         if (ref.retryOut) options.out = ref.retryOut;
         await activeRpc.addUri(ref.uris, options);
+        // The failed record stays in aria2's stopped list until the user deletes
+        // it, so without this flag the card looks untouched and a normal
+        // double-click queues the same file twice.
+        ref.retried = true;
+        ref.canRetry = false;
+        ref.retryBtn.style.display = 'none';
         showToast(t('toastRetried'));
       } else if (act === 'toggle') {
         if (ref.status === 'active' || ref.status === 'waiting') {

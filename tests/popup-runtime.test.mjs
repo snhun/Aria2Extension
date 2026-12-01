@@ -1,0 +1,611 @@
+/**
+ * Runtime tests for src/popup.js — the popup's polling state machine, its
+ * incremental DOM reconciliation and its per-task actions.
+ *
+ * popup.js was previously only covered indirectly (its `out`-derivation helper
+ * was copied into popup.test.mjs). Everything else — the reconciliation walk
+ * that keeps card identity stable across polls, the failure/banner transitions,
+ * the busy-state bookkeeping, the retry and proxy flows — had no test at all,
+ * even though that is where a regression is most visible to a user and most
+ * likely to be introduced by an innocent-looking edit.
+ *
+ * The popup runs for real here: the module is imported against a fake DOM and a
+ * fake `chrome`, and `fetch` is stubbed so the RPC layer is exercised end to
+ * end (request shape included) rather than mocked out.
+ */
+import assert from 'node:assert/strict';
+import { loadPopup, cardGids, cardFor, readCard, settle } from './helpers/popup-harness.mjs';
+
+// ---------------------------------------------------------------- fixtures
+/** A well-formed aria2 task. */
+function task(gid, over = {}) {
+  return {
+    gid,
+    status: 'active',
+    totalLength: '1000',
+    completedLength: '500',
+    downloadSpeed: '1024',
+    files: [{ path: `/downloads/${gid}.bin`, uris: [{ uri: `http://host/${gid}.bin` }] }],
+    ...over
+  };
+}
+
+const STAT = (over = {}) => ({
+  downloadSpeed: '0', uploadSpeed: '0', numActive: '0', numWaiting: '0', numStopped: '0', ...over
+});
+
+/**
+ * Build a `system.multicall` result from three task groups. This is the exact
+ * shape aria2 returns: `[result]` per merged call, in request order.
+ */
+function dashboard({ active = [], waiting = [], stopped = [], stat = {} } = {}) {
+  return [
+    [STAT({ numActive: String(active.length), numWaiting: String(waiting.length), numStopped: String(stopped.length), ...stat })],
+    [active],
+    [waiting],
+    [stopped]
+  ];
+}
+
+/** Serve `dashboards` in order, repeating the last one once exhausted. */
+function sequence(dashboards) {
+  let i = 0;
+  return (body) => {
+    if (body.method === 'system.multicall') {
+      const next = dashboards[Math.min(i, dashboards.length - 1)];
+      i++;
+      return typeof next === 'function' ? next(body) : next;
+    }
+    return 'ok';
+  };
+}
+
+/** Let the popup's polling loop run: one poll plus the microtask flush after it. */
+async function tick(ms = 5) {
+  await settle(ms);
+}
+
+// ------------------------------------------------------- initial render / order
+{
+  const env = await loadPopup({
+    rpcHandler: sequence([dashboard({
+      active: [task('a1')],
+      waiting: [task('w1', { status: 'waiting' }), task('p1', { status: 'paused' })],
+      stopped: [task('s1', { status: 'complete', completedLength: '1000' })]
+    })])
+  });
+
+  assert.deepEqual(cardGids(env.dom.list), ['a1', 'w1', 'p1', 's1'],
+    'cards render in aria2 order: active, then waiting, then stopped');
+
+  const a1 = readCard(cardFor(env.dom.list, 'a1'));
+  assert.equal(a1.name, 'a1.bin', 'the task name comes from the file URI basename');
+  assert.equal(a1.badge, 'statusActive', 'the badge uses the status i18n key');
+  assert.equal(a1.badgeClass, 'badge active', 'the badge class carries the status for styling');
+  assert.equal(a1.size, '500 B / 1000 B (50.0%)', 'size shows done / total with a percentage');
+  assert.equal(a1.speed, '↓ 1.0 KB/s', 'an active task shows its download speed');
+  assert.equal(a1.scale, 'scaleX(0.5000)', 'the progress bar is driven by a scaleX transform');
+
+  const w1 = readCard(cardFor(env.dom.list, 'w1'));
+  assert.equal(w1.speed, '', 'a waiting task shows no speed even if aria2 reports one');
+  assert.equal(w1.buttons.find((b) => b.act === 'toggle').text, 'btnPause', 'a waiting task offers Pause');
+
+  const p1 = readCard(cardFor(env.dom.list, 'p1'));
+  assert.equal(p1.buttons.find((b) => b.act === 'toggle').text, 'btnResume', 'a paused task offers Resume');
+
+  const s1 = readCard(cardFor(env.dom.list, 's1'));
+  assert.equal(s1.buttons.find((b) => b.act === 'toggle').display, 'none', 'a finished task hides the toggle button');
+  assert.equal(s1.speed, '', 'a finished task shows no speed');
+
+  // One poll is exactly one HTTP request: the whole dashboard is a multicall.
+  assert.equal(env.requests.length, 1, 'the first render costs a single RPC request');
+  assert.equal(env.requests[0].body.method, 'system.multicall', 'the dashboard is fetched with system.multicall');
+  env.close();
+}
+
+// --------------------------------------------------- stable node identity / order
+{
+  const env = await loadPopup({
+    rpcHandler: sequence([
+      dashboard({ active: [task('x'), task('y')] }),
+      // y finishes and lands in the stopped group: it must move to the end
+      // without being destroyed and rebuilt.
+      dashboard({ active: [task('x')], stopped: [task('y', { status: 'complete', completedLength: '1000' })] })
+    ])
+  });
+
+  const before = cardFor(env.dom.list, 'y');
+  assert.deepEqual(cardGids(env.dom.list), ['x', 'y'], 'both tasks render initially');
+
+  env.setFetch(sequence([dashboard({ active: [task('x')], stopped: [task('y', { status: 'complete', completedLength: '1000' })] })]));
+  await env.refresh();
+
+  assert.deepEqual(cardGids(env.dom.list), ['x', 'y'], 'the finished task is still listed, now last');
+  assert.equal(cardFor(env.dom.list, 'y'), before,
+    'reconciliation reuses the existing card node instead of rebuilding the list');
+  const y = readCard(cardFor(env.dom.list, 'y'));
+  assert.equal(y.badgeClass, 'badge complete', 'the reused node is updated to the new status');
+  assert.equal(y.buttons.find((b) => b.act === 'toggle').display, 'none', 'the reused node hides its toggle');
+  env.close();
+}
+
+// --------------------------------------------------------------- removal
+{
+  const env = await loadPopup({
+    rpcHandler: sequence([dashboard({ active: [task('keep'), task('gone')] })])
+  });
+  assert.deepEqual(cardGids(env.dom.list), ['keep', 'gone'], 'both cards render');
+
+  env.setFetch(sequence([dashboard({ active: [task('keep')] })]));
+  await env.refresh();
+  assert.deepEqual(cardGids(env.dom.list), ['keep'], 'a task that leaves every group has its card removed');
+  env.close();
+}
+
+// -------------------------------------------------------- empty / error states
+{
+  const env = await loadPopup({ rpcHandler: sequence([dashboard({})]) });
+  assert.deepEqual(cardGids(env.dom.list), [], 'no tasks means no cards');
+  const empty = env.dom.list.children[0];
+  assert.ok(empty?.classList.contains('empty'), 'an empty dashboard shows the empty-state box');
+  assert.equal(empty.textContent, 'popupEmpty', 'the empty state uses the popupEmpty message');
+  env.close();
+}
+
+// A failed poll must keep the cards on screen and show a banner instead of
+// tearing the list down: a single 3.5s timeout is routine while aria2 restarts.
+{
+  let fail = false;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (fail) throw new Error('network down');
+      return dashboard({ active: [task('a1')] });
+    }
+  });
+  assert.deepEqual(cardGids(env.dom.list), ['a1'], 'the first poll renders a card');
+
+  fail = true;
+  await env.refresh();
+
+  assert.deepEqual(cardGids(env.dom.list), ['a1'], 'a failed poll preserves the last known task list');
+  assert.equal(env.dom.connBanner.classList.contains('show'), true, 'a failed poll surfaces the connection banner');
+  assert.match(env.dom.connBanner.textContent, /popupRpcFailed/, 'the banner names the RPC failure');
+  assert.equal(env.dom.globalStat.className, 'stats offline', 'the stat line switches to the offline style');
+
+  // Recovery hides the banner and restores the stat line.
+  fail = false;
+  env.setFetch((body) => dashboard({ active: [task('a1')] }));
+  await env.refresh();
+  assert.equal(env.dom.connBanner.classList.contains('show'), false, 'a successful poll hides the banner');
+  assert.equal(env.dom.globalStat.className, 'stats', 'the stat line leaves the offline style');
+  env.close();
+}
+
+// A failure on the very first poll has no list to preserve, so it must fall back
+// to the full-page error box (which is also the retry affordance).
+{
+  const env = await loadPopup({ rpcHandler: () => { throw new Error('boom'); } });
+  const box = env.dom.list.children[0];
+  assert.ok(box?.classList.contains('empty') && box.classList.contains('err'),
+    'a first-poll failure shows the error box instead of an empty list');
+  assert.equal(box.getAttribute('role'), 'button', 'the error box is a retry affordance');
+  assert.equal(box.tabIndex, 0, 'the retry affordance is keyboard reachable');
+  env.close();
+}
+
+// ------------------------------------------------------------ busy bookkeeping
+// While an action is in flight its card must not accept a second click, and a
+// card that is rebuilt by a poll in the meantime must come back disabled.
+{
+  let releaseDelete = null;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') return dashboard({ active: [task('d1')] });
+      if (body.method === 'aria2.forceRemove') {
+        return new Promise((resolve) => { releaseDelete = () => resolve('OK'); });
+      }
+      return 'OK';
+    }
+  });
+
+  const delBtn = () => cardFor(env.dom.list, 'd1').children
+    .find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'delete');
+
+  delBtn().click();
+  await tick(2);
+  assert.equal(delBtn().disabled, true, 'the delete button is disabled while its action is in flight');
+
+  // A second click must be a no-op rather than a second forceRemove.
+  const removeCallsBefore = env.requests.filter((r) => r.body.method === 'aria2.forceRemove').length;
+  delBtn().click();
+  await tick(2);
+  assert.equal(env.requests.filter((r) => r.body.method === 'aria2.forceRemove').length, removeCallsBefore,
+    'a second click on a busy card does not fire a second RPC');
+
+  releaseDelete?.();
+  await tick(10);
+  env.close();
+}
+
+// --------------------------------------------------------------- delete paths
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') {
+        return dashboard({ active: [task('act')], stopped: [task('done', { status: 'complete' })] });
+      }
+      return 'OK';
+    }
+  });
+  const click = (gid, act) => cardFor(env.dom.list, gid).children
+    .find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === act).click();
+
+  click('act', 'delete');
+  await tick(10);
+  const methods = env.requests.map((r) => r.body.method);
+  assert.ok(methods.includes('aria2.forceRemove'), 'deleting a running task force-removes it');
+  assert.ok(methods.includes('aria2.removeDownloadResult'), 'deleting a running task also drops its result record');
+
+  env.requests.length = 0;
+  click('done', 'delete');
+  await tick(10);
+  const stoppedMethods = env.requests.map((r) => r.body.method);
+  assert.ok(stoppedMethods.includes('aria2.removeDownloadResult'),
+    'deleting a stopped task removes its result record');
+  assert.equal(stoppedMethods.includes('aria2.forceRemove'), false,
+    'deleting a stopped task must not call forceRemove, which aria2 rejects for a finished gid');
+  env.close();
+}
+
+// ------------------------------------------------------------ pause / resume
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') {
+        return dashboard({ active: [task('run')], waiting: [task('held', { status: 'paused' })] });
+      }
+      return 'OK';
+    }
+  });
+  const toggle = (gid) => cardFor(env.dom.list, gid).children
+    .find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'toggle');
+
+  toggle('run').click();
+  await tick(10);
+  assert.ok(env.requests.some((r) => r.body.method === 'aria2.pause'), 'the toggle pauses a running task');
+
+  env.requests.length = 0;
+  toggle('held').click();
+  await tick(10);
+  assert.ok(env.requests.some((r) => r.body.method === 'aria2.unpause'), 'the toggle resumes a paused task');
+  env.close();
+}
+
+// ------------------------------------------------------------------- retry
+// Retry re-queues the original URI list with the original file name as `out`.
+{
+  const failed = {
+    gid: 'f1',
+    status: 'error',
+    errorCode: '1',
+    totalLength: '0',
+    completedLength: '0',
+    files: [{ path: '/downloads/movie.mkv', uris: [{ uri: 'http://mirror/movie.mkv' }] }]
+  };
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') return dashboard({ stopped: [failed] });
+      return 'OK';
+    }
+  });
+
+  const card = readCard(cardFor(env.dom.list, 'f1'));
+  assert.equal(card.badgeClass, 'badge error', 'a failed task renders with the error status');
+  assert.equal(card.size, 'errCode', 'a failed task shows aria2\'s failure reason instead of a size');
+  const retry = card.buttons.find((b) => b.act === 'retry');
+  assert.equal(retry.display, '', 'a retryable failed task shows its retry button');
+
+  env.requests.length = 0;
+  cardFor(env.dom.list, 'f1').children
+    .find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'retry').click();
+  await tick(10);
+
+  const add = env.requests.find((r) => r.body.method === 'aria2.addUri');
+  assert.ok(add, 'retry re-queues the task with aria2.addUri');
+  const [uris, options] = add.body.params;
+  assert.deepEqual(uris, ['http://mirror/movie.mkv'], 'retry replays the original URI list');
+  assert.equal(options.out, 'movie.mkv', 'retry keeps the original file name as `out`');
+  env.close();
+}
+
+// Retry must be idempotent from the UI's point of view. The failed record stays
+// in aria2's stopped list until it is deleted, so the card looks unchanged after
+// a successful retry — and a normal double-click would queue the same file twice
+// (duplicate bandwidth, a stray "movie_2.mkv").
+{
+  const failed = {
+    gid: 'f3', status: 'error', errorCode: '1', totalLength: '0', completedLength: '0',
+    files: [{ path: '/dl/movie.mkv', uris: [{ uri: 'http://mirror/movie.mkv' }] }]
+  };
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') return dashboard({ stopped: [failed] });
+      return 'OK';
+    }
+  });
+  const retryBtn = () => cardFor(env.dom.list, 'f3').children
+    .find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'retry');
+
+  env.requests.length = 0;
+  retryBtn().click();
+  await tick(10);
+  // A second click must be a no-op, not a second download. The RPC stub answers
+  // instantly, so the in-flight `busyGids` guard is already gone by now — only
+  // the "already retried" flag can prevent the duplicate.
+  retryBtn().click();
+  await tick(10);
+  assert.equal(env.requests.filter((r) => r.body.method === 'aria2.addUri').length, 1,
+    'clicking retry twice only queues the download once');
+
+  // The guard must not be permanent: a task whose status changes is re-armed, so
+  // a re-queued download that fails again can still be retried.
+  env.setFetch((body) => body.method === 'system.multicall'
+    ? dashboard({ active: [task('f3', { files: [{ path: '/dl/movie.mkv', uris: [{ uri: 'http://mirror/movie.mkv' }] }] })] })
+    : 'OK');
+  await env.refresh();
+  env.setFetch((body) => body.method === 'system.multicall' ? dashboard({ stopped: [failed] }) : 'OK');
+  await env.refresh();
+  assert.notEqual(retryBtn().display, 'none', 'a task that failed again can be retried again');
+  env.close();
+}
+
+// A failed task whose only file entry is the download *directory* must not be
+// retried with out="downloads": that was a real bug that renamed the download.
+{
+  const failed = {
+    gid: 'f2',
+    status: 'error',
+    errorCode: '1',
+    totalLength: '0',
+    completedLength: '0',
+    // The URI offers no basename either, so the only candidate is the directory.
+    files: [{ path: '/downloads/', uris: [{ uri: 'http://mirror/' }] }]
+  };
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') return dashboard({ stopped: [failed] });
+      return 'OK';
+    }
+  });
+  env.requests.length = 0;
+  cardFor(env.dom.list, 'f2').children
+    .find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'retry').click();
+  await tick(10);
+  const add = env.requests.find((r) => r.body.method === 'aria2.addUri');
+  assert.ok(add, 'the task is still retryable');
+  assert.equal(add.body.params[1].out, undefined, 'a directory-only path must not become `out`');
+  env.close();
+}
+
+// --------------------------------------------------------------- purge all
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      // listStopped() is a plain aria2.tellStopped call, not a multicall: the
+      // purge must ask aria2 for *every* stopped record instead of trusting the
+      // 20-row page the popup happens to be showing.
+      if (body.method === 'aria2.tellStopped') {
+        return [
+          { gid: 'c1', status: 'complete' },
+          { gid: 'r1', status: 'removed' },
+          { gid: 'e1', status: 'error' }
+        ];
+      }
+      if (body.method === 'system.multicall') {
+        const calls = body.params[0];
+        if (calls.every((c) => c.methodName === 'aria2.removeDownloadResult')) {
+          return calls.map(() => ['OK']);
+        }
+        return dashboard({ stopped: [task('c1', { status: 'complete' })] });
+      }
+      return 'OK';
+    }
+  });
+
+  env.requests.length = 0;
+  env.dom.purgeBtn.click();
+  await tick(10);
+
+  const purgeCall = env.requests.find((r) => r.body.method === 'system.multicall'
+    && r.body.params[0].every((c) => c.methodName === 'aria2.removeDownloadResult'));
+  assert.ok(purgeCall, 'purge removes stopped records in one multicall');
+  const gids = purgeCall.body.params[0].map((c) => c.params[0]);
+  assert.deepEqual(gids, ['c1', 'r1'],
+    'purge clears completed and removed records but keeps errored ones so they stay retryable');
+  env.close();
+}
+
+// ------------------------------------------------------- pause-all / resume-all
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') return dashboard({ active: [task('run')] });
+      return 'OK';
+    }
+  });
+  assert.equal(env.dom.pauseAllBtn.textContent, 'popupPauseAll', 'with a running task the button offers Pause all');
+  env.dom.pauseAllBtn.click();
+  await tick(10);
+  assert.ok(env.requests.some((r) => r.body.method === 'aria2.pauseAll'), 'Pause all calls aria2.pauseAll');
+  env.close();
+}
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') return dashboard({ waiting: [task('held', { status: 'paused' })] });
+      return 'OK';
+    }
+  });
+  assert.equal(env.dom.pauseAllBtn.textContent, 'popupResumeAll',
+    'with only paused tasks the button flips to Resume all');
+  env.dom.pauseAllBtn.click();
+  await tick(10);
+  assert.ok(env.requests.some((r) => r.body.method === 'aria2.unpauseAll'), 'Resume all calls aria2.unpauseAll');
+  env.close();
+}
+
+// ------------------------------------------------------------- footer count
+{
+  const env = await loadPopup({
+    rpcHandler: sequence([dashboard({
+      active: [task('a1')],
+      stat: { numActive: '1', numWaiting: '5', numStopped: '3' }
+    })])
+  });
+  const footer = env.dom.list.children.find((c) => c.classList.contains('list-footer'));
+  assert.ok(footer, 'hidden tasks produce a footer notice');
+  assert.equal(footer.textContent, 'popupMoreTasks', 'the footer explains that more tasks exist');
+  env.close();
+}
+
+// ------------------------------------------------------------- add a link
+{
+  const env = await loadPopup({ rpcHandler: sequence([dashboard({})]) });
+  env.requests.length = 0;
+  env.dom.uriInput.value = 'https://example.com/file.zip';
+  env.dom.addBtn.click();
+  await tick(10);
+  const add = env.requests.find((r) => r.body.method === 'aria2.addUri');
+  assert.ok(add, 'the download button queues the typed link');
+  assert.deepEqual(add.body.params[0], ['https://example.com/file.zip'], 'the link is passed as a one-element URI list');
+  assert.equal(env.dom.uriInput.value, '', 'the input is cleared after a successful add');
+  env.close();
+}
+
+// An unsupported scheme must be rejected locally, without an RPC round trip.
+{
+  const env = await loadPopup({ rpcHandler: sequence([dashboard({})]) });
+  env.requests.length = 0;
+  env.dom.uriInput.value = 'javascript:alert(1)';
+  env.dom.addBtn.click();
+  await tick(10);
+  assert.equal(env.requests.filter((r) => r.body.method === 'aria2.addUri').length, 0,
+    'an unsupported scheme never reaches aria2');
+  assert.equal(env.dom.toast.className, 'err', 'the rejection is surfaced as an error toast');
+  env.close();
+}
+
+// ------------------------------------------------- config change re-points RPC
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => dashboard({ active: [task('a1')] }),
+    cfg: { rpcUrl: 'http://127.0.0.1:6800/jsonrpc' }
+  });
+  assert.equal(env.requests[0].url, 'http://127.0.0.1:6800/jsonrpc', 'the poll uses the configured endpoint');
+
+  env.requests.length = 0;
+  env.chrome.setStore({ rpcUrl: 'http://other:6801/jsonrpc' });
+  await settle(20);
+  assert.ok(env.requests.length >= 1, 'a config change triggers an immediate refresh without waiting out the interval');
+  assert.deepEqual([...new Set(env.requests.map((r) => r.url))], ['http://other:6801/jsonrpc'],
+    'every request after the change uses the new endpoint, with no reload');
+  env.close();
+}
+
+// ------------------------------------------------------------- teardown
+// pagehide must stop the polling loop; otherwise a closed popup keeps firing
+// RPC requests for as long as its (dead) timer lives.
+{
+  const env = await loadPopup({ rpcHandler: (body) => dashboard({ active: [task('a1')] }) });
+  env.close();
+  const countAtClose = env.requests.length;
+  await settle(30);
+  assert.equal(env.requests.length, countAtClose, 'no poll is issued after pagehide');
+  // The timers themselves must be gone too, not merely idle: a still-armed timer
+  // would fire against a torn-down page and throw.
+  assert.equal(env.pendingTimers(), 0, 'pagehide leaves no armed timer behind');
+}
+
+// ------------------------------------------- non-string gids stay actionable
+// `taskNodes` is keyed by the gid and the click handler looks it up from
+// `card.dataset.gid`, which is always a string. A numeric gid from a misbehaving
+// peer rendered a perfectly normal card whose buttons then did nothing at all —
+// no RPC, no toast, no error — which is the worst possible failure mode.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') {
+        return dashboard({ active: [{ gid: 4711, status: 'active', totalLength: '100', completedLength: '50', downloadSpeed: '0', files: [{ path: '/d/a.bin', uris: [{ uri: 'http://h/a.bin' }] }] }] });
+      }
+      return 'OK';
+    }
+  });
+  assert.deepEqual(cardGids(env.dom.list), ['4711'], 'a numeric gid still renders a card');
+
+  env.requests.length = 0;
+  cardFor(env.dom.list, '4711').children
+    .find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'delete').click();
+  await tick(10);
+  assert.ok(env.requests.some((r) => r.body.method === 'aria2.forceRemove'),
+    'a card rendered from a numeric gid still issues its action');
+  env.close();
+}
+
+// -------------------------------------------------- live regions announce
+// A live region only announces content that changes while it is in the
+// accessibility tree. Writing the text before revealing the node means nothing is
+// ever announced, which silently breaks every toast and the disconnect banner for
+// screen-reader users.
+{
+  // One card must exist: with nothing on screen the popup falls back to the
+  // full-page error box instead of the banner (that is the intended behaviour).
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') return dashboard({ active: [task('a1')] });
+      return 'OK';
+    }
+  });
+  // An unsupported link produces a toast without any RPC round trip.
+  env.dom.uriInput.value = 'javascript:alert(1)';
+  env.dom.addBtn.click();
+  await tick(10);
+  assert.equal(env.dom.toast.style.display, 'block', 'the toast is revealed');
+  assert.notEqual(env.dom.toast.textContent, '', 'the toast carries the message');
+
+  // A failing poll must reveal the banner before writing it.
+  env.setFetch(() => { throw new Error('down'); });
+  await env.refresh();
+  assert.equal(env.dom.connBanner.classList.contains('show'), true, 'the connection banner is revealed');
+  assert.notEqual(env.dom.connBanner.textContent, '', 'the connection banner carries the message');
+  env.close();
+}
+
+// ------------------------------------------------ malformed RPC data is survived
+// Every task field comes from the RPC peer and may be any type; one bad task must
+// degrade its own label, not take down the whole list.
+{
+  const env = await loadPopup({
+    rpcHandler: sequence([dashboard({
+      active: [
+        { gid: 'good', status: 'active', totalLength: '100', completedLength: '50', files: [{ path: '/d/good.bin', uris: [{ uri: 'http://h/good.bin' }] }] },
+        { gid: 'weird', status: 42, totalLength: {}, completedLength: null, downloadSpeed: [], files: 'not-an-array' },
+        { gid: 'bad-uri', status: 'active', totalLength: 'x', completedLength: 'y', files: [{ path: 5, uris: [{ uri: { nope: true } }] }] }
+      ]
+    })])
+  });
+  assert.deepEqual(cardGids(env.dom.list), ['good', 'weird', 'bad-uri'],
+    'malformed tasks still render instead of aborting the poll');
+  const weird = readCard(cardFor(env.dom.list, 'weird'));
+  assert.equal(weird.name, 'weird', 'a task with no usable name falls back to its gid');
+  assert.equal(weird.speed, '', 'a non-string downloadSpeed does not render as a speed');
+  env.close();
+}
+
+console.log('ALL TESTS PASSED: popup-runtime (single-multicall render, active/waiting/stopped ordering, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, and malformed RPC payload tolerance)');

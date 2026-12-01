@@ -1,6 +1,6 @@
 import {
   ext,
-  getConfig,
+  readConfig,
   DEFAULT_CONFIG,
   getSafeProxy,
   validateProxy,
@@ -68,16 +68,28 @@ function ensureConfig() {
     // storage.onChanged handler bails out while `cachedCfg` is still null.
     // Bounded so a runaway writer can never spin here forever.
     const readFresh = async () => {
-      let cfg = { ...DEFAULT_CONFIG };
+      let cfg = null;
       for (let attempt = 0; attempt < 4; attempt++) {
         const version = cfgVersion;
-        cfg = await getConfig();
+        try {
+          cfg = await readConfig();
+        } catch {
+          // A storage read can fail transiently (profile not ready right after
+          // startup, lock contention). Treating that as "the config is the
+          // defaults" would *pin* them: `cachedCfg` becomes non-null, nothing
+          // re-reads, and the worker runs with interception re-enabled, the
+          // user's excluded domains gone and the RPC endpoint reset. So the
+          // failure is reported as `null` — the caller uses the defaults for
+          // this one event and leaves the cache empty for the next one.
+          return null;
+        }
         if (version === cfgVersion) return cfg;
       }
       return cfg;
     };
     const p = readFresh()
       .then((cfg) => {
+        if (!cfg) return { ...DEFAULT_CONFIG };
         cachedCfg = cfg;
         excludedSet = parseExcludedDomains(cfg.excludedDomains);
         return cfg;
@@ -188,7 +200,15 @@ async function buildHeaders(url, referer, forwardCookies, { incognito = false, c
         const targetHref = parsedTarget.href;
         const query = cookieStoreId ? { url: targetHref, storeId: cookieStoreId } : { url: targetHref };
         const cookies = await ext.cookies.getAll(query);
-        if (cookies?.length) {
+        // A `Cookie:` header handed to aria2 is static for the whole download:
+        // aria2 re-sends the same `header` option on every request in the group,
+        // including each redirect hop. A cross-origin redirect would therefore
+        // carry this host's cookies to a different origin, which no browser would
+        // ever do. Restrict forwarding to same-origin downloads: a cross-origin
+        // one may still redirect anywhere, and losing the cookie there costs a
+        // login wall rather than leaking a session.
+        const sameOrigin = !parsedRef || parsedRef.origin === parsedTarget.origin;
+        if (cookies?.length && sameOrigin) {
           const pairs = [];
           for (const c of cookies) {
             const name = sanitizeHeaderValue(c.name);
@@ -258,28 +278,54 @@ async function dispatchToAria2(url, { filename = '', referer = '', incognito = f
  * `false` when that could not be confirmed — an unreadable status is *not*
  * evidence of success, it only means we do not know.
  */
-async function ensureResumed(client, gid) {
-  const deadline = Date.now() + RESUME_BUDGET_MS;
-  for (;;) {
-    // Check the budget before the request, not after: each getStatus may burn
-    // the full RPC timeout, and the popup is awaiting this via sendMessage().
-    if (Date.now() >= deadline) break;
-    const live = await client.getStatus(gid).catch(() => null);
-    if (!live) return false;
-    const status = typeof live.status === 'string' ? live.status : '';
-    // Anything but "paused" means aria2 is done with it: restarting, queued,
-    // finished or already gone. None of those need an unpause.
-    if (status !== 'paused') return true;
-    await new Promise(r => setTimeout(r, RESUME_POLL_MS));
-  }
+async function ensureResumed(client, gid, deadline = Date.now() + RESUME_BUDGET_MS) {
+  // Checking the budget before each request is not enough: a single getStatus
+  // may burn the full RPC timeout (3.5s), so an unresponsive aria2 turned a
+  // 1.2s budget into ~7s while the popup sat on sendMessage() with the card
+  // disabled. The signal is what actually bounds each request.
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const remaining = () => Math.max(0, deadline - Date.now());
+
   try {
-    await client.unpause(gid);
-    return true;
-  } catch {
-    // Refused because it left the paused state in the meantime: that is the
-    // restart we were waiting for, not a failure.
-    const live = await client.getStatus(gid).catch(() => null);
-    return typeof live?.status === 'string' && live.status !== 'paused';
+    for (;;) {
+      if (remaining() <= 0) break;
+      const live = await client.getStatus(gid, signal).catch(() => null);
+      if (!live) return false;
+      const status = typeof live.status === 'string' ? live.status : '';
+      // Anything but "paused" means aria2 is done with it: restarting, queued,
+      // finished or already gone. None of those need an unpause.
+      if (status !== 'paused') return true;
+      // Never sleep past the deadline: the loop must not overshoot the budget by
+      // a whole poll interval either.
+      const pause = Math.min(RESUME_POLL_MS, remaining());
+      if (pause <= 0) break;
+      await new Promise(r => setTimeout(r, pause));
+    }
+
+    // The poll loop only exits on "still paused" or on budget exhaustion. Once
+    // the budget is gone we cannot confirm anything, and reporting success would
+    // show the user a toast claiming the task resumed when we never saw it.
+    if (remaining() <= 0) {
+      controller.abort();
+      return false;
+    }
+    try {
+      await client.unpause(gid);
+      return true;
+    } catch (err) {
+      // The unpause never reached aria2 because the budget ran out: we do not
+      // know the task's state, and "unknown" must not be reported as success.
+      if (err?.name === 'AbortError' && remaining() <= 0) return false;
+      // Refused because it left the paused state in the meantime: that is the
+      // restart we were waiting for, not a failure. An unreadable status is not
+      // evidence either way, so it stays "not confirmed".
+      const live = await client.getStatus(gid).catch(() => null);
+      const status = typeof live?.status === 'string' ? live.status : '';
+      return status !== '' && status !== 'paused';
+    }
+  } finally {
+    controller.abort();
   }
 }
 
@@ -298,13 +344,31 @@ async function handleApplyTaskProxy({ gid, proxy, needReconnect }) {
   // "paused" while the toast claimed the proxy was applied. Reading the status
   // here also keeps the "never revive a task the user paused on purpose" rule:
   // a genuinely paused task reports "paused" and is left alone.
-  const before = await rpc.getStatus(gid).catch(() => null);
-  const wasActive = before ? before.status === 'active' : Boolean(needReconnect);
+  // The whole handler runs inside the popup's sendMessage() await with the card
+  // disabled, so it gets one wall-clock budget that covers every request it
+  // makes — not a budget per helper. A single hung `getStatus` would otherwise
+  // stall the UI for its own RPC timeout before ensureResumed() even started.
+  const deadline = Date.now() + RESUME_BUDGET_MS;
+  const controller = new AbortController();
+  const { signal } = controller;
+  // A per-request signal alone does not bound the handler: each request would
+  // still sit through its own RPC timeout before the budget was re-checked. The
+  // timer is what actually cuts a hung aria2 off at the deadline.
+  const timer = setTimeout(() => controller.abort(), RESUME_BUDGET_MS);
+  try {
+    const before = await rpc.getStatus(gid, signal).catch(() => null);
+    // An unreadable status is not evidence that the task is running: fall back to
+    // what the popup saw, and let ensureResumed() report honestly.
+    const wasActive = before ? before.status === 'active' : Boolean(needReconnect);
 
-  await rpc.changeOption(gid, { 'all-proxy': check.value });
+    await rpc.changeOption(gid, { 'all-proxy': check.value });
 
-  const resumed = wasActive ? await ensureResumed(rpc, gid) : true;
-  return { proxy: check.value, resumed };
+    const resumed = wasActive ? await ensureResumed(rpc, gid, deadline) : true;
+    return { proxy: check.value, resumed };
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
 }
 
 ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {

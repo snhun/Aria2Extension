@@ -136,8 +136,27 @@ jobs:
               -e "s|{{README_URL}}|https://github.com/${GITHUB_REPOSITORY}/blob/main/README.md|g" \
               .github/release-notes.md > release-notes.md
           if gh release view "v${VER}" >/dev/null 2>&1; then
-            echo "::error::Release v${VER} already exists. Refresh its notes with: gh release edit v${VER} --notes-file release-notes.md"
+            # A draft left behind by a failed upload is not cleared by
+            # `gh release edit`; it has to be deleted before it can be recreated.
+            state="$(gh release view "v${VER}" --json isDraft --jq .isDraft 2>/dev/null || echo false)"
+            if [ "$state" = "true" ]; then
+              echo "::error::A draft release v${VER} is left over from a failed run. Delete it with: gh release delete v${VER} --yes"
+            else
+              echo "::error::Release v${VER} already exists. Refresh its notes with: gh release edit v${VER} --notes-file release-notes.md"
+            fi
             exit 1
+          fi
+          # `--target` is *ignored* when the tag already exists (the release is
+          # then attached to that tag's commit while the assets come from
+          # $GITHUB_SHA — exactly the mismatch --target exists to prevent). A tag
+          # pushed by hand, or left over after a deleted release, would silently
+          # publish assets that do not match the commit they are tagged with.
+          if existing="$(git ls-remote --tags origin "refs/tags/v${VER}")"; then
+            tag_sha="$(awk '{print $1}' <<<"$existing")"
+            if [ -n "$tag_sha" ] && [ "$tag_sha" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag v${VER} already exists and points at ${tag_sha}, not at $GITHUB_SHA. Delete or re-point the tag before releasing."
+              exit 1
+            fi
           fi
           # --target: the tag must point at the commit this run built, not at
           # whatever the default branch head happens to be when the release is

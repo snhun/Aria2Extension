@@ -15,7 +15,7 @@
 - **右键快捷发送**：网页任意链接右键即可发送至 Aria2 下载队列。
 - **灵活代理控制**：支持配置全局 HTTP/HTTPS 代理，或点击弹窗中“下载中 / 等待中 / 已暂停”的任务名称实时修改单任务代理。
 - **轻量任务管理**：支持新建 HTTP / HTTPS / FTP / 磁力链接任务，也可把 `.torrent` 文件或下载链接直接拖进弹窗；暂停/继续、删除、一键清理**全部**已完成/已移除记录（出错记录会保留以便重试），出错任务直接显示 aria2 的失败原因，以及 RPC 连接测试与鉴权错误提示。
-- **批量操作与失败重试**：一键暂停 / 恢复全部任务；出错任务可一键重试，也可点击任务名指定代理后重试，均沿用原链接与文件名重新入队。
+- **批量操作与失败重试**：一键暂停 / 恢复全部任务；出错任务可一键重试（重试按钮在一次重试后隐藏，避免双击重复入队），也可点击任务名指定代理后重试，均沿用原链接与文件名重新入队。
 - **最小权限与隐私保护**：主机权限仅限 `http` / `https`（RPC 与 Cookie 是扩展唯一会主动发起的网络访问）；Cookie 转发默认关闭并采用 `optional_permissions` 按需动态申请，关闭时自动释放；无广告、无遥测。
 
 ### 使用前提
@@ -24,6 +24,7 @@
 ### 构建与发布
 - **GitHub Actions（纯手动触发）**：在仓库 `Actions -> Build Aria2Extension -> Run workflow` 手动运行，输出商店直传格式的 `Aria2-Download-Chromium.zip` 与 `Aria2-Download-Firefox.zip`（`manifest.json` 位于 ZIP 根目录）及 `SHA256SUMS.txt`。
 - **本地构建**：需 Node.js >= 18（无需 `npm install`），执行 `node scripts/build.mjs`。
+- **本地测试**：`npm test`（同样零依赖，7 个套件全部通过才退出 0）。构建脚本会在打包时校验：模块导出绑定是否与引用方一致、图标是否为声明尺寸的真实 PNG、CSP 是否为 MV3 允许的取值、清单引用是否越出包根、以及各语言占位符是否一一对应。
 
 ### 许可证
 本项目基于 MIT 许可证开源，详见 [LICENSE](LICENSE)。
@@ -41,7 +42,7 @@ A pure event-driven Manifest V3 background, no content scripts and no third-part
 - **Context Menu Integration**: Right-click any link on a webpage to send it directly to Aria2.
 - **Flexible Proxy Control**: Supports global HTTP/HTTPS proxy settings and real-time per-task proxy editing by clicking any active, waiting, or paused task name in the popup.
 - **Streamlined Task Management**: Add HTTP, HTTPS, FTP, or Magnet links, or drop a `.torrent` file / download link onto the popup; pause/resume, delete, one-click cleanup of **all** completed/removed records (failed ones are kept so they can be retried), aria2's failure reason shown inline for errored tasks, plus built-in RPC connection testing and authentication diagnostics.
-- **Bulk Actions & Retry**: Pause or resume every task in one click; failed tasks can be re-queued from the popup — optionally through a proxy chosen on the spot — keeping their original URI and filename.
+- **Bulk Actions & Retry**: Pause or resume every task in one click; failed tasks can be re-queued from the popup (the retry button hides after one retry so a double-click cannot queue the file twice) — optionally through a proxy chosen on the spot — keeping their original URI and filename.
 - **Privacy-First Minimal Permissions**: Host access is limited to `http` / `https`, the only protocols the extension ever fetches (the RPC endpoint and cookies). Domain cookie forwarding is disabled by default and dynamically requests the optional `cookies` permission only when enabled, revoking it when disabled. Zero ads and zero telemetry.
 
 ### Prerequisite
@@ -50,6 +51,7 @@ This extension functions strictly as a browser controller and requires a running
 ### Build & Release
 - **GitHub Actions (Manual Trigger Only)**: Trigger via `Actions -> Build Aria2Extension -> Run workflow` to generate store-ready `Aria2-Download-Chromium.zip`, `Aria2-Download-Firefox.zip` (`manifest.json` at ZIP root), and `SHA256SUMS.txt`.
 - **Local Build**: Requires Node.js >= 18 (zero `npm install` needed); run `node scripts/build.mjs`.
+- **Local Test**: `npm test` (also dependency-free; it exits 0 only when all 7 suites pass). The build also validates, at packaging time: that every module export its importers bind actually exists, that each icon is a real PNG of its declared size, that the CSP only uses values MV3 accepts, that no manifest reference escapes the package root, and that every locale's placeholders match.
 
 ### License
 Released under the [MIT License](LICENSE).

@@ -87,7 +87,7 @@
     "message": "下载"
   },
   "popupMoreTasks": {
-    "message": "还有 $1 个任务未显示（每类最多显示 20 条）",
+    "message": "还有 $1 个任务未显示（每类最多显示最新 20 条）",
     "placeholders": {
       "1": {
         "content": "$1"

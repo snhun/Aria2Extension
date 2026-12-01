@@ -237,6 +237,33 @@ for (const bad of ['', '   \n\n  ', '# only a comment', '// only a comment', nul
 assert.equal(parseExcludedDomains().size, 0, 'the default argument is an empty rule set');
 // Two spellings of the same host must not double up (the Set is the dedupe).
 assert.equal(parseExcludedDomains('Example.com\n*.example.com\nexample.com.\nhttps://example.com/x').size, 1, 'all spellings of one host collapse to a single rule');
+// A wildcard anywhere but the leading "*." form can never match: isHostExcluded()
+// compares bare labels. Keeping such a rule silently meant the user believed the
+// host was excluded while nothing ever was, so the wildcard is stripped instead.
+for (const [input, expected] of [
+  ['*example.com', 'example.com'],
+  ['example.com*', 'example.com'],
+  ['**.example.com', 'example.com'],
+  ['*.*.wild.com', 'wild.com'],
+  ['a.*.com', 'a.com']
+]) {
+  const set = parseExcludedDomains(input);
+  assert.deepEqual([...set], [expected], `${input} normalises to the host it names`);
+  assert.equal(isHostExcluded(set, expected), true, `the normalised rule from ${input} actually matches ${expected}`);
+}
+// A list pasted with commas or semicolons is the most common way to enter several
+// hosts at once. It used to become one rule containing a comma, which matches
+// nothing at all — a silent no-op for the whole list.
+for (const input of ['a.com,b.com', 'a.com;b.com', 'a.com, b.com; c.com']) {
+  const set = parseExcludedDomains(input);
+  assert.ok(set.size >= 2, `${JSON.stringify(input)} splits into separate rules`);
+  for (const host of set) {
+    assert.equal(/[,;]/.test(host), false, `a split rule contains no separator (${host})`);
+    assert.equal(isHostExcluded(set, host), true, `the split rule ${host} matches itself`);
+  }
+}
+assert.deepEqual([...parseExcludedDomains('a.com,b.com')].sort(), ['a.com', 'b.com'],
+  'a comma-separated list excludes every host it names');
 
 // ------------------------------------------------------ excluded host matching
 const excl = parseExcludedDomains('example.com\nsub.test.com\n127.0.0.1');
@@ -294,7 +321,21 @@ for (const input of ['http://127.0.0.1:7890', 'https://127.0.0.1:7890', '127.0.0
 // likewise the same address (the URL parser adds an empty path all by itself).
 assert.deepEqual(validateProxy('proxy.example'), { ok: true, value: 'proxy.example' }, 'a bare host without a port is accepted');
 assert.deepEqual(validateProxy('http://proxy.example'), { ok: true, value: 'http://proxy.example' }, 'a host without a port is accepted');
-assert.deepEqual(validateProxy('http://127.0.0.1:7890/'), { ok: true, value: 'http://127.0.0.1:7890/' }, 'a trailing slash alone is still the same proxy address');
+assert.deepEqual(validateProxy('http://127.0.0.1:7890/'), { ok: true, value: 'http://127.0.0.1:7890' }, 'a trailing slash alone is still the same proxy address (and is normalised away)');
+// aria2 copies the proxy host byte-for-byte into USR_HOST and hands it to
+// getaddrinfo: no IDNA, no case folding, no percent-decoding. A value the URL
+// parser accepts but aria2 cannot resolve passes validation, fails the task, and
+// the browser copy has already been cancelled — the download is lost. So the
+// returned value is rebuilt from the parsed URL, which is already IDNA-encoded,
+// lower-cased and port-bearing.
+assert.deepEqual(validateProxy('http://例え.com:8080'), { ok: true, value: 'http://xn--r8jz45g.com:8080' },
+  'a non-ASCII proxy host is converted to the punycode aria2 can resolve');
+assert.deepEqual(validateProxy('http://ＨＯＳＴ.example:1'), { ok: true, value: 'http://host.example:1' },
+  'a full-width proxy host is normalised to ASCII');
+assert.deepEqual(validateProxy('http://h%41st.com:1'), { ok: true, value: 'http://hast.com:1' },
+  'a percent-encoded proxy host is decoded before aria2 sees it');
+assert.deepEqual(validateProxy('http://user:pw@例え.com:8080'), { ok: true, value: 'http://user:pw@xn--r8jz45g.com:8080' },
+  'userinfo survives the rebuild while the host is normalised');
 // A scheme typed in capitals is the same scheme; rejecting it would fail a user
 // for a cosmetic difference. aria2 compares the prefix byte-wise on its side, so
 // whatever this returns must still name the http scheme in a form aria2 accepts.
@@ -547,4 +588,4 @@ globalThis.chrome.permissions = undefined;
 assert.equal(await browserBound.hasCookiePermission(), false, 'hasCookiePermission() returns false when the API does not exist');
 delete globalThis.chrome;
 
-console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN forms, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected), poll-interval and min-size clamping at every documented boundary, config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, browser-storage/permission wrappers and the i18n key fallback)');
+console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected), poll-interval and min-size clamping at every documented boundary, config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, browser-storage/permission wrappers and the i18n key fallback)');

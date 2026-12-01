@@ -87,7 +87,7 @@
     "message": "Download"
   },
   "popupMoreTasks": {
-    "message": "$1 more task(s) — the popup shows the first 20 of each list.",
+    "message": "$1 more task(s) — the popup shows the 20 most recent of each list.",
     "placeholders": {
       "1": {
         "content": "$1"

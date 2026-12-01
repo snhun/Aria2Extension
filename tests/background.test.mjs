@@ -1,0 +1,327 @@
+/**
+ * Runtime tests for src/background.js — download interception, config caching
+ * and dispatch.
+ *
+ * background.js is a page script: it has no exports, registers listeners at
+ * import time and captures `ext` (via lib/ext.js) when the module is evaluated.
+ * That means the fake browser API must be installed *before* the first import in
+ * the process, and swapping it afterwards has no effect — so every case here runs
+ * in its own child process via `runScenario()`.
+ *
+ * Before this suite the file had no direct coverage at all, even though it owns
+ * the extension's most dangerous logic: it cancels and erases the user's browser
+ * download and hands it to aria2, and its failure paths are what decide whether
+ * the user ends up with the file, two copies of it, or nothing.
+ */
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+/**
+ * Run one background scenario in a fresh process.
+ *
+ * The scenario is defined inline and printed as JSON, so the assertion messages
+ * live here while the browser stubbing lives in the child. A fresh process per
+ * case is not just hygiene: module-level state (`cachedCfg`, `handledIds`) and
+ * the captured `ext` binding both persist for the life of a process, so sharing
+ * one would make the cases order-dependent.
+ */
+function runScenario(body, { storage = {}, cancelThrows = false, pauseThrows = false, rpcThrows = false, addUriThrows = false, storageFailsOn = [], firefox = false } = {}) {
+  const script = `
+import { installBrowserEnv, settle } from ${JSON.stringify(new URL('./helpers/dom.mjs', import.meta.url).href)};
+
+const SCENARIO = process.env.BG_SCENARIO;
+const env = installBrowserEnv({ messages: {} });
+const storage = ${JSON.stringify(storage)};
+const storageFailsOn = ${JSON.stringify(storageFailsOn)};
+const knobs = ${JSON.stringify({ cancelThrows, pauseThrows, rpcThrows, addUriThrows })};
+const firefox = ${JSON.stringify(firefox)};
+let storageReads = 0;
+const calls = [];
+const requests = [];
+const listeners = { determining: [], created: [] };
+
+Object.assign(globalThis.chrome, {
+  storage: {
+    local: {
+      get: async (defaults) => {
+        storageReads++;
+        if (storageFailsOn.includes(storageReads)) throw new Error('transient storage failure');
+        const out = { ...defaults };
+        for (const k of Object.keys(defaults)) if (Object.hasOwn(storage, k)) out[k] = storage[k];
+        return out;
+      },
+      set: async () => {}
+    },
+    onChanged: { addListener() {}, removeListener() {} }
+  },
+  downloads: {
+    pause: async (id) => { calls.push(['pause', id]); if (knobs.pauseThrows) throw new Error('pause failed'); },
+    resume: async (id) => { calls.push(['resume', id]); },
+    cancel: async (id) => { calls.push(['cancel', id]); if (knobs.cancelThrows) throw new Error('cancel failed'); },
+    erase: async (q) => { calls.push(['erase', q.id]); },
+    // Firefox has no onDeterminingFilename; background.js falls back to
+    // downloads.onCreated and pauses the download instead of holding a suggest.
+    onDeterminingFilename: firefox ? undefined : { addListener: (f) => listeners.determining.push(f) },
+    onCreated: { addListener: (f) => listeners.created.push(f) }
+  },
+  contextMenus: { removeAll: async () => {}, create: () => {}, onClicked: { addListener() {} } },
+  runtime: {
+    id: 'test-extension-id', lastError: undefined,
+    getURL: (p) => 'chrome-extension://test/' + p,
+    onMessage: { addListener() {} }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }
+  },
+  notifications: { create: () => 'n1' },
+  // Cookie forwarding is opt-in; permissions.contains reports the grant and
+  // cookies.getAll returns one cookie so the header path is exercised.
+  permissions: { contains: async () => true },
+  cookies: { getAll: async () => [{ name: 'sid', value: 'SECRET' }] }
+});
+
+globalThis.fetch = async (url, init = {}) => {
+  const body = JSON.parse(String(init.body));
+  requests.push({ url: String(url), body });
+  if (knobs.rpcThrows) throw new TypeError('Failed to fetch');
+  if (knobs.addUriThrows && body.method === 'aria2.addUri') {
+    return { ok: false, status: 500, json: async () => { throw new SyntaxError('x'); } };
+  }
+  let result = 'OK';
+  if (body.method === 'aria2.addUri') result = 'gid-added';
+  if (body.method === 'aria2.tellStatus') result = { status: 'active' };
+  return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: body.id, result }) };
+};
+
+await import(${JSON.stringify(new URL('../src/background.js', import.meta.url).href)} + '?bg=' + Math.random());
+await settle();
+
+const item = (id, over = {}) => ({
+  id, url: 'https://example.com/f.bin', finalUrl: 'https://example.com/f.bin',
+  filename: '/dl/f.bin', fileSize: 1e9, state: 'in_progress', ...over
+});
+
+async function fire(id, over = {}) {
+  let suggests = 0;
+  const listener = listeners.determining[0] ?? listeners.created[0];
+  listener(item(id, over), () => { suggests++; });
+  await settle(40);
+  return suggests;
+}
+
+const scenarios = {
+  basic: async () => ({ suggests: await fire(1), calls, requests }),
+  firefoxBasic: async () => ({ suggests: await fire(1), calls, requests }),
+  cancelFails: async () => ({ suggests: await fire(2), calls, requests }),
+  rpcFails: async () => ({ suggests: await fire(3), calls, requests }),
+  addUriFails: async () => ({ suggests: await fire(4), calls, requests }),
+  pauseFailsFirefox: async () => ({ suggests: await fire(5), calls, requests }),
+  smallFile: async () => ({ suggests: await fire(6, { fileSize: 1024 * 1024 }), calls, requests }),
+  unknownSize: async () => ({ suggests: await fire(7, { fileSize: undefined }), calls, requests }),
+  excludedHost: async () => ({ suggests: await fire(8, { url: 'http://127.0.0.1/big.iso', finalUrl: 'http://127.0.0.1/big.iso' }), calls, requests }),
+  dedupe: async () => {
+    const a = await fire(9);
+    const b = await fire(9);
+    return { suggests: [a, b], calls, requests };
+  },
+  storageFailure: async () => {
+    // First read (module init) fails; the download-time read must retry instead
+    // of pinning the defaults.
+    const first = await fire(10, { url: 'https://secret.example.com/big.iso', finalUrl: 'https://secret.example.com/big.iso' });
+    const second = await fire(11, { url: 'https://other.example/big.iso', finalUrl: 'https://other.example/big.iso' });
+    return { suggests: [first, second], calls, requests, storageReads };
+  },
+  interceptDisabled: async () => ({ suggests: await fire(12), calls, requests }),
+  crossOriginReferer: async () => ({
+    suggests: await fire(13, {
+      url: 'https://cdn.example.com/f.bin', finalUrl: 'https://cdn.example.com/f.bin',
+      referrer: 'https://site.example.com/private/page?token=abc'
+    }),
+    calls, requests
+  }),
+  sameOriginReferer: async () => ({
+    suggests: await fire(14, { referrer: 'https://example.com/page?x=1' }),
+    calls, requests
+  }),
+  cookieSameOrigin: async () => ({
+    suggests: await fire(16, { referrer: 'https://example.com/page' }),
+    calls, requests
+  }),
+  cookieCrossOrigin: async () => ({
+    suggests: await fire(17, {
+      url: 'https://files.example.com/f.bin', finalUrl: 'https://files.example.com/f.bin',
+      referrer: 'https://app.example.org/page'
+    }),
+    calls, requests
+  }),
+  downgradeReferer: async () => ({
+    suggests: await fire(15, {
+      url: 'http://example.com/f.bin', finalUrl: 'http://example.com/f.bin',
+      referrer: 'https://example.com/page'
+    }),
+    calls, requests
+  })
+};
+
+const result = await scenarios[SCENARIO]();
+console.log('__RESULT__' + JSON.stringify(result));
+env.teardown();
+`;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    timeout: 30000,
+    env: { ...process.env, BG_SCENARIO: body }
+  });
+  const line = (run.stdout || '').split('\n').find((l) => l.startsWith('__RESULT__'));
+  if (!line) {
+    throw new Error(`scenario ${body} produced no result\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
+  }
+  return JSON.parse(line.slice('__RESULT__'.length));
+}
+
+const addUriOf = (requests) => requests.find((r) => r.body.method === 'aria2.addUri');
+const methods = (requests) => requests.map((r) => r.body.method);
+
+// ------------------------------------------------------- the happy path
+{
+  const r = runScenario('basic', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.suggests, 0, 'an intercepted download never reaches the browser download manager');
+  assert.deepEqual(r.calls, [['cancel', 1], ['erase', 1]],
+    'the browser download is cancelled and its record erased');
+  const add = addUriOf(r.requests);
+  assert.ok(add, 'the download is handed to aria2');
+  assert.deepEqual(add.body.params[0], ['https://example.com/f.bin'], 'the final URL is what aria2 downloads');
+  assert.equal(add.body.params[1].out, 'f.bin', 'the browser filename is preserved as `out`');
+}
+
+// ------------------------------------------- every fallback hands it back
+// A failed cancel is not a reason to leave the user with nothing: the aria2 copy
+// is removed and the browser download survives.
+{
+  const r = runScenario('cancelFails', { cancelThrows: true, storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.suggests, 1, 'when the cancel fails the browser keeps the download');
+  assert.ok(r.requests.some((q) => q.body.method === 'aria2.forceRemove'),
+    'the duplicate aria2 task is removed so the file is not downloaded twice');
+}
+// aria2 being unreachable must not cost the user the download.
+{
+  const r = runScenario('rpcFails', { rpcThrows: true, storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.suggests, 1, 'an unreachable aria2 hands the download back to the browser');
+}
+// An HTTP-level rejection from aria2 is the same situation as a transport error.
+{
+  const r = runScenario('addUriFails', { addUriThrows: true, storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.suggests, 1, 'an aria2 error response hands the download back to the browser');
+}
+// Firefox has no `onDeterminingFilename`, so background.js falls back to
+// downloads.onCreated and pauses the download before dispatching. This is the
+// path where `pause()` is actually called at all.
+{
+  const r = runScenario('firefoxBasic', { firefox: true, storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.deepEqual(r.calls.map(([name]) => name), ['pause', 'cancel', 'erase'],
+    'the Firefox path pauses, then cancels and erases the browser download');
+  assert.ok(addUriOf(r.requests), 'the Firefox path still hands the download to aria2');
+}
+// `pause()` is best-effort: it holds the download still while the RPC is in
+// flight, but `cancel()` is what actually decides ownership. A pause that fails
+// must therefore not abandon the interception — the download is still cancelled
+// and erased, and only one copy of the file ends up on disk.
+{
+  const r = runScenario('pauseFailsFirefox', { firefox: true, pauseThrows: true, storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.deepEqual(r.calls.filter(([name]) => name !== 'pause').map(([name]) => name), ['cancel', 'erase'],
+    'a failed pause still cancels and erases the browser download');
+  assert.ok(addUriOf(r.requests), 'a failed pause still hands the download to aria2');
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.forceRemove'), false,
+    'nothing is rolled back when the cancel succeeded, so no aria2 task is discarded');
+}
+
+// -------------------------------------------------- size and host gates
+{
+  const r = runScenario('smallFile', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.suggests, 1, 'a file below the minimum size is left to the browser');
+  assert.equal(r.requests.length, 0, 'a size-gated download never reaches aria2');
+}
+// An unknown size must intercept: `totalBytes` is what was received, not the file
+// size, so it is not a usable fallback and guessing "small" would silently skip
+// every download whose size the server did not announce.
+{
+  const r = runScenario('unknownSize', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.suggests, 0, 'an unknown file size still intercepts');
+  assert.ok(addUriOf(r.requests), 'the unknown-size download is dispatched');
+}
+{
+  const r = runScenario('excludedHost', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.suggests, 1, 'an excluded host is left to the browser');
+  assert.equal(r.requests.length, 0, 'an excluded host never reaches aria2');
+}
+{
+  const r = runScenario('interceptDisabled', { storage: { interceptEnabled: false, minSizeMB: 10 } });
+  assert.equal(r.suggests, 1, 'with interception disabled every download stays with the browser');
+  assert.equal(r.requests.length, 0, 'interception disabled means no RPC at all');
+}
+// The same download id must only ever be dispatched once: the two browser events
+// for one download must not produce two aria2 tasks.
+{
+  const r = runScenario('dedupe', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.requests.filter((q) => q.body.method === 'aria2.addUri').length, 1,
+    'a repeated event for the same download id is ignored');
+}
+
+// ------------------------------------------------ config-cache robustness
+// A transient storage read failure used to substitute DEFAULT_CONFIG and then
+// *cache* it, which silently re-enabled interception, dropped the excluded
+// domains and repointed at the default endpoint for the life of the worker.
+{
+  const r = runScenario('storageFailure', {
+    storage: { interceptEnabled: false, excludedDomains: 'secret.example.com', rpcUrl: 'http://remote:6800/jsonrpc', minSizeMB: 10 },
+    storageFailsOn: [1]
+  });
+  assert.ok(r.storageReads >= 2, 'the config is re-read after a failed read instead of caching the defaults');
+  assert.equal(r.suggests[0], 1, 'the stored excluded domain still applies after a failed read');
+  assert.equal(r.suggests[1], 1, 'the stored "interception disabled" still applies after a failed read');
+  assert.equal(r.requests.length, 0, 'no request goes to the default endpoint after a failed read');
+}
+
+// ------------------------------------------------------- referer policy
+// A raw Referer header sent to aria2 has no browser policy attached, so passing
+// a third-party host the full page URL would leak the path and query string.
+{
+  const r = runScenario('crossOriginReferer', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  const header = addUriOf(r.requests).body.params[1].header;
+  assert.deepEqual(header, ['Referer: https://site.example.com/'],
+    'a cross-origin referer is reduced to its origin');
+  assert.equal(JSON.stringify(header).includes('token=abc'), false, 'the query string never leaks cross-origin');
+}
+{
+  const r = runScenario('sameOriginReferer', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.deepEqual(addUriOf(r.requests).body.params[1].header, ['Referer: https://example.com/page?x=1'],
+    'a same-origin referer keeps its path so hotlink protection still works');
+}
+// Sending an https referer to an http target leaks it over the wire.
+{
+  const r = runScenario('downgradeReferer', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(addUriOf(r.requests).body.params[1].header, undefined,
+    'no referer is sent when the download downgrades from https to http');
+}
+
+// A `Cookie:` header given to aria2 is static for the whole download: aria2
+// re-sends the same header option on every request in the group, including each
+// redirect hop. Forwarding a host's cookies to a cross-origin download would let
+// a cross-origin redirect carry them to a third party, which no browser would do.
+{
+  const r = runScenario('cookieSameOrigin', { storage: { interceptEnabled: true, minSizeMB: 10, forwardCookies: true } });
+  const header = addUriOf(r.requests).body.params[1].header;
+  assert.ok(header.some((h) => h.startsWith('Cookie: sid=SECRET')),
+    'a same-origin download still forwards the cookies the user opted into');
+}
+{
+  const r = runScenario('cookieCrossOrigin', { storage: { interceptEnabled: true, minSizeMB: 10, forwardCookies: true } });
+  const header = addUriOf(r.requests).body.params[1].header;
+  assert.equal(header.some((h) => h.startsWith('Cookie:')), false,
+    'a cross-origin download never carries this origin\'s cookies');
+  assert.ok(header.some((h) => h.startsWith('Referer:')), 'the referer is still sent (origin-only)');
+}
+
+console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, and cookies are forwarded same-origin only so an aria2 redirect hop cannot leak them cross-origin)');

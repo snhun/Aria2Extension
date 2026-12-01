@@ -358,6 +358,79 @@ expectFailure('a root-absolute HTML reference to a missing asset', (repo) => {
   fs.writeFileSync(file, html.replace(/(src=")(icons\/[^"]+)"/, '$1/missing-dir/icon.png"'), 'utf8');
 }, /HTML references missing assets[\s\S]*missing-dir/);
 
+// 13. Resolving the *file* is not enough: a renamed export leaves every importer
+//     throwing "does not provide an export named ..." the moment the page loads,
+//     while the build stays green because the file still exists. This is the
+//     failure that motivated the binding check, and it kills the background
+//     worker, the popup and the options page at once.
+expectFailure('a module whose export was renamed away from its importer', (repo) => {
+  const file = path.join(repo, 'src', 'lib', 'ext.js');
+  const source = fs.readFileSync(file, 'utf8');
+  assert.match(source, /^export function validateProxy\(/m, 'ext.js still exports validateProxy to rename');
+  fs.writeFileSync(file, source.replace(/^export function validateProxy\(/m, 'function validateProxy('), 'utf8');
+}, /Unresolved module imports[\s\S]*no export named 'validateProxy'/);
+// 14. A default import of a module that has no default export is the same class
+//     of breakage and must be caught too.
+expectFailure('a default import from a module with no default export', (repo) => {
+  const file = path.join(repo, 'src', 'options.js');
+  const source = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, `import rpcDefault from './lib/rpc.js';\n${source}`, 'utf8');
+}, /Unresolved module imports[\s\S]*no default export/);
+// 15. A corrupt icon is refused by Chrome with "Could not load icon" and the
+//     whole extension fails to load, even though the file exists and has a size.
+expectFailure('a manifest icon that is not a real PNG', (repo) => {
+  fs.writeFileSync(path.join(repo, 'src', 'icons', 'icon16.png'), 'A'.repeat(64), 'utf8');
+}, /Icon icons\/icon16\.png is not a PNG/);
+// 16. A PNG of the wrong dimensions is a store-listing mismatch that Chrome
+//     tolerates but the store validator flags, so the declared size must match.
+expectFailure('a manifest icon whose PNG size does not match its declared size', (repo) => {
+  fs.copyFileSync(
+    path.join(repo, 'src', 'icons', 'icon128.png'),
+    path.join(repo, 'src', 'icons', 'icon16.png')
+  );
+}, /Icon icons\/icon16\.png is 128x128, but the manifest declares 16x16/);
+// 17. A manifest path is package-relative. `../../x` happens to resolve on the
+//     build machine, so a bare existsSync() accepted a reference the browser can
+//     never load.
+expectFailure('a manifest reference that escapes the package', (repo) => {
+  const file = path.join(repo, 'src', 'manifest.base.json');
+  const manifest = readJson(file);
+  manifest.icons['16'] = '../../src/icons/icon16.png';
+  writeJson(file, manifest);
+}, /Manifest reference escapes the package/);
+// 18. MV3 only accepts a narrow CSP; 'unsafe-inline' is rejected by Chrome at
+//     load time with "Insecure CSP value".
+expectFailure('a CSP source that MV3 rejects', (repo) => {
+  const file = path.join(repo, 'src', 'manifest.base.json');
+  const manifest = readJson(file);
+  manifest.content_security_policy.extension_pages = "script-src 'self' 'unsafe-inline'; object-src 'none';";
+  writeJson(file, manifest);
+}, /CSP directive script-src contains a source MV3 rejects: 'unsafe-inline'/);
+// 19. A remote script tag is silently blocked by the MV3 CSP and leaves the page
+//     dead, so it must fail the build instead of shipping.
+expectFailure('an HTML page loading a remote script', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('src="popup.js"', 'src="https://cdn.example.com/x.js"'), 'utf8');
+}, /remote reference blocked by the MV3 CSP/);
+// 20. A translator dropping an argument silently loses data for that language,
+//     which the key-set parity check cannot see.
+expectFailure('a locale that drops a placeholder the other language uses', (repo) => {
+  const file = path.join(repo, 'src', '_locales', 'zh_CN', 'messages.json');
+  const messages = readJson(file);
+  assert.ok(messages.popupGlobalStat?.placeholders?.['3'], 'zh_CN still has the third placeholder to drop');
+  delete messages.popupGlobalStat.placeholders['3'];
+  messages.popupGlobalStat.message = messages.popupGlobalStat.message.replace(/\s*\$3/, '');
+  writeJson(file, messages);
+}, /Locale placeholder mismatch[\s\S]*popupGlobalStat/);
+// 21. A manifest that is not MV3 is refused outright by every current browser.
+expectFailure('a manifest that declares Manifest V2', (repo) => {
+  const file = path.join(repo, 'src', 'manifest.base.json');
+  const manifest = readJson(file);
+  manifest.manifest_version = 2;
+  writeJson(file, manifest);
+}, /manifest_version must be 3/);
+
 // ---------------------------------------------------- stray files are skipped
 // A stray note in src/ must not ship, and must not fail the build: the copy step
 // warns instead, which is the difference between noise and a broken release.
@@ -368,4 +441,4 @@ assert.equal(strayBuild.status, 0, 'a stray markdown file in src/ does not fail 
 assert.match(strayBuild.output, /Skipping stray file: notes\.md/, 'the build warns about the stray file it skipped');
 assert.equal(fs.existsSync(path.join(strayRepo, 'dist', 'Aria2-Download-Chromium', 'notes.md')), false, 'the stray file is not packaged');
 
-console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, and root-absolute HTML references both accepted and rejected)');
+console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, root-absolute HTML references both accepted and rejected, renamed/missing export bindings and missing default exports, corrupt and mis-sized PNG icons, manifest references escaping the package, MV3-rejected CSP sources, remote script references, non-MV3 manifests, and cross-locale placeholder parity)');

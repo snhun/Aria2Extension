@@ -24,6 +24,23 @@ function setMsg(text, isErr = false) {
   msgEl.style.color = isErr ? 'var(--danger)' : 'var(--ok)';
 }
 
+/**
+ * Release the optional `cookies` permission.
+ *
+ * `permissions.remove` is best-effort: a browser may refuse (or the API may be
+ * missing entirely), and a failure must never break the page — the setting is
+ * already off, so the worst case is a permission that lingers until the next
+ * attempt.
+ */
+async function revokeCookiePermission() {
+  if (!ext.permissions?.remove) return;
+  try {
+    if (await hasCookiePermission()) {
+      await ext.permissions.remove({ permissions: ['cookies'] });
+    }
+  } catch {}
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   applyI18n();
   msgEl = document.getElementById('msg');
@@ -37,12 +54,24 @@ document.addEventListener('DOMContentLoaded', async () => {
   checks.forEach(k => { els[k].checked = Boolean(cfg[k]); });
 
   const cookieCheck = els.forwardCookies;
+  // Drop a stored `true` that the browser will not honour: the permission was
+  // revoked outside this page. The stored value is left alone so a later Save
+  // does not silently rewrite the user's choice.
   if (cookieCheck.checked && !(await hasCookiePermission())) {
     cookieCheck.checked = false;
+  } else if (!cfg.forwardCookies && (await hasCookiePermission())) {
+    // The permission is granted but forwarding is off — e.g. the user ticked the
+    // box, granted it, then left without saving. Release it on load so the
+    // extension does not keep a sensitive optional permission it never uses.
+    await revokeCookiePermission();
   }
 
   cookieCheck.addEventListener('change', async () => {
     if (!cookieCheck.checked) {
+      // Revoke immediately instead of waiting for a Save that may never come.
+      // Otherwise unticking and closing the tab leaves `cookies` granted while
+      // forwarding stays off, contradicting the documented behaviour.
+      await revokeCookiePermission();
       if (msgEl.textContent === t('optCookiePermDenied')) setMsg('');
       return;
     }
@@ -114,10 +143,8 @@ document.addEventListener('DOMContentLoaded', async () => {
           els.forwardCookies.checked = false;
           cookiePermMissing = true;
         }
-      } else if (ext.permissions?.remove && (await hasCookiePermission())) {
-        try {
-          await ext.permissions.remove({ permissions: ['cookies'] });
-        } catch {}
+      } else {
+        await revokeCookiePermission();
       }
 
       next.minSizeMB = clampMinSizeMB(next.minSizeMB);

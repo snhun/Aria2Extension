@@ -43,6 +43,14 @@ const squash = (s) => s
   .replace(/\s+/g, '');
 assert.equal(squash(copyBody), squash(realBody),
   'tests/popup.test.mjs:fileEntryName() has drifted from src/popup.js — update the copy');
+// fileEntryName() now delegates the authority stripping to uriPathPart(), so that
+// helper needs the same guard: a drift there would silently reintroduce the
+// host-as-filename bug the copy in popup.test.mjs is meant to catch.
+assert.equal(
+  squash(functionBody(testSrc, 'uriPathPart')),
+  squash(functionBody(popupSrc, 'uriPathPart')),
+  'tests/popup.test.mjs:uriPathPart() has drifted from src/popup.js — update the copy'
+);
 
 // The security property the copy exists to protect: decoding happens BEFORE the
 // basename reduction, and the reduced value is what gets returned.
@@ -50,4 +58,4 @@ assert.match(realBody, /decodeURIComponent\(/, 'fileEntryName() must still decod
 assert.match(realBody, /extractFilename\(decoded\)/,
   'fileEntryName() must reduce the *decoded* value, otherwise %2f escapes the basename');
 
-console.log('ALL TESTS PASSED: popup-source (fileEntryName() copy matches src/popup.js byte-for-byte modulo whitespace, and still reduces the decoded value)');
+console.log('ALL TESTS PASSED: popup-source (fileEntryName() and uriPathPart() copies match src/popup.js byte-for-byte modulo whitespace, and still reduce the decoded value)');

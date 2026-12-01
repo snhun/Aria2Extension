@@ -190,8 +190,15 @@ export class Aria2RPC {
     const calls = [
       { methodName: 'aria2.getGlobalStat', params: this._withToken([]) },
       { methodName: 'aria2.tellActive', params: this._withToken([TASK_KEYS]) },
-      { methodName: 'aria2.tellWaiting', params: this._withToken([0, waitingLimit, TASK_KEYS]) },
-      // Negative offset = "the newest N"; aria2 stores results oldest-first.
+      // Negative offset = "the last N", newest first. This matters for the
+      // waiting list too, not just the stopped one: a *positive* offset counts
+      // from the front of the queue (the manual: `tellWaiting(0, 1)` returns the
+      // first entry, i.e. the next one to run). With 30 items queued, `0..20`
+      // would show the twenty oldest and the download the user just added would
+      // never appear in the popup at all — only the "N more" footer would move.
+      { methodName: 'aria2.tellWaiting', params: this._withToken([-1, waitingLimit, TASK_KEYS]) },
+      // aria2 stores results oldest-first; a negative offset returns the newest
+      // N in newest-first order.
       { methodName: 'aria2.tellStopped', params: this._withToken([-1, stoppedLimit, TASK_KEYS]) }
     ];
     const results = await this.call('system.multicall', [calls], signal);

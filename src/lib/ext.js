@@ -77,6 +77,34 @@ export function isSupportedDownloadUrl(url) {
 }
 
 /**
+ * Apply the final normalisations to one already-host-shaped rule: strip wildcard
+ * and dot decoration, then IDNA-encode anything non-ASCII.
+ *
+ * Kept separate so a comma/semicolon-separated paste can be re-processed after
+ * the split without re-running the whole URL/port machinery.
+ */
+function normalizeRule(raw) {
+  let s = String(raw ?? '').toLowerCase()
+    .replace(LEADING_WILDCARD_RE, '')
+    .replace(TRAILING_DOTS_RE, '')
+    .replace(LEADING_DOTS_RE, '')
+    // A wildcard in the middle ("a.*.com") leaves an empty label once it is
+    // removed; collapse the empty labels so the rule is still a valid hostname.
+    .replace(/\*/g, '')
+    .replace(/\.{2,}/g, '.');
+  if (!s || /\s/.test(s)) return '';
+  if (NON_ASCII_RE.test(s)) {
+    try {
+      s = new URL(`http://${s}`).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  }
+  s = s.replace(TRAILING_DOTS_RE, '').replace(LEADING_DOTS_RE, '');
+  return s;
+}
+
+/**
  * Parse the "excluded domains" textarea into a Set of bare lowercase hostnames.
  * Accepts bare hosts, wildcards (`*.example.com`), host:port pairs, bracketed
  * IPv6 literals and full URLs; `#` and `//` start a comment.
@@ -120,24 +148,24 @@ export function parseExcludedDomains(text = '') {
       }
     }
     s = s.replace(LEADING_WILDCARD_RE, '').replace(TRAILING_DOTS_RE, '').replace(LEADING_DOTS_RE, '');
-    if (!s || /\s/.test(s)) continue;
-    // Browsers report an internationalised host in punycode ("xn--r8jz45g.com"),
-    // so a rule typed as "例え.com" would never match anything. The URL parser
-    // applies IDNA for us; ASCII rules keep the plain path above.
-    if (NON_ASCII_RE.test(s)) {
-      try {
-        s = new URL(`http://${s}`).hostname.toLowerCase();
-      } catch {
-        continue;
+    // A pasted list ("a.com,b.com" / "a.com;b.com") would otherwise become one
+    // rule that matches nothing. Split it and re-run each part.
+    if (/[,;]/.test(s)) {
+      for (const part of s.split(/[,;]+/)) {
+        const rule = normalizeRule(part.trim());
+        if (rule) set.add(rule);
       }
+      continue;
     }
-    // IDNA normalisation runs *after* the dot stripping above, and the URL
-    // parser keeps empty labels: "例え.com..\|" (the backslash ends the host)
-    // comes back as "xn--r8jz45g.com..", one trailing dot too many for the
-    // lookup side, which isHostExcluded() normalises but the rule was not.
-    // Normalise both sides the same way.
-    s = s.replace(TRAILING_DOTS_RE, '').replace(LEADING_DOTS_RE, '');
-    if (s) set.add(s);
+    if (!s || /\s/.test(s)) continue;
+    // Everything below is shared with the comma/semicolon split above: strip any
+    // remaining wildcard decoration, then IDNA-encode. A wildcard that is not the
+    // leading `*.` form ("*example.com", "example.com*", "a.*.com") can never
+    // match a hostname, because isHostExcluded() compares bare labels — silently
+    // keeping it means the user believes the host is excluded while nothing ever
+    // is.
+    const rule = normalizeRule(s);
+    if (rule) set.add(rule);
   }
   return set;
 }
@@ -189,12 +217,24 @@ export function validateProxy(raw) {
   if (!parsed || (parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
     return { ok: false, value: normalized, errorKey: 'errInvalidProxy' };
   }
-  // aria2 matches the scheme with a byte-wise, case-sensitive prefix test
-  // (`util::startsWith(optarg, "http://")`), so "HTTP://host" would be stored
-  // verbatim and then read back as host "HTTP" — validation passes, every
-  // request fails. Lower-case just the scheme; the host is already lower-cased
-  // by the URL parser and userinfo/path must keep their case.
-  return { ok: true, value: normalized.replace(/^([A-Za-z]+):\/\//, (m, scheme) => `${scheme.toLowerCase()}://`) };
+  // Rebuild the value from the parsed URL instead of passing the raw string
+  // through. aria2 copies the proxy host byte-for-byte into `USR_HOST` and hands
+  // it straight to getaddrinfo — no IDNA, no case folding, no percent-decoding.
+  // So `http://例え.com:8080`, `http://ＨＯＳＴ.example:1` and `http://h%41st.com:1`
+  // all *validate* (the URL parser resolves them) yet aria2 cannot resolve them,
+  // the task fails, and the browser copy has already been cancelled and erased:
+  // the download is simply lost. `parsed.host` is already IDNA-encoded, lower-
+  // cased and port-bearing, which is exactly what aria2 needs.
+  //
+  // The scheme must be lower-cased because aria2 matches it with a byte-wise,
+  // case-sensitive prefix test (`util::startsWith(optarg, "http://")`), so
+  // "HTTP://host" would be stored verbatim and then read back as host "HTTP".
+  // Userinfo and path keep their case.
+  const scheme = normalized.includes('://') ? normalized.slice(0, normalized.indexOf('://')).toLowerCase() : '';
+  const userinfo = parsed.username || parsed.password
+    ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
+    : '';
+  return { ok: true, value: `${scheme ? `${scheme}://` : ''}${userinfo}${parsed.host}` };
 }
 
 export function getSafeProxy(raw) {
@@ -287,13 +327,25 @@ export async function hasCookiePermission() {
   }
 }
 
+/**
+ * Read the config, substituting the defaults when storage is unavailable.
+ *
+ * Safe for a caller that uses the value for one operation. A caller that *caches*
+ * the result must use `readConfig()` instead: caching a substituted default would
+ * pin it, silently re-enabling interception, dropping the user's excluded domains
+ * and repointing at the default RPC endpoint for the life of the worker.
+ */
 export async function getConfig() {
   try {
-    const data = await ext.storage.local.get(DEFAULT_CONFIG);
-    return normalizeConfig(data);
+    return await readConfig();
   } catch {
     return { ...DEFAULT_CONFIG };
   }
+}
+
+/** Read and normalise the config, propagating a storage failure to the caller. */
+export async function readConfig() {
+  return normalizeConfig(await ext.storage.local.get(DEFAULT_CONFIG));
 }
 
 export async function saveConfig(partial) {

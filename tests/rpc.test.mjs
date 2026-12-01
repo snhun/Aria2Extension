@@ -125,7 +125,11 @@ assert.deepEqual(batch.map((call) => call.methodName), ['aria2.getGlobalStat', '
 assert.deepEqual(batch[0].params, [], 'getGlobalStat takes no parameters and gets no token without a secret');
 assert.equal(batch[1].params.length, 1, 'tellActive is called with a single argument: the key list');
 assert.equal(Array.isArray(batch[1].params[0]), true, 'the key list is an array, which is what aria2 expects');
-assert.deepEqual(batch[2].params.slice(0, 2), [0, 20], 'tellWaiting starts at offset 0 with the default page size');
+// A *positive* offset counts from the front of the queue (the manual:
+// `tellWaiting(0, 1)` returns the first entry — the one that runs next), so a
+// poll of the oldest 20 would never show a newly queued download. The waiting
+// list must be windowed from the back, exactly like the stopped list.
+assert.deepEqual(batch[2].params.slice(0, 2), [-1, 20], 'tellWaiting uses offset -1 so the newest queued tasks are shown');
 assert.deepEqual(batch[3].params.slice(0, 2), [-1, 20], 'tellStopped uses offset -1, i.e. the newest N records');
 // Every list request must ask for the same field set: the popup renders one card
 // per row from a single shared shape, so a field missing from one of the three
@@ -140,7 +144,7 @@ installFetch(() => resultResponse([[], [], [], []]));
 await new Aria2RPC(RPC_URL, 's3cret').fetchDashboard();
 const secureBatch = batchOf(captured[0]);
 assert.deepEqual(secureBatch.map((call) => call.params[0]), ['token:s3cret', 'token:s3cret', 'token:s3cret', 'token:s3cret'], 'every merged call carries the token');
-assert.deepEqual(secureBatch[2].params.slice(1, 3), [0, 20], 'the token is prepended, it does not replace the waiting offset');
+assert.deepEqual(secureBatch[2].params.slice(1, 3), [-1, 20], 'the token is prepended, it does not replace the waiting offset');
 
 // ------------------------------------------------------------- result shaping
 // aria2 answers a multicall with one `[result]` array per call. Anything missing
@@ -346,12 +350,12 @@ async function dashboardParams(maxWaiting, maxStopped) {
   const calls = batchOf(captured[0]);
   return { waiting: calls[2].params.slice(0, 2), stopped: calls[3].params.slice(0, 2) };
 }
-assert.deepEqual(await dashboardParams(5, 3), { waiting: [0, 5], stopped: [-1, 3] }, 'explicit page sizes are passed through');
-assert.deepEqual(await dashboardParams(0, 5), { waiting: [0, 20], stopped: [-1, 5] }, 'a zero waiting limit falls back to the default, not to 0');
-assert.deepEqual(await dashboardParams(5000, 5000), { waiting: [0, 1000], stopped: [-1, 1000] }, 'a huge page size is clamped to 1000');
-assert.deepEqual(await dashboardParams(-5, -5), { waiting: [0, 20], stopped: [-1, 20] }, 'a negative page size falls back to the default');
-assert.deepEqual(await dashboardParams('7', '9'), { waiting: [0, 7], stopped: [-1, 9] }, 'numeric strings are accepted (values may come from storage)');
-assert.deepEqual(await dashboardParams('abc', undefined), { waiting: [0, 20], stopped: [-1, 20] }, 'an unparsable page size falls back to the default');
+assert.deepEqual(await dashboardParams(5, 3), { waiting: [-1, 5], stopped: [-1, 3] }, 'explicit page sizes are passed through');
+assert.deepEqual(await dashboardParams(0, 5), { waiting: [-1, 20], stopped: [-1, 5] }, 'a zero waiting limit falls back to the default, not to 0');
+assert.deepEqual(await dashboardParams(5000, 5000), { waiting: [-1, 1000], stopped: [-1, 1000] }, 'a huge page size is clamped to 1000');
+assert.deepEqual(await dashboardParams(-5, -5), { waiting: [-1, 20], stopped: [-1, 20] }, 'a negative page size falls back to the default');
+assert.deepEqual(await dashboardParams('7', '9'), { waiting: [-1, 7], stopped: [-1, 9] }, 'numeric strings are accepted (values may come from storage)');
+assert.deepEqual(await dashboardParams('abc', undefined), { waiting: [-1, 20], stopped: [-1, 20] }, 'an unparsable page size falls back to the default');
 
 // ------------------------------------------------------------- bulk operations
 // Removing stopped records is one multicall: the popup's "clear all" must not

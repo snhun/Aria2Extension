@@ -16,11 +16,27 @@ import { extractFilename } from '../src/lib/ext.js';
 
 const text = (value) => (typeof value === 'string' ? value : '');
 
+// --- verbatim copy of src/popup.js:uriPathPart() ---------------------------
+function uriPathPart(uri) {
+  const withoutQuery = uri.split(/[?#]/)[0];
+  const schemeMatch = /^[a-z][a-z0-9+.-]*:\/\//i.exec(withoutQuery);
+  if (!schemeMatch) return withoutQuery;
+  const afterScheme = withoutQuery.slice(schemeMatch[0].length);
+  const slash = afterScheme.indexOf('/');
+  return slash === -1 ? '' : afterScheme.slice(slash);
+}
+// --------------------------------------------------------------------------
+
 // --- verbatim copy of src/popup.js:fileEntryName() -------------------------
 function fileEntryName(file) {
+  const rawPath = text(file?.path);
+  if (rawPath && !/[\\/]$/.test(rawPath)) {
+    const fromPath = extractFilename(rawPath);
+    if (fromPath && !fromPath.endsWith(':')) return fromPath;
+  }
   const uriName = text(file?.uris?.[0]?.uri);
   if (uriName) {
-    const base = extractFilename(uriName.split(/[?#]/)[0]);
+    const base = extractFilename(uriPathPart(uriName));
     if (base && !base.endsWith(':')) {
       let decoded = base;
       try {
@@ -30,9 +46,7 @@ function fileEntryName(file) {
       if (safe) return safe;
     }
   }
-  const rawPath = text(file?.path);
-  if (!rawPath || /[\\/]$/.test(rawPath)) return '';
-  return extractFilename(rawPath);
+  return '';
 }
 // --------------------------------------------------------------------------
 
@@ -60,6 +74,30 @@ for (const uri of traversalUris) {
   assert.equal(isSafeOut(out), true, `fileEntryName() must not return a path for ${uri} (got ${JSON.stringify(out)})`);
 }
 
+// A URI with no path segment has no file name. Taking the basename of the whole
+// URI returned the *host* ("http://mirror/" -> "mirror"), which then became both
+// the displayed task title and the `out` value on retry — renaming the download
+// to the server's hostname.
+for (const uri of [
+  'http://mirror/',
+  'http://mirror',
+  'https://mirror:8080/',
+  'http://mirror/?a=1',
+  'ftp://mirror/',
+  'http://127.0.0.1/',
+  'http://mirror//'
+]) {
+  const name = fileEntryName({ uris: [{ uri }], path: '/downloads/' });
+  assert.equal(name, '', `a root-path URI must yield no name rather than its host (${uri} gave ${JSON.stringify(name)})`);
+}
+// ...but a real path segment still wins, and the authority is never consulted.
+assert.equal(fileEntryName({ uris: [{ uri: 'http://mirror/a.bin' }], path: '/dl/' }), 'a.bin',
+  'a URI with a real path segment still yields that segment');
+assert.equal(fileEntryName({ uris: [{ uri: 'http://mirror/dir/a.bin' }], path: '/dl/' }), 'a.bin',
+  'the basename comes from the path, not the authority');
+assert.equal(fileEntryName({ uris: [{ uri: 'http://user:pw@mirror/a.bin' }], path: '/dl/' }), 'a.bin',
+  'userinfo in the authority is never mistaken for a name');
+
 // A directory-only path must never become the name: that was the original bug
 // where a task with an unresolved name was re-queued with out="downloads".
 assert.equal(fileEntryName({ uris: [], path: '/downloads/' }), '', 'a directory-only path yields no name');
@@ -72,20 +110,48 @@ assert.equal(fileEntryName({ uris: [{ uri: 'magnet:?xt=urn:btih:abc' }], path: '
 assert.equal(fileEntryName({ uris: [{ uri: 'http://h/movie.mkv' }], path: '/dl/movie.mkv' }), 'movie.mkv',
   'a plain filename is returned as-is');
 assert.equal(fileEntryName({ uris: [{ uri: 'http://h/My%20File.zip' }], path: '/dl/My File.zip' }), 'My File.zip',
-  'a percent-encoded space decodes to a real space');
-assert.equal(fileEntryName({ uris: [{ uri: 'http://h/%E7%A4%BA%E4%BE%8B.iso' }], path: '/dl/x.iso' }), '示例.iso',
-  'a percent-encoded UTF-8 name decodes correctly');
+  'the real file name with a space survives unchanged');
+assert.equal(fileEntryName({ uris: [{ uri: 'http://h/My%20File.zip' }], path: '/dl/' }), 'My File.zip',
+  'a percent-encoded space decodes to a real space when taken from the URI');
+// The path is authoritative, so a percent-encoded URI only decides the name when
+// there is no usable path — otherwise the decoded form is what it would have been.
+assert.equal(fileEntryName({ uris: [{ uri: 'http://h/%E7%A4%BA%E4%BE%8B.iso' }], path: '/dl/' }), '示例.iso',
+  'a percent-encoded UTF-8 URI basename decodes correctly when the path is only a directory');
 assert.equal(fileEntryName({ uris: [{ uri: 'http://h/file.zip?a=1&b=2#frag' }], path: '/dl/file.zip' }), 'file.zip',
   'a query string and fragment are stripped before the basename');
 assert.equal(fileEntryName({ uris: [], path: 'C:\\dl\\file.bin' }), 'file.bin',
   'a Windows path yields its final segment');
 assert.equal(fileEntryName({ uris: [{ uri: 'http://h/a.bin' }], path: '/dl/a.bin' }), 'a.bin',
-  'the URI is preferred over the path');
+  'a matching path and URI basename agree');
+
+// The path is the name aria2 actually wrote, and the URI is only the *request*
+// URL. A server answering `download.php?id=7` with `Content-Disposition:
+// report.pdf` puts "report.pdf" in `path` and "download.php" in `uris[0].uri`.
+// Preferring the URI titled the card with a URL slug and, far worse, re-queued
+// Retry with out="download.php", which restarts the download from zero under a
+// second name and orphans the partial file.
+assert.equal(
+  fileEntryName({ uris: [{ uri: 'http://h/download.php?id=7' }], path: '/dl/report.pdf' }),
+  'report.pdf',
+  'the on-disk path wins over the request URI basename'
+);
+assert.equal(
+  fileEntryName({ uris: [{ uri: 'http://h/getfile?token=abc' }], path: '/dl/Movie.mkv' }),
+  'Movie.mkv',
+  'a query-only URI basename never overrides the real file name'
+);
+// ...but when the path is still only the download directory, the URI is the
+// best available name and is used as the fallback.
+assert.equal(
+  fileEntryName({ uris: [{ uri: 'http://h/movie.mkv' }], path: '/dl/' }),
+  'movie.mkv',
+  'a directory-only path falls back to the URI basename'
+);
 
 // Malformed input degrades to '' rather than throwing.
 assert.equal(fileEntryName({}), '', 'an empty file entry yields no name');
 assert.equal(fileEntryName(null), '', 'a null file entry yields no name');
-assert.equal(fileEntryName({ uris: [{ uri: 'http://h/%ZZ.bin' }], path: '/dl/x.bin' }), '%ZZ.bin',
-  'an undecodable escape falls back to the raw basename');
+assert.equal(fileEntryName({ uris: [{ uri: 'http://h/%ZZ.bin' }], path: '/dl/' }), '%ZZ.bin',
+  'an undecodable escape falls back to the raw URI basename');
 
-console.log('ALL TESTS PASSED: popup (aria2 `out` derivation — traversal and dot-segment URIs reduced to a bare final segment, directory-only and magnet paths yield no name, percent-encoded/UTF-8/query/Windows names preserved, malformed input degrades to empty)');
+console.log('ALL TESTS PASSED: popup (aria2 `out` derivation — traversal and dot-segment URIs reduced to a bare final segment, directory-only, magnet and root-path URIs yield no name instead of the host, percent-encoded/UTF-8/query/Windows names preserved, malformed input degrades to empty)');
