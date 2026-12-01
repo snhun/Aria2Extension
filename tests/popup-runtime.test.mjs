@@ -244,6 +244,64 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// ------------------------------------- file detail is fetched for plain downloads
+// The dashboard poll no longer asks for `files`, so a real aria2 response has no
+// `files` key at all. Every stub that returns one is therefore testing a shape
+// the extension never sees — which is exactly how a regression slipped through
+// where every plain HTTP/FTP card was titled with its raw gid.
+{
+  // Emulate aria2's key projection: only the requested keys come back.
+  const project = (t, keys) => {
+    const out = {};
+    for (const k of keys ?? []) if (t[k] !== undefined) out[k] = t[k];
+    return out;
+  };
+  const full = {
+    gid: 'g1', status: 'active', totalLength: '1000', completedLength: '500', downloadSpeed: '1024',
+    files: [{ path: '/dl/report.pdf', uris: [{ uri: 'http://host/report.pdf' }] }]
+  };
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method !== 'system.multicall') return 'OK';
+      const calls = body.params[0];
+      if (isDetailRequest(body)) return detailResponse(body, { g1: full.files });
+      const out = [];
+      for (const call of calls) {
+        const p = call.params;
+        if (call.methodName === 'aria2.getGlobalStat') {
+          out.push([{ numActive: '1', numWaiting: '0', numStopped: '0', downloadSpeed: '1024', uploadSpeed: '0' }]);
+        } else if (call.methodName === 'aria2.tellActive') {
+          out.push([[project(full, p[0])]]);
+        } else {
+          out.push([[]]);
+        }
+      }
+      return out;
+    }
+  });
+  assert.equal(env.requests.some((r) => isDetailRequest(r.body)), true,
+    'a plain download whose name is not in the poll triggers one detail request');
+  assert.equal(readCard(cardFor(env.dom.list, 'g1')).name, 'report.pdf',
+    'the card is titled from the fetched file detail, not the gid');
+  env.close();
+}
+
+// A torrent is named by `bittorrent.info.name`, which the poll does carry, so it
+// must not cost a detail request.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method !== 'system.multicall') return 'OK';
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      return dashboard({ active: [task('t1', { bittorrent: { info: { name: 'Show.S01' } } })] });
+    }
+  });
+  assert.equal(env.requests.some((r) => isDetailRequest(r.body)), false,
+    'a torrent already has its name from the poll and needs no detail request');
+  assert.equal(readCard(cardFor(env.dom.list, 't1')).name, 'Show.S01', 'the torrent name is used directly');
+  env.close();
+}
+
 // ------------------------------------------------------------ busy bookkeeping
 // While an action is in flight its card must not accept a second click, and a
 // card that is rebuilt by a poll in the meantime must come back disabled.
@@ -514,6 +572,82 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// ------------------------------------------------------- seeding vs stalled
+// aria2 keeps a finished torrent at `status: "active"` while it seeds, so without
+// `uploadSpeed` a seeding task was indistinguishable from a stalled download and
+// rendered as "Downloading · 100% · ↓ 0 B/s".
+{
+  const seeding = {
+    gid: 'seed', status: 'active', totalLength: '4800000', completedLength: '4800000',
+    downloadSpeed: '0', uploadSpeed: '894566', bittorrent: { info: { name: 'Show.S01' } }
+  };
+  const stalled = {
+    gid: 'stall', status: 'active', totalLength: '9000000', completedLength: '1200000',
+    downloadSpeed: '0', uploadSpeed: '0'
+  };
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') return dashboard({ active: [seeding, stalled] });
+      return 'OK';
+    }
+  });
+  const seedCard = readCard(cardFor(env.dom.list, 'seed'));
+  assert.equal(seedCard.badge, 'statusSeeding', 'a completed torrent that is uploading is labelled as seeding');
+  assert.equal(seedCard.badgeClass, 'badge seeding', 'and gets its own style');
+  assert.equal(seedCard.speed, '↑ 873.6 KB/s', 'the upload rate is shown, not a misleading zero download rate');
+
+  const stalledCard = readCard(cardFor(env.dom.list, 'stall'));
+  assert.equal(stalledCard.badge, 'statusActive', 'an incomplete task is still "Downloading"');
+  assert.equal(stalledCard.speed, '↓ 0 B/s', 'a stalled download shows its real (zero) speed');
+  env.close();
+}
+
+// An unrecognised status must render a translated label, not aria2's raw token,
+// and must not remove the pause/resume control.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') return dashboard({ active: [task('weird', { status: 'metalink-something' })] });
+      return 'OK';
+    }
+  });
+  const card = readCard(cardFor(env.dom.list, 'weird'));
+  assert.equal(card.badge, 'statusUnknown', 'an unknown status renders a translated fallback');
+  env.close();
+}
+
+// ---------------------------------------------------------- multi-link paste
+// Pasting a list of links used to report "unsupported link protocol" because the
+// whole text was validated as one URL.
+{
+  const env = await loadPopup({ rpcHandler: (body) => dashboard({}) });
+  env.requests.length = 0;
+  env.dom.uriInput.value = 'https://a.example/1.bin\nhttps://a.example/2.bin';
+  env.dom.addBtn.click();
+  await tick(10);
+  const add = env.requests.find((r) => r.body.method === 'aria2.addUri');
+  assert.ok(add, 'a pasted list of links is queued instead of rejected');
+  assert.deepEqual(add.body.params[0], ['https://a.example/1.bin', 'https://a.example/2.bin'],
+    'every supported link in the paste is queued');
+  assert.equal(env.dom.uriInput.value, '', 'the input is cleared after the batch add');
+  env.close();
+}
+
+// A paste with nothing usable still reports the protocol error.
+{
+  const env = await loadPopup({ rpcHandler: (body) => dashboard({}) });
+  env.requests.length = 0;
+  env.dom.uriInput.value = 'javascript:alert(1)\nabout:blank';
+  env.dom.addBtn.click();
+  await tick(10);
+  assert.equal(env.requests.filter((r) => r.body.method === 'aria2.addUri').length, 0,
+    'a paste of only unsupported schemes never reaches aria2');
+  assert.equal(env.dom.toast.className, 'err', 'and it is reported as an error');
+  env.close();
+}
+
 // ------------------------------------------------------------- footer count
 {
   const env = await loadPopup({
@@ -662,4 +796,4 @@ async function tick(ms = 5) {
   env.close();
 }
 
-console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, active/waiting/stopped ordering, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, and malformed RPC payload tolerance)');
+console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling, unknown-status fallback, multi-link paste, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, and malformed RPC payload tolerance)');

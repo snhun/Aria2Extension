@@ -39,6 +39,9 @@ const NOTIFY_DEDUPE_MS = 8000;
 // edit into a multi-second wait while the popup sits on sendMessage().
 const RESUME_POLL_MS = 150;
 const RESUME_BUDGET_MS = 1200;
+// The repair (unpause) gets at least this long even when the polling loop has
+// consumed the whole budget: it is the operation that actually fixes the task.
+const REPAIR_MIN_MS = 400;
 let lastNotify = { key: '', at: 0 };
 
 function markHandled(id) {
@@ -271,6 +274,11 @@ async function dispatchToAria2(url, { filename = '', referer = '', incognito = f
   if (!isSupportedDownloadUrl(cleanUrl)) throw new Error(t('errUnsupportedUrl'));
 
   const cfg = await ensureConfig();
+  // An unknown config means the endpoint, the secret and the proxy are all
+  // guesses. Sending the user's link to the factory endpoint (with their cookies
+  // and without their token) is worse than refusing: report it so the popup or
+  // notification can say so.
+  if (!configKnown) throw new Error(t('errConfigUnavailable'));
   const rpc = getRpcClient(cfg);
   const options = {};
   if (filename) options.out = filename;
@@ -304,9 +312,13 @@ async function ensureResumed(client, gid, deadline = Date.now() + RESUME_BUDGET_
   // may burn the full RPC timeout (3.5s), so an unresponsive aria2 turned a
   // 1.2s budget into ~7s while the popup sat on sendMessage() with the card
   // disabled. The signal is what actually bounds each request.
+  const remaining = () => Math.max(0, deadline - Date.now());
+  // One controller for the whole helper. It is NOT the handler's controller: that
+  // one is aborted by the handler-level timer the moment the budget expires, and
+  // reusing it would make every request here fail instantly — including the
+  // status read whose "paused" observation is the whole point of this helper.
   const controller = new AbortController();
   const signal = controller.signal;
-  const remaining = () => Math.max(0, deadline - Date.now());
   // Whether the last thing we actually saw was "paused". This is what decides
   // the unpause: exiting the loop is not evidence of anything on its own.
   let sawPaused = false;
@@ -335,31 +347,42 @@ async function ensureResumed(client, gid, deadline = Date.now() + RESUME_BUDGET_
     // nothing, and guessing would either revive a task the user paused on
     // purpose or report success we never confirmed.
     if (!sawPaused) return false;
-    // The unpause is the actual repair, so it gets its own (bounded) window
-    // rather than inheriting an already-exhausted budget — otherwise the polling
-    // loop would consume the whole budget and the repair could never run.
+    // The unpause is the actual repair, so it gets its own bounded window rather
+    // than inheriting an already-exhausted budget — otherwise the polling loop
+    // would consume the whole budget and the repair could never run. It cannot
+    // reuse `signal`: the `finally` below aborts that as soon as this function
+    // returns, and the popup's handler-level timer may have fired already. A
+    // dedicated timeout is what actually bounds a hung `unpause` (measured ~4.7s
+    // against a 1.2s budget before this).
+    const repairTimeout = Math.max(REPAIR_MIN_MS, Math.min(RESUME_BUDGET_MS, remaining()));
+    const repair = new AbortController();
+    const repairTimer = setTimeout(() => repair.abort(), repairTimeout);
     try {
-      await client.unpause(gid);
+      await client.unpause(gid, repair.signal);
       return true;
     } catch {
       // Refused because it left the paused state in the meantime: that is the
       // restart we were waiting for, not a failure. An unreadable status is not
       // evidence either way, so it stays "not confirmed".
-      const live = await client.getStatus(gid).catch(() => null);
+      const live = await client.getStatus(gid, repair.signal).catch(() => null);
       const status = typeof live?.status === 'string' ? live.status : '';
       return status !== '' && status !== 'paused';
+    } finally {
+      clearTimeout(repairTimer);
     }
   } finally {
     controller.abort();
   }
 }
 
-async function handleApplyTaskProxy({ gid, proxy, needReconnect }) {
+async function handleApplyTaskProxy({ gid, proxy }) {
   if (typeof gid !== 'string' || !gid) throw new Error(t('errBadRpcResponse'));
   const check = validateProxy(proxy);
   if (!check.ok) throw new Error(t(check.errorKey));
 
   const cfg = await ensureConfig();
+  // Same rule as dispatchToAria2: never mutate a task through a guessed endpoint.
+  if (!configKnown) throw new Error(t('errConfigUnavailable'));
   const rpc = getRpcClient(cfg);
 
   // Decide from the *live* status, not from the popup's snapshot: the popup's
@@ -382,12 +405,19 @@ async function handleApplyTaskProxy({ gid, proxy, needReconnect }) {
   const timer = setTimeout(() => controller.abort(), RESUME_BUDGET_MS);
   try {
     const before = await rpc.getStatus(gid, signal).catch(() => null);
-    // An unreadable status is not evidence that the task is running: fall back to
-    // what the popup saw, and let ensureResumed() report honestly.
-    const wasActive = before ? before.status === 'active' : Boolean(needReconnect);
+    // An unreadable status is NOT evidence that the task is running. Using the
+    // popup's stale `needReconnect` as a fallback made a single failed read
+    // authoritative: ensureResumed() then saw "paused" and unpaused a task the
+    // user had deliberately paused, while reporting success. When we cannot read
+    // the status we still apply the option, but never take the resume path.
+    const wasActive = before ? before.status === 'active' : false;
 
-    await rpc.changeOption(gid, { 'all-proxy': check.value });
+    await rpc.changeOption(gid, { 'all-proxy': check.value }, signal);
 
+    // The popup sends `needReconnect`, but it is deliberately ignored: it is a
+    // snapshot from the last poll, and treating it as evidence is what caused a
+    // deliberately paused task to be revived. Only a live "active" read justifies
+    // the resume dance.
     const resumed = wasActive ? await ensureResumed(rpc, gid, deadline) : true;
     return { proxy: check.value, resumed };
   } finally {

@@ -28,6 +28,7 @@ import {
   getSafeProxy,
   clampPollInterval,
   clampMinSizeMB,
+  isValidMinSize,
   normalizeConfig,
   applyStorageChanges,
   sanitizeHeaderValue,
@@ -415,8 +416,20 @@ assert.equal(clampMinSizeMB(NaN), DEFAULT_CONFIG.minSizeMB, 'NaN falls back to t
 assert.equal(clampMinSizeMB(Infinity), DEFAULT_CONFIG.minSizeMB, 'an infinite size falls back to the default');
 assert.equal(clampMinSizeMB(0), 0, '0 means "intercept everything" and must not be coerced to the default');
 assert.equal(clampMinSizeMB('0'), 0, 'a "0" typed into the number input also means "intercept everything"');
-assert.equal(clampMinSizeMB(-1), 0, 'a negative size is clamped to 0, not left to compare as negative');
-assert.equal(clampMinSizeMB(-1e9), 0, 'a hugely negative size is clamped to 0');
+// A negative size must NOT become 0. "0" means "intercept everything", so
+// coercing -5 to 0 would hijack every download for a user who meant the
+// opposite. It falls back to the default instead, and the options page refuses
+// to save it (isValidMinSize) rather than silently rewriting the field.
+assert.equal(clampMinSizeMB(-1), DEFAULT_CONFIG.minSizeMB, 'a negative size falls back to the default, not to "intercept all"');
+assert.equal(clampMinSizeMB(-1e9), DEFAULT_CONFIG.minSizeMB, 'a hugely negative size falls back to the default');
+assert.equal(clampMinSizeMB('-5'), DEFAULT_CONFIG.minSizeMB, 'a negative size typed into the number input falls back too');
+assert.equal(isValidMinSize(-5), false, 'a negative size is reported as invalid so the options page can refuse it');
+assert.equal(isValidMinSize('-5'), false, 'a negative numeric string is invalid too');
+assert.equal(isValidMinSize(0), true, '0 is the documented "intercept everything" value');
+assert.equal(isValidMinSize('0'), true, '"0" typed in is valid');
+assert.equal(isValidMinSize(''), true, 'an empty field means "not filled in", which is allowed');
+assert.equal(isValidMinSize(10), true, 'a positive size is valid');
+assert.equal(isValidMinSize('abc'), false, 'a non-numeric size is invalid');
 assert.equal(clampMinSizeMB(25), 25, 'a size inside the range is kept');
 assert.equal(clampMinSizeMB('25'), 25, 'a numeric string size is accepted');
 assert.equal(clampMinSizeMB(0.5), 0.5, 'a fractional size is kept (0.5 MB is a real threshold)');
@@ -594,4 +607,4 @@ globalThis.chrome.permissions = undefined;
 assert.equal(await browserBound.hasCookiePermission(), false, 'hasCookiePermission() returns false when the API does not exist');
 delete globalThis.chrome;
 
-console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected), poll-interval and min-size clamping at every documented boundary, config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, browser-storage/permission wrappers and the i18n key fallback)');
+console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected), poll-interval and min-size clamping at every documented boundary (with negatives rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, browser-storage/permission wrappers and the i18n key fallback)');

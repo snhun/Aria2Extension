@@ -12,6 +12,10 @@ const TASK_KEYS = Object.freeze([
   'totalLength',
   'completedLength',
   'downloadSpeed',
+  // aria2 keeps a finished torrent at `status: "active"` while it seeds, so
+  // without `uploadSpeed` a seeding task is indistinguishable from a stalled
+  // download: it rendered as "Downloading · 100% · ↓ 0 B/s".
+  'uploadSpeed',
   'bittorrent',
   'errorCode',
   'errorMessage'
@@ -240,11 +244,11 @@ export class Aria2RPC {
 
   getOption(gid, signal = null) { return this.call('aria2.getOption', [gid], signal); }
   getStatus(gid, signal = null) { return this.call('aria2.tellStatus', [gid, TASK_STATUS_KEYS], signal); }
-  changeOption(gid, options) { return this.call('aria2.changeOption', [gid, options]); }
+  changeOption(gid, options, signal = null) { return this.call('aria2.changeOption', [gid, options], signal); }
   pause(gid) { return this.call('aria2.pause', [gid]); }
   pauseAll() { return this.call('aria2.pauseAll', []); }
   unpauseAll() { return this.call('aria2.unpauseAll', []); }
-  unpause(gid) { return this.call('aria2.unpause', [gid]); }
+  unpause(gid, signal = null) { return this.call('aria2.unpause', [gid], signal); }
   remove(gid) { return this.call('aria2.forceRemove', [gid]); }
   removeResult(gid) { return this.call('aria2.removeDownloadResult', [gid]); }
 
@@ -269,6 +273,10 @@ export class Aria2RPC {
       // A per-call fault (the gid vanished between the poll and this request) is
       // not worth surfacing: the card just keeps whatever it already had.
       if (!Array.isArray(row) || !row[0] || typeof row[0] !== 'object') continue;
+      // A failed sub-call comes back as a bare error struct instead of a
+      // `[result]` pair. Caching that would poison the name cache with an object
+      // that has no `files` at all, and the card would never be retried.
+      if (!Array.isArray(row[0]) && (row[0].code !== undefined || row[0].message)) continue;
       out.set(list[i], row[0]);
     }
     return out;

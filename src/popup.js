@@ -30,6 +30,24 @@ const STATUS_KEY = {
   error: 'statusError',
   removed: 'statusRemoved'
 };
+// A status we do not recognise must still render a translated label rather than
+// leaking aria2's raw token ("seeding") into the badge.
+const UNKNOWN_STATUS_KEY = 'statusUnknown';
+
+/**
+ * aria2 reports a torrent that finished downloading and is now seeding as
+ * `status: "active"` with the length complete and upload traffic flowing. Without
+ * this the card said "Downloading · 4.8 MB / 4.8 MB (100%) · ↓ 0 B/s", which
+ * reads as a stalled download and hides the fact that the task is seeding.
+ */
+function isSeeding(task, status) {
+  if (status !== 'active' || !task.bittorrent) return false;
+  const total = Number(task.totalLength);
+  const done = Number(task.completedLength);
+  if (!Number.isFinite(total) || total <= 0 || done < total) return false;
+  const up = Number(task.uploadSpeed);
+  return Number.isFinite(up) && up > 0;
+}
 
 const taskNodes = new Map();
 const busyGids = new Set();
@@ -47,6 +65,12 @@ const busyGids = new Set();
  * Bounded by the number of rendered cards, and dropped when a card goes away.
  */
 const fileDetails = new Map();
+// How many times a gid's detail has been requested without success. A gid that
+// aria2 keeps failing to describe (or that vanishes between the poll and the
+// detail call) would otherwise sit at the front of the queue on every poll and
+// starve the cards behind it.
+const detailAttempts = new Map();
+const MAX_DETAIL_ATTEMPTS = 3;
 let labels = null;
 
 let rpc = null;
@@ -74,6 +98,8 @@ function initLabels() {
   for (const [k, msgKey] of Object.entries(STATUS_KEY)) {
     statusText[k] = t(msgKey);
   }
+  statusText.seeding = t('statusSeeding');
+  statusText.unknown = t(UNKNOWN_STATUS_KEY);
   labels = {
     statusText,
     btnPause: t('btnPause'),
@@ -264,6 +290,25 @@ function getTaskName(task) {
   return typeof task.gid === 'string' ? task.gid : String(task.gid ?? '');
 }
 
+/**
+ * True when `getTaskName()` could only produce a placeholder.
+ *
+ * That is the case where the card needs the `files` detail: the poll does not
+ * carry it, so without it a plain HTTP/FTP download has no name at all and the
+ * label degrades to the host or the opaque gid. A torrent is named by
+ * `bittorrent.info.name`, which the poll does carry, so it never needs a fetch.
+ */
+function isFallbackName(task) {
+  const btName = text(task.bittorrent?.info?.name).trim();
+  if (btName && !isPlaceholderName(btName)) return false;
+  const file = task.files?.[0];
+  const fileBase = fileEntryName(file);
+  if (fileBase && !isPlaceholderName(fileBase)) return false;
+  if (magnetDisplayName(text(file?.uris?.[0]?.uri))) return false;
+  // A stripped placeholder still names the task ("[METADATA]xyz" -> "xyz").
+  return !stripPlaceholderName(btName) && !stripPlaceholderName(fileBase);
+}
+
 /** Cheap fingerprint of every task field `getTaskName` depends on. */
 function taskNameSignature(task) {
   const file = task.files?.[0];
@@ -340,6 +385,21 @@ function buildAddOptions(proxyRaw = currentCfg?.globalProxy) {
   return options;
 }
 
+/**
+ * Keep the retry-mode dialog honest about what the button will do.
+ *
+ * In retry mode the field is pre-filled from the global proxy, which may be
+ * empty. An empty field re-queues the task *directly*, so the button must not
+ * promise "through the proxy above" — that was a lie whenever no proxy was
+ * configured, and the toast then said the download was retried "through" it.
+ */
+function syncRetryProxyLabels() {
+  if (!dom?.proxySaveBtn || editingTask?.mode !== 'retry') return;
+  const hasProxy = dom.proxyInput.value.trim() !== '';
+  dom.proxySaveBtn.textContent = hasProxy ? t('proxyDlgRetry') : t('proxyDlgRetryDirect');
+  dom.proxyHint.textContent = t(hasProxy ? 'proxyDlgHintRetry' : 'proxyDlgHintRetryDirect');
+}
+
 async function openProxyModal(ref) {
   if (isClosing || !rpc || busyGids.has(ref.gid)) return;
   const mode = ref.proxyMode;
@@ -349,7 +409,7 @@ async function openProxyModal(ref) {
   }
 
   const targetGid = ref.gid;
-  editingTask = { gid: targetGid, name: ref.name };
+  editingTask = { gid: targetGid, name: ref.name, mode };
   dom.proxyTaskName.textContent = t('proxyDlgTaskPrefix', editingTask.name);
   dom.proxyErr.style.display = 'none';
   dom.proxyErr.textContent = '';
@@ -364,6 +424,7 @@ async function openProxyModal(ref) {
     dom.proxyInput.placeholder = t('proxyDlgPlaceholder');
     dom.proxyInput.disabled = false;
     dom.proxySaveBtn.disabled = false;
+    syncRetryProxyLabels();
     dom.proxyInput.focus();
     return;
   }
@@ -457,7 +518,8 @@ function createTaskNode(gid) {
     gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, retryBtn, delBtn,
     status: '', name: '', nameSig: null,
     rawTotal: null, rawDone: null, rawSpeed: null,
-    sizeText: '', sizeTitle: null, speedText: '', scaleStr: '0.0000', errorMessage: '',
+    sizeText: '', sizeTitle: null, speedText: '', scaleStr: '0.0000', errorMessage: '', seeding: false,
+    retryBlocked: false,
     uris: [], retryOut: '', canRetry: null, proxyMode: 'none',
     // The gid the last retry queued, or '' when nothing is pending. The guard
     // must lift once that re-queued download is gone, otherwise the card stays
@@ -483,16 +545,29 @@ function updateTaskNode(ref, task, seenGids = null) {
   ref.nameSig = nameSig;
   const status = text(task.status);
 
-  // Retry re-queues the original URI list (mirrors of the same resource). It is
-  // only offered for single-file downloads: replaying a multi-file torrent's
-  // web seed would silently download just the first file.
+  // Retry re-queues the original URI list (mirrors of the same resource).
+  //
+  // For a multi-file torrent, `files[0].uris` are *web seeds for that one file*,
+  // so replaying them would silently download just the first file of the set.
+  // The one exception is a magnet: the magnet URI describes the whole torrent, so
+  // re-queuing it restores everything. Everything else stays non-retryable, and
+  // the button explains why instead of simply not existing.
   const files = Array.isArray(task.files) ? task.files : [];
-  const singleFile = status === 'error' && files.length === 1;
-  const uris = singleFile && Array.isArray(files[0]?.uris)
-    ? files[0].uris.map((entry) => text(entry?.uri)).filter(Boolean)
-    : [];
+  const allUris = files.flatMap((f) => (Array.isArray(f?.uris) ? f.uris.map((e) => text(e?.uri)) : []));
+  const magnetUri = allUris.find((uri) => /^magnet:/i.test(uri)) ?? '';
+  const singleFile = files.length === 1;
+  const uris = status !== 'error'
+    ? []
+    : (magnetUri
+      ? [magnetUri]
+      : (singleFile && Array.isArray(files[0]?.uris)
+        ? files[0].uris.map((entry) => text(entry?.uri)).filter(Boolean)
+        : []));
   ref.uris = uris;
   const canRetry = uris.length > 0;
+  // Tell the user why a failed multi-file torrent cannot be retried, rather than
+  // leaving them with a missing button and no explanation.
+  const retryBlocked = status === 'error' && !canRetry && files.length > 1;
   // live = edit the running task through aria2.changeOption;
   // retry = re-queue the failed task through the chosen proxy.
   const proxyMode = EDITABLE_STATUSES.has(status) ? 'live' : (canRetry ? 'retry' : 'none');
@@ -526,6 +601,11 @@ function updateTaskNode(ref, task, seenGids = null) {
     ref.canRetry = showRetry;
     ref.retryBtn.style.display = showRetry ? '' : 'none';
   }
+  if (ref.retryBlocked !== retryBlocked) {
+    ref.retryBlocked = retryBlocked;
+    // The button is hidden, so the reason has to live on the card itself.
+    if (retryBlocked) ref.sizeEl.title = t('retryUnavailableMultiFile');
+  }
 
   const isEditable = proxyMode !== 'none';
   const nameChanged = ref.name !== name;
@@ -555,15 +635,26 @@ function updateTaskNode(ref, task, seenGids = null) {
     }
   }
 
-  if (statusChanged) {
+  const seeding = isSeeding(task, status);
+  if (statusChanged || ref.seeding !== seeding) {
+    ref.seeding = seeding;
     ref.status = status;
+    // A real status *transition* is new information: give the detail fetch a
+    // fresh budget, otherwise a gid that missed three early polls could never be
+    // described again even after it becomes retryable. The first render ('' ->
+    // 'active') is not a transition and must not keep resetting the budget, or
+    // the cap would never apply at all.
+    if (statusChanged && ref.status !== '') detailAttempts.delete(ref.gid);
     // A task that moved on is no longer "already retried": if the re-queued copy
     // fails again the user must be able to retry it once more.
     ref.retriedGid = '';
     ref.retriedSeen = 0;
-    ref.badgeEl.className = `badge ${status}`;
-    ref.badgeEl.textContent = labels.statusText[status] || status;
-    ref.fillEl.className = `fill ${status}`;
+    const badgeKey = seeding ? 'seeding' : status;
+    ref.badgeEl.className = `badge ${badgeKey}`;
+    ref.badgeEl.textContent = seeding
+      ? labels.statusText.seeding
+      : (labels.statusText[status] || labels.statusText.unknown);
+    ref.fillEl.className = `fill ${badgeKey}`;
 
     if (status === 'active' || status === 'waiting') {
       ref.toggleBtn.style.display = '';
@@ -619,10 +710,20 @@ function updateTaskNode(ref, task, seenGids = null) {
     }
   }
 
-  const rawSpeed = status === 'active' ? String(task.downloadSpeed ?? '0') : '';
+  // A seeding task's interesting number is its upload rate, not its (zero)
+  // download rate.
+  const rawSpeed = status !== 'active'
+    ? ''
+    : (seeding ? `up:${String(task.uploadSpeed ?? '0')}` : String(task.downloadSpeed ?? '0'));
   if (ref.rawSpeed !== rawSpeed) {
     ref.rawSpeed = rawSpeed;
-    const speedText = rawSpeed ? `↓ ${formatBytes(rawSpeed)}/s` : '';
+    let speedText = '';
+    if (rawSpeed.startsWith('up:')) {
+      const up = rawSpeed.slice(3);
+      speedText = up && up !== '0' ? `↑ ${formatBytes(up)}/s` : '';
+    } else if (rawSpeed) {
+      speedText = `↓ ${formatBytes(rawSpeed)}/s`;
+    }
     if (ref.speedText !== speedText) {
       ref.speedText = speedText;
       ref.speedEl.textContent = speedText;
@@ -639,6 +740,10 @@ function showMessageState(text, isErr = false, onActivate = null) {
   if (lastMessageKey === key && taskNodes.size === 0) return;
   lastMessageKey = key;
   taskNodes.clear();
+  // The caches are keyed by gid and documented as "dropped when a card goes
+  // away"; this is the path where *every* card goes away at once.
+  fileDetails.clear();
+  detailAttempts.clear();
   // `busyGids` is deliberately NOT cleared here. Each action removes its own
   // gid in its finally block, so entries cannot leak; wiping them here would
   // forget an action that is still in flight if its card comes back later.
@@ -692,6 +797,9 @@ function showConnBanner(text) {
   if (connBannerKey !== text) {
     connBannerKey = text;
     dom.connBanner.textContent = text;
+    // Even with wrapping the message can exceed the available height; `title`
+    // makes the full text reachable on hover rather than lost.
+    dom.connBanner.title = text;
   }
   return true;
 }
@@ -846,6 +954,7 @@ async function refreshOnce() {
         ref.card.remove();
         taskNodes.delete(gid);
         fileDetails.delete(gid);
+        detailAttempts.delete(gid);
         // `busyGids` is intentionally left alone: an action can still be in
         // flight for a card that just dropped out of the poll, and the task
         // may reappear later — it must come back disabled. The action's own
@@ -854,23 +963,67 @@ async function refreshOnce() {
     }
 
     // Ask for file details only where the card cannot do without them.
+    //
+    // The test is `getTaskName()` returning a *fallback*, not merely a non-empty
+    // string: with `files` gone from the poll, `getTaskName()` always has the gid
+    // to fall back to, so "is the name empty?" was never true and no detail was
+    // ever fetched — every plain HTTP download was titled with its raw gid.
     const needDetail = [];
     for (const { gid, item } of orderedTasks) {
       const status = text(item.status);
       const cached = fileDetails.get(gid);
-      // A finished/failed task keeps the detail it already has: its files do not
-      // change any more, and re-fetching them every poll is the cost this cache
-      // exists to avoid.
-      if (status === 'error' && !cached) needDetail.push(gid);
-      else if (!cached && !getTaskName(item)) needDetail.push(gid);
+      const cachedFiles = Array.isArray(cached?.files) ? cached.files : [];
+      // "Cached" must mean "cached *and sufficient*". aria2 legitimately answers
+      // with an empty `files` array while metadata is still being fetched, and a
+      // write-once cache would then pin that answer forever: `files.length === 1`
+      // can never hold, so a perfectly retryable single-file failure showed no
+      // Retry button for the rest of the popup's life.
+      const usable = cachedFiles.length > 0
+        && cachedFiles[0] && typeof cachedFiles[0] === 'object';
+      // Only a settled task has immutable files. Anything still running can be
+      // renamed by Content-Disposition / --auto-file-renaming, so its name must
+      // stay refreshable rather than frozen at the first observation.
+      const attempts = detailAttempts.get(gid) ?? 0;
+      if (attempts >= MAX_DETAIL_ATTEMPTS) continue;
+      if (status === 'error') {
+        // Retry needs `files[0].uris`, so an unusable answer must be re-asked —
+        // this is the one case where the detail is load-bearing, not cosmetic.
+        if (!usable) needDetail.push(gid);
+      } else if (!usable && isFallbackName(item)) {
+        needDetail.push(gid);
+      }
+      // A *usable* answer for a still-running task is kept as-is. aria2 can
+      // rename a file mid-download (Content-Disposition / --auto-file-renaming),
+      // but re-reading every running task's file list on every poll is exactly
+      // the cost this cache exists to remove, and a slightly stale label on an
+      // in-progress download is far cheaper than that. A settled task's name is
+      // final, so its cached entry is always right.
     }
     if (needDetail.length) {
       try {
         const fetched = await rpc.fetchFileDetails(needDetail.slice(0, 50));
-        for (const [gid, detail] of fetched) fileDetails.set(gid, detail);
+        // A second await point in the middle of the poll. Bail out exactly like
+        // the first await does if the popup closed (or the endpoint was swapped,
+        // aborting the poll) while this request was in flight. Reconciliation is
+        // idempotent so this is hardening rather than a visible bug today, but a
+        // future edit that adds a side effect after this point would otherwise
+        // run against a torn-down page.
+        if (isClosing || controller.signal.aborted) return;
+        for (const [gid, detail] of fetched) {
+          fileDetails.set(gid, detail);
+          detailAttempts.delete(gid);
+        }
+        // Count the misses so a gid that can never be described is eventually
+        // left alone instead of occupying the front of the queue forever.
+        for (const gid of needDetail.slice(0, 50)) {
+          if (!fetched.has(gid)) detailAttempts.set(gid, (detailAttempts.get(gid) ?? 0) + 1);
+        }
       } catch {
         // The detail request is an optimisation: the poll already succeeded, so
         // a failure here must not turn the whole refresh into an error state.
+        for (const gid of needDetail.slice(0, 50)) {
+          detailAttempts.set(gid, (detailAttempts.get(gid) ?? 0) + 1);
+        }
       }
     }
 
@@ -890,8 +1043,11 @@ async function refreshOnce() {
         // `updateTaskNode` reads `task.files` for the name and the retry URI;
         // the poll does not carry it, so splice in whatever we have.
         const cachedDetail = fileDetails.get(gid);
-        const taskForRender = cachedDetail
-          ? { ...item, files: cachedDetail.files, bittorrent: item.bittorrent ?? cachedDetail.bittorrent }
+        // Only splice in a *usable* answer: a detail object without `files` must
+        // not overwrite whatever the poll already provided.
+        const cachedFiles = Array.isArray(cachedDetail?.files) ? cachedDetail.files : null;
+        const taskForRender = cachedFiles
+          ? { ...item, files: cachedFiles, bittorrent: item.bittorrent ?? cachedDetail.bittorrent }
           : item;
         updateTaskNode(ref, taskForRender, seenGids);
       } catch {
@@ -1146,11 +1302,31 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   async function submitUri() {
     if (isClosing || !rpc || dom.addBtn.disabled) return;
-    const url = dom.uriInput.value.trim();
-    if (!url) return;
+    const raw = dom.uriInput.value.trim();
+    if (!raw) return;
     dom.addBtn.disabled = true;
     try {
-      if (await addLink(url)) dom.uriInput.value = '';
+      // People paste several links at once (a download list, a chat message).
+      // Validating the whole text as a single URL reported "unsupported protocol"
+      // for a perfectly good pair of links, so each line is handled on its own.
+      const candidates = raw.split(/\s+/).filter(Boolean);
+      if (candidates.length > 1) {
+        const accepted = candidates.filter((c) => isSupportedDownloadUrl(c));
+        if (!accepted.length) {
+          showToast(t('errUnsupportedUrl'), true);
+          return;
+        }
+        try {
+          await rpc.addUri(accepted, buildAddOptions());
+          showToast(t('toastAddedMany', String(accepted.length)));
+          dom.uriInput.value = '';
+          triggerRefresh(true);
+        } catch (err) {
+          showToast(t('toastAddFailed', getErrorMessage(err, t('errUnknown'))), true);
+        }
+        return;
+      }
+      if (await addLink(raw)) dom.uriInput.value = '';
     } finally {
       dom.addBtn.disabled = false;
     }
@@ -1260,6 +1436,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (dom.proxyErr.style.display === 'block') {
       dom.proxyErr.style.display = 'none';
     }
+    syncRetryProxyLabels();
   });
 
   async function saveTaskProxy() {
@@ -1314,8 +1491,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const resp = await ext.runtime.sendMessage({
         type: 'applyTaskProxy',
         gid,
-        proxy: proxyVal,
-        needReconnect: liveRef.status === 'active'
+        proxy: proxyVal
       });
       if (!resp?.ok) {
         throw new Error(resp?.error || t('errUnknown'));

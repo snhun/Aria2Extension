@@ -112,11 +112,16 @@
       border-bottom: 1px solid var(--border);
       flex-shrink: 0;
       cursor: pointer;
+      /* This is the only place the RPC error is spelled out, so it must not be
+         clipped: a single-line ellipsis hid ~55% of the message (and of the
+         "click to retry" hint) exactly when the daemon was down. Allow up to
+         three wrapped lines instead. */
       overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      word-break: break-word;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
     }
-    #connBanner.show { display: block; }
+    #connBanner.show { display: -webkit-box; }
     #connBanner:hover { text-decoration: underline; }
     #connBanner:focus-visible { outline: 2px solid var(--danger); outline-offset: -2px; }
 
@@ -171,6 +176,8 @@
     .badge.active { background: var(--accent-soft); color: var(--accent); }
     .badge.complete { background: var(--ok-soft); color: var(--ok); }
     .badge.paused, .badge.waiting { background: var(--warn-soft); color: var(--warn); }
+    /* Seeding is a healthy end state, not progress: use the "ok" palette. */
+    .badge.seeding { background: var(--ok-soft); color: var(--ok); }
     .badge.error, .badge.removed { background: var(--danger-soft); color: var(--danger); }
 
     .meta {
@@ -201,6 +208,7 @@
     }
     .fill.complete { background: var(--ok); }
     .fill.paused, .fill.waiting { background: var(--warn); }
+    .fill.seeding { background: var(--ok); }
     .fill.error, .fill.removed { background: var(--danger); }
 
     .actions { display: flex; gap: 6px; margin-top: 8px; justify-content: flex-end; }
@@ -281,8 +289,10 @@
   <dialog id="proxyDialog" aria-labelledby="proxyDlgTitle">
     <div class="dlg-title" id="proxyDlgTitle" data-i18n="proxyDlgTitle">Task Proxy Settings</div>
     <div class="dlg-sub" id="proxyTaskName"></div>
-    <input id="taskProxyInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="proxyDlgPlaceholder" />
-    <div class="dlg-err" id="proxyDlgErr"></div>
+    <input id="taskProxyInput" type="text" autocomplete="off" spellcheck="false"
+           aria-describedby="proxyDlgHint proxyDlgErr" data-i18n-placeholder="proxyDlgPlaceholder" />
+    <!-- role=alert so a validation failure is announced, not just shown. -->
+    <div class="dlg-err" id="proxyDlgErr" role="alert"></div>
     <div class="dlg-hint" id="proxyDlgHint" data-i18n="proxyDlgHint"></div>
     <div class="dlg-actions">
       <button id="proxyCancelBtn" type="button" data-i18n="proxyDlgCancel">Cancel</button>

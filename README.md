@@ -8,13 +8,13 @@
 
 **Aria2 下载**是一款轻量、无广告、零第三方前端框架依赖的浏览器扩展，支持 **Chrome / Edge（Chromium MV3）** 与 **Firefox（MV3）**，用于连接并管理本地或远程 Aria2 RPC 下载服务。
 
-纯事件驱动后台架构，不注入任何内容脚本，闲置期几乎不占资源；弹窗采用增量 DOM 更新、页面可见性感知与 `system.multicall` 合并轮询，界面自动跟随深浅色模式与中英文语言。轮询不再请求每个任务的完整文件列表（仅按需批量拉取，5000 文件的种子任务轮询响应从约 450 KB 降到约 2 KB）。
+纯事件驱动后台架构，不注入任何内容脚本，闲置期几乎不占资源；弹窗采用增量 DOM 更新、页面可见性感知与 `system.multicall` 合并轮询，界面自动跟随深浅色模式与中英文语言。轮询不再请求每个任务的完整文件列表（仅按需批量拉取，5000 文件的种子任务轮询响应从约 450 KB 降到约 2 KB）；做种中的种子任务单独显示「做种中」与上传速率，而不是误标成 0 B/s 的「下载中」。
 
 ### 核心特性
 - **智能下载拦截与降级保护**：Chromium 内核下通过 `onDeterminingFilename` 精准保留服务器返回的文件名；若 Aria2 RPC 不可达则自动恢复浏览器原生下载，支持最小拦截体积与排除域名配置。
 - **右键快捷发送**：网页任意链接右键即可发送至 Aria2 下载队列。
 - **灵活代理控制**：支持配置全局 HTTP/HTTPS 代理，或点击弹窗中“下载中 / 等待中 / 已暂停”的任务名称实时修改单任务代理。
-- **轻量任务管理**：支持新建 HTTP / HTTPS / FTP / 磁力链接任务，也可把 `.torrent` 文件或下载链接直接拖进弹窗；暂停/继续、删除、一键清理**全部**已完成/已移除记录（出错记录会保留以便重试），出错任务直接显示 aria2 的失败原因，以及 RPC 连接测试与鉴权错误提示。
+- **轻量任务管理**：支持一次粘贴多个链接批量入队；支持新建 HTTP / HTTPS / FTP / 磁力链接任务，也可把 `.torrent` 文件或下载链接直接拖进弹窗；暂停/继续、删除、一键清理**全部**已完成/已移除记录（出错记录会保留以便重试），出错任务直接显示 aria2 的失败原因，以及 RPC 连接测试与鉴权错误提示。
 - **批量操作与失败重试**：一键暂停 / 恢复全部任务；出错任务可一键重试（重试按钮在一次重试后隐藏，避免双击重复入队），也可点击任务名指定代理后重试，均沿用原链接与文件名重新入队。
 - **最小权限与隐私保护**：主机权限仅限 `http` / `https`（RPC 与 Cookie 是扩展唯一会主动发起的网络访问）；Cookie 转发默认关闭并采用 `optional_permissions` 按需动态申请，关闭时自动释放；无广告、无遥测。
 
@@ -35,13 +35,13 @@
 
 **Aria2 Download** is a lightweight, ad-free, zero-dependency browser extension supporting **Chrome / Edge (Chromium MV3)** and **Firefox (MV3)** to connect and manage local or remote Aria2 RPC download services.
 
-A pure event-driven Manifest V3 background, no content scripts and no third-party framework, so it costs almost nothing when idle. The popup uses incremental DOM updates, visibility-aware polling and batched `system.multicall` requests, and follows the system light/dark theme and UI language. Polls no longer request every task's full file list (it is fetched in batches only when needed), which takes a 5,000-file torrent's poll response from ~450 KB down to ~2 KB.
+A pure event-driven Manifest V3 background, no content scripts and no third-party framework, so it costs almost nothing when idle. The popup uses incremental DOM updates, visibility-aware polling and batched `system.multicall` requests, and follows the system light/dark theme and UI language. Polls no longer request every task's full file list (it is fetched in batches only when needed), which takes a 5,000-file torrent's poll response from ~450 KB down to ~2 KB; a seeding torrent is labelled "Seeding" with its upload rate instead of appearing as a stalled download.
 
 ### Key Features
 - **Smart Download Interception with Fallback**: Uses `onDeterminingFilename` on Chromium browsers to preserve accurate server-provided filenames; automatically resumes native browser downloads if Aria2 RPC is unreachable. Supports minimum file size thresholds and domain exclusions.
 - **Context Menu Integration**: Right-click any link on a webpage to send it directly to Aria2.
 - **Flexible Proxy Control**: Supports global HTTP/HTTPS proxy settings and real-time per-task proxy editing by clicking any active, waiting, or paused task name in the popup.
-- **Streamlined Task Management**: Add HTTP, HTTPS, FTP, or Magnet links, or drop a `.torrent` file / download link onto the popup; pause/resume, delete, one-click cleanup of **all** completed/removed records (failed ones are kept so they can be retried), aria2's failure reason shown inline for errored tasks, plus built-in RPC connection testing and authentication diagnostics.
+- **Streamlined Task Management**: Paste several links at once to queue them together; add HTTP, HTTPS, FTP, or Magnet links, or drop a `.torrent` file / download link onto the popup; pause/resume, delete, one-click cleanup of **all** completed/removed records (failed ones are kept so they can be retried), aria2's failure reason shown inline for errored tasks, plus built-in RPC connection testing and authentication diagnostics.
 - **Bulk Actions & Retry**: Pause or resume every task in one click; failed tasks can be re-queued from the popup (the retry button hides after one retry so a double-click cannot queue the file twice) — optionally through a proxy chosen on the spot — keeping their original URI and filename.
 - **Privacy-First Minimal Permissions**: Host access is limited to `http` / `https`, the only protocols the extension ever fetches (the RPC endpoint and cookies). Domain cookie forwarding is disabled by default and dynamically requests the optional `cookies` permission only when enabled, revoking it when disabled. Zero ads and zero telemetry.
 

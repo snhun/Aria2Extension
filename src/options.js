@@ -7,6 +7,7 @@ import {
   isHttpUrl,
   clampPollInterval,
   clampMinSizeMB,
+  isValidMinSize,
   hasCookiePermission,
   getErrorMessage
 } from './lib/ext.js';
@@ -130,6 +131,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     const proxyCheck = validateProxy(next.globalProxy);
     if (!proxyCheck.ok) {
       return setMsg(t(proxyCheck.errorKey), true);
+    }
+
+    // Reject a negative minimum size instead of silently clamping it to 0, which
+    // means the opposite of what the user asked for: -5 ("never intercept")
+    // would become 0 ("intercept everything") while reporting "Settings saved".
+    if (!isValidMinSize(next.minSizeMB)) {
+      return setMsg(t('optSaveInvalidMinSize'), true);
     }
 
     saveBtn.disabled = true;

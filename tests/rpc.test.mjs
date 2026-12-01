@@ -155,6 +155,32 @@ const secureBatch = batchOf(captured[0]);
 assert.deepEqual(secureBatch.map((call) => call.params[0]), ['token:s3cret', 'token:s3cret', 'token:s3cret', 'token:s3cret'], 'every merged call carries the token');
 assert.deepEqual(secureBatch[2].params.slice(1, 3), [-1, 20], 'the token is prepended, it does not replace the waiting offset');
 
+// ------------------------------------------------- batched file-detail lookup
+// `fetchFileDetails()` is the on-demand replacement for putting `files` in the
+// dashboard poll. It must resolve only the gids that actually answered, so a
+// vanished gid (or a failed sub-call) is left for the caller to retry instead of
+// being cached as a permanently nameless task.
+installFetch(() => resultResponse([
+  { code: 1, message: 'GID not found' },
+  [{ files: [{ path: '/dl/ok.bin' }] }],
+  'not-an-object'
+]));
+const details = await new Aria2RPC(RPC_URL).fetchFileDetails(['gone', 'ok', 'weird']);
+assert.deepEqual([...details.keys()], ['ok'],
+  'a failed sub-call, a non-array slot and a non-object payload are all skipped');
+assert.deepEqual(details.get('ok').files, [{ path: '/dl/ok.bin' }], 'the resolved detail is handed back');
+// The request is one multicall of tellStatus calls asking only for the detail keys.
+const detailBatch = batchOf(captured[0]);
+assert.equal(detailBatch.length, 3, 'one sub-call per requested gid');
+assert.equal(detailBatch.every((c) => c.methodName === 'aria2.tellStatus'), true, 'each sub-call is a tellStatus');
+assert.deepEqual(detailBatch[0].params, ['gone', ['files', 'bittorrent']],
+  'the detail request asks only for files and the torrent name');
+// Empty / junk input must not issue a request at all.
+installFetch(() => resultResponse([]));
+assert.equal((await new Aria2RPC(RPC_URL).fetchFileDetails([])).size, 0, 'an empty list issues no request');
+assert.equal((await new Aria2RPC(RPC_URL).fetchFileDetails(['', null, 5])).size, 0, 'junk gids issue no request');
+assert.equal(captured.length, 0, 'no request is made when there is nothing to ask for');
+
 // ------------------------------------------------------------- result shaping
 // aria2 answers a multicall with one `[result]` array per call. Anything missing
 // must degrade to an empty value: the popup renders every field itself.
@@ -434,4 +460,4 @@ assert.deepEqual(captured[0].body.params, ['BASE64', ['https://example.com/a.tor
 uninstallFetch();
 assert.equal(globalThis.fetch, realFetch, 'the global fetch is restored when the suite finishes');
 
-console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, four-call multicall payload with shared task field list, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, single-request bulk removal with per-call failure tolerance, stopped-record listing and the remaining task-level method parameter shapes)');
+console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, four-call multicall payload with shared task field list, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, batched on-demand file-detail lookup with per-call fault tolerance, single-request bulk removal with per-call failure tolerance, stopped-record listing and the remaining task-level method parameter shapes)');

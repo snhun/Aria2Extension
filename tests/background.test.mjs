@@ -42,7 +42,7 @@ const firefox = ${JSON.stringify(firefox)};
 let storageReads = 0;
 const calls = [];
 const requests = [];
-const listeners = { determining: [], created: [] };
+const listeners = { determining: [], created: [], message: [] };
 
 Object.assign(globalThis.chrome, {
   storage: {
@@ -72,7 +72,7 @@ Object.assign(globalThis.chrome, {
   runtime: {
     id: 'test-extension-id', lastError: undefined,
     getURL: (p) => 'chrome-extension://test/' + p,
-    onMessage: { addListener() {} }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }
+    onMessage: { addListener: (f) => listeners.message.push(f) }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }
   },
   notifications: { create: () => 'n1' },
   // Cookie forwarding is opt-in; permissions.contains reports the grant and
@@ -159,6 +159,46 @@ const scenarios = {
     }),
     calls, requests
   }),
+  proxyLiveActive: async () => {
+    // Live read says "active" -> the resume dance must run and aria2 stays paused
+    // (it parked the group), so the repair must actually unpause.
+    let status = 'active';
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      if (b.method === 'aria2.changeOption') status = 'paused';
+      if (b.method === 'aria2.unpause') { calls.push(['unpause']); status = 'active'; }
+      const result = b.method === 'aria2.tellStatus' ? { status } : 'OK';
+      await new Promise((r) => setTimeout(r, 10));
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result }) };
+    };
+    const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
+    return { resp, calls, requests };
+  },
+  proxyLivePaused: async () => {
+    // A task the user paused on purpose: the live read says "paused", so the
+    // resume path must not run at all.
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      const result = b.method === 'aria2.tellStatus' ? { status: 'paused' } : 'OK';
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result }) };
+    };
+    const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
+    return { resp, calls, requests };
+  },
+  proxyReadFails: async () => {
+    // The live status read fails. That is NOT evidence the task is running, so no
+    // unpause may be issued (it would revive a deliberately paused task).
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      if (b.method === 'aria2.tellStatus') throw new TypeError('Failed to fetch');
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result: 'OK' }) };
+    };
+    const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
+    return { resp, calls, requests };
+  },
   downgradeReferer: async () => ({
     suggests: await fire(15, {
       url: 'http://example.com/f.bin', finalUrl: 'http://example.com/f.bin',
@@ -357,4 +397,31 @@ const methods = (requests) => requests.map((r) => r.body.method);
     'cookie forwarding stays off unless the user opts in');
 }
 
-console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, and cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working)');
+// ------------------------------------------- per-task proxy resume semantics
+// A paused task must be repaired (aria2 parks the group instead of restarting
+// it), but a task the user paused on purpose must be left alone, and an
+// unreadable status must never justify reviving anything.
+{
+  const r = runScenario('proxyLiveActive', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.resp.ok, true, 'applying a task proxy succeeds');
+  assert.equal(r.resp.resumed, true, 'a task aria2 parked in the queue is reported as resumed');
+  assert.equal(r.calls.some(([name]) => name === 'unpause'), true,
+    'the repair actually issues aria2.unpause (this was dead code before)');
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.changeOption'), true,
+    'the proxy option is still applied');
+}
+{
+  const r = runScenario('proxyLivePaused', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.resp.resumed, true, 'applying a proxy to a paused task still succeeds');
+  assert.equal(r.calls.some(([name]) => name === 'unpause'), false,
+    'a task the user paused deliberately is never unpaused');
+}
+{
+  const r = runScenario('proxyReadFails', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.calls.some(([name]) => name === 'unpause'), false,
+    'an unreadable status is not evidence that the task is running, so nothing is revived');
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.changeOption'), true,
+    'the proxy is still applied even when the status could not be read');
+}
+
+console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), and cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working)');

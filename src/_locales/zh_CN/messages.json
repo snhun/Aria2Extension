@@ -66,7 +66,7 @@
     "message": "未连接"
   },
   "popupPurge": {
-    "message": "清理已结束"
+    "message": "清理已完成"
   },
   "popupPauseAll": {
     "message": "全部暂停"
@@ -414,5 +414,34 @@
   },
   "errInvalidProxy": {
     "message": "代理地址格式无效，请填写合法的 HTTP/HTTPS 代理（如 http://127.0.0.1:7890）"
+  },
+  "statusSeeding": {
+    "message": "做种中"
+  },
+  "statusUnknown": {
+    "message": "未知状态"
+  },
+  "optSaveInvalidMinSize": {
+    "message": "保存失败：最小拦截体积必须为 0 或更大（0 表示拦截全部）。"
+  },
+  "retryUnavailableMultiFile": {
+    "message": "失败的多文件种子任务无法在此重试：扩展只知道各文件的 web seed，重放这些链接只会下载第一个文件。"
+  },
+  "toastAddedMany": {
+    "message": "已将 $1 个链接加入 Aria2 队列。",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "errConfigUnavailable": {
+    "message": "暂时无法读取扩展设置，请打开设置页后再试。"
+  },
+  "proxyDlgRetryDirect": {
+    "message": "重新下载"
+  },
+  "proxyDlgHintRetryDirect": {
+    "message": "该失败任务将以直连方式重新下载（不使用代理）。"
   }
 }

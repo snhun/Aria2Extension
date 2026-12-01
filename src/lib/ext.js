@@ -261,8 +261,19 @@ export function clampMinSizeMB(val) {
   if (val === '' || val === null || val === undefined) return DEFAULT_CONFIG.minSizeMB;
   const n = Number(val);
   if (!Number.isFinite(n)) return DEFAULT_CONFIG.minSizeMB;
-  if (n <= 0) return 0;
+  // A negative size is nonsense and must not silently become "intercept
+  // everything": a user typing -5 to mean "never intercept" would get every
+  // download hijacked. 0 stays the single documented spelling of "all".
+  if (n < 0) return DEFAULT_CONFIG.minSizeMB;
+  if (n === 0) return 0;
   return Math.min(MAX_MIN_SIZE_MB, n);
+}
+
+/** True when a raw min-size input is a usable value (used to reject before saving). */
+export function isValidMinSize(val) {
+  if (val === '' || val === null || val === undefined) return true;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0;
 }
 
 export function hasConfigChanges(changes) {

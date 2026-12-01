@@ -66,7 +66,7 @@
     "message": "Disconnected"
   },
   "popupPurge": {
-    "message": "Clear Finished"
+    "message": "Clear Completed"
   },
   "popupPauseAll": {
     "message": "Pause all"
@@ -414,5 +414,34 @@
   },
   "errInvalidProxy": {
     "message": "Invalid proxy address. Use an HTTP/HTTPS proxy such as http://127.0.0.1:7890."
+  },
+  "statusSeeding": {
+    "message": "Seeding"
+  },
+  "statusUnknown": {
+    "message": "Unknown"
+  },
+  "optSaveInvalidMinSize": {
+    "message": "Save failed: the minimum file size must be 0 or more (0 means intercept everything)."
+  },
+  "retryUnavailableMultiFile": {
+    "message": "A failed multi-file torrent cannot be re-queued from here: only its per-file web seeds are known, and replaying those would download just the first file."
+  },
+  "toastAddedMany": {
+    "message": "Added $1 links to the Aria2 queue.",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "errConfigUnavailable": {
+    "message": "Cannot read the extension settings right now. Please reopen the settings page and try again."
+  },
+  "proxyDlgRetryDirect": {
+    "message": "Retry download"
+  },
+  "proxyDlgHintRetryDirect": {
+    "message": "This failed task will be downloaded again directly (no proxy)."
   }
 }
