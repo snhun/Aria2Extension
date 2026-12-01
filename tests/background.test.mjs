@@ -133,6 +133,10 @@ const scenarios = {
     return { suggests: [first, second], calls, requests, storageReads };
   },
   interceptDisabled: async () => ({ suggests: await fire(12), calls, requests }),
+  storageAlwaysFails: async () => {
+    const first = await fire(18, { url: 'https://secret.example.com/big.iso', finalUrl: 'https://secret.example.com/big.iso' });
+    return { suggests: [first], calls, requests, storageReads };
+  },
   crossOriginReferer: async () => ({
     suggests: await fire(13, {
       url: 'https://cdn.example.com/f.bin', finalUrl: 'https://cdn.example.com/f.bin',
@@ -273,15 +277,35 @@ const methods = (requests) => requests.map((r) => r.body.method);
 // A transient storage read failure used to substitute DEFAULT_CONFIG and then
 // *cache* it, which silently re-enabled interception, dropped the excluded
 // domains and repointed at the default endpoint for the life of the worker.
+// Now the failure is never cached, and while the config is unknown the worker
+// refuses to intercept at all: cancelling the browser download on a *guessed*
+// config is irreversible, so failing closed is the only safe choice.
 {
   const r = runScenario('storageFailure', {
     storage: { interceptEnabled: false, excludedDomains: 'secret.example.com', rpcUrl: 'http://remote:6800/jsonrpc', minSizeMB: 10 },
     storageFailsOn: [1]
   });
   assert.ok(r.storageReads >= 2, 'the config is re-read after a failed read instead of caching the defaults');
-  assert.equal(r.suggests[0], 1, 'the stored excluded domain still applies after a failed read');
-  assert.equal(r.suggests[1], 1, 'the stored "interception disabled" still applies after a failed read');
+  // The retry succeeds, so the *stored* config applies — and it says the host is
+  // excluded, so the download stays with the browser and nothing is dispatched.
+  assert.equal(r.suggests[0], 1, 'the stored excluded domain still applies after a transient read failure');
+  assert.equal(r.suggests[1], 1, 'the stored "interception disabled" still applies after a transient read failure');
   assert.equal(r.requests.length, 0, 'no request goes to the default endpoint after a failed read');
+}
+
+// A *permanently* unreadable config must fail closed. Acting on the factory
+// defaults would cancel and erase a browser download the user had explicitly
+// excluded, and send it to the factory endpoint instead of theirs — both
+// irreversible, both on a guess.
+{
+  const r = runScenario('storageAlwaysFails', {
+    storage: { interceptEnabled: false, excludedDomains: 'secret.example.com', rpcUrl: 'http://remote:6800/jsonrpc', minSizeMB: 10 },
+    storageFailsOn: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+  });
+  assert.equal(r.suggests[0], 1, 'with the config permanently unknown the download stays with the browser');
+  assert.equal(r.calls.some(([name]) => name === 'cancel'), false,
+    'the browser download is never cancelled on a guessed config');
+  assert.equal(r.requests.length, 0, 'nothing is dispatched to the factory endpoint on a guessed config');
 }
 
 // ------------------------------------------------------- referer policy
@@ -306,22 +330,31 @@ const methods = (requests) => requests.map((r) => r.body.method);
     'no referer is sent when the download downgrades from https to http');
 }
 
-// A `Cookie:` header given to aria2 is static for the whole download: aria2
-// re-sends the same header option on every request in the group, including each
-// redirect hop. Forwarding a host's cookies to a cross-origin download would let
-// a cross-origin redirect carry them to a third party, which no browser would do.
+// Cookie forwarding is opt-in and forwards exactly what the browser would send to
+// the *target*. It must NOT be gated on the referrer's origin: a CDN on
+// files.example.com served from www.example.com, and an http page downloading
+// over https, are both ordinary cases where the cookie is the target's own.
+// Gating on the referrer silently turned those into a login wall.
 {
   const r = runScenario('cookieSameOrigin', { storage: { interceptEnabled: true, minSizeMB: 10, forwardCookies: true } });
   const header = addUriOf(r.requests).body.params[1].header;
   assert.ok(header.some((h) => h.startsWith('Cookie: sid=SECRET')),
-    'a same-origin download still forwards the cookies the user opted into');
+    'a same-origin download forwards the cookies the user opted into');
 }
 {
   const r = runScenario('cookieCrossOrigin', { storage: { interceptEnabled: true, minSizeMB: 10, forwardCookies: true } });
   const header = addUriOf(r.requests).body.params[1].header;
+  assert.ok(header.some((h) => h.startsWith('Cookie: sid=SECRET')),
+    'a CDN/subdomain download still forwards the target\'s own cookies');
+  assert.ok(header.some((h) => h.startsWith('Referer: https://app.example.org/')),
+    'the referer is still reduced to its origin for a third-party host');
+}
+// The default is off, and the header must not appear at all unless it is on.
+{
+  const r = runScenario('cookieSameOrigin', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  const header = addUriOf(r.requests).body.params[1].header ?? [];
   assert.equal(header.some((h) => h.startsWith('Cookie:')), false,
-    'a cross-origin download never carries this origin\'s cookies');
-  assert.ok(header.some((h) => h.startsWith('Referer:')), 'the referer is still sent (origin-only)');
+    'cookie forwarding stays off unless the user opts in');
 }
 
-console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, and cookies are forwarded same-origin only so an aria2 redirect hop cannot leak them cross-origin)');
+console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, and cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working)');

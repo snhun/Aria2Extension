@@ -8,7 +8,7 @@
 
 **Aria2 下载**是一款轻量、无广告、零第三方前端框架依赖的浏览器扩展，支持 **Chrome / Edge（Chromium MV3）** 与 **Firefox（MV3）**，用于连接并管理本地或远程 Aria2 RPC 下载服务。
 
-纯事件驱动后台架构，不注入任何内容脚本，闲置期几乎不占资源；弹窗采用增量 DOM 更新、页面可见性感知与 `system.multicall` 合并轮询，界面自动跟随深浅色模式与中英文语言。
+纯事件驱动后台架构，不注入任何内容脚本，闲置期几乎不占资源；弹窗采用增量 DOM 更新、页面可见性感知与 `system.multicall` 合并轮询，界面自动跟随深浅色模式与中英文语言。轮询不再请求每个任务的完整文件列表（仅按需批量拉取，5000 文件的种子任务轮询响应从约 450 KB 降到约 2 KB）。
 
 ### 核心特性
 - **智能下载拦截与降级保护**：Chromium 内核下通过 `onDeterminingFilename` 精准保留服务器返回的文件名；若 Aria2 RPC 不可达则自动恢复浏览器原生下载，支持最小拦截体积与排除域名配置。
@@ -35,7 +35,7 @@
 
 **Aria2 Download** is a lightweight, ad-free, zero-dependency browser extension supporting **Chrome / Edge (Chromium MV3)** and **Firefox (MV3)** to connect and manage local or remote Aria2 RPC download services.
 
-A pure event-driven Manifest V3 background, no content scripts and no third-party framework, so it costs almost nothing when idle. The popup uses incremental DOM updates, visibility-aware polling and batched `system.multicall` requests, and follows the system light/dark theme and UI language.
+A pure event-driven Manifest V3 background, no content scripts and no third-party framework, so it costs almost nothing when idle. The popup uses incremental DOM updates, visibility-aware polling and batched `system.multicall` requests, and follows the system light/dark theme and UI language. Polls no longer request every task's full file list (it is fetched in batches only when needed), which takes a 5,000-file torrent's poll response from ~450 KB down to ~2 KB.
 
 ### Key Features
 - **Smart Download Interception with Fallback**: Uses `onDeterminingFilename` on Chromium browsers to preserve accurate server-provided filenames; automatically resumes native browser downloads if Aria2 RPC is unreachable. Supports minimum file size thresholds and domain exclusions.

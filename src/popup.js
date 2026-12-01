@@ -4,6 +4,7 @@ import {
   getSafeProxy,
   validateProxy,
   extractFilename,
+  parseHttpUrl,
   isSupportedDownloadUrl,
   hasConfigChanges,
   applyStorageChanges,
@@ -17,6 +18,9 @@ const BYTE_UNITS = ['KB', 'MB', 'GB', 'TB'];
 // path tops out at 1500*8 = 12s, so the real cap is min(15s, base*8).
 const MAX_POLL_BACKOFF_MS = 15000;
 const EDITABLE_STATUSES = new Set(['active', 'waiting', 'paused']);
+// How many polls a re-queued gid may be missing before the retry guard lifts.
+// Enough to cover a double-click, short enough that a card never stays stuck.
+const RETRY_GRACE_POLLS = 3;
 const STOPPED_STATUSES = new Set(['complete', 'error', 'removed']);
 const STATUS_KEY = {
   active: 'statusActive',
@@ -29,6 +33,20 @@ const STATUS_KEY = {
 
 const taskNodes = new Map();
 const busyGids = new Set();
+/**
+ * Per-gid `files` detail, fetched on demand.
+ *
+ * The dashboard poll no longer asks for `files` (aria2 re-serialises every file
+ * of every task on each poll, and only `files[0]` is ever read — a 5,000-file
+ * torrent was ~450 KB per poll). The detail is fetched in one extra batched
+ * request, and only when a card actually needs it:
+ *
+ *   * `error` tasks — retry needs `files[0].uris` and `files[0].path`;
+ *   * tasks whose name is still unknown (no torrent name, no usable path).
+ *
+ * Bounded by the number of rendered cards, and dropped when a card goes away.
+ */
+const fileDetails = new Map();
 let labels = null;
 
 let rpc = null;
@@ -238,7 +256,12 @@ function getTaskName(task) {
   const stripped = stripPlaceholderName(btName) || stripPlaceholderName(fileBase);
   if (stripped) return stripped;
 
-  return task.gid;
+  // Nothing named the task: fall back to the host, which at least tells the user
+  // where the download is coming from, and only then to the opaque gid.
+  const host = parseHttpUrl(rawUri)?.hostname;
+  if (host) return host;
+
+  return typeof task.gid === 'string' ? task.gid : String(task.gid ?? '');
 }
 
 /** Cheap fingerprint of every task field `getTaskName` depends on. */
@@ -434,8 +457,15 @@ function createTaskNode(gid) {
     gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, retryBtn, delBtn,
     status: '', name: '', nameSig: null,
     rawTotal: null, rawDone: null, rawSpeed: null,
-    sizeText: '', speedText: '', scaleStr: '0.0000', errorMessage: '',
-    uris: [], retryOut: '', canRetry: null, proxyMode: 'none', retried: false
+    sizeText: '', sizeTitle: null, speedText: '', scaleStr: '0.0000', errorMessage: '',
+    uris: [], retryOut: '', canRetry: null, proxyMode: 'none',
+    // The gid the last retry queued, or '' when nothing is pending. The guard
+    // must lift once that re-queued download is gone, otherwise the card stays
+    // permanently inert after the user deletes the new download.
+    retriedGid: '',
+    // Polls since the re-queued gid was last seen; the guard lifts once it
+    // exceeds RETRY_GRACE_POLLS.
+    retriedSeen: 0
   };
 }
 
@@ -447,7 +477,7 @@ function describeFailure(task) {
   return Number.isFinite(code) && code > 0 ? t('errCode', String(code)) : '';
 }
 
-function updateTaskNode(ref, task) {
+function updateTaskNode(ref, task, seenGids = null) {
   const nameSig = taskNameSignature(task);
   const name = nameSig === ref.nameSig ? ref.name : getTaskName(task);
   ref.nameSig = nameSig;
@@ -478,7 +508,20 @@ function updateTaskNode(ref, task) {
   } else if (ref.retryOut) {
     ref.retryOut = '';
   }
-  const showRetry = canRetry && !ref.retried;
+  // Lift the retry guard once the re-queued download is no longer around. The
+  // counter is a plain "how many polls since I last saw it": it covers a gid that
+  // appears then finishes, and it also releases a gid that never appears at all
+  // (already completed, or pushed off the end of the page), so a card can never
+  // be stuck non-retryable.
+  if (ref.retriedGid && seenGids) {
+    if (seenGids.has(ref.retriedGid)) {
+      ref.retriedSeen = 0;
+    } else if (++ref.retriedSeen > RETRY_GRACE_POLLS) {
+      ref.retriedGid = '';
+      ref.retriedSeen = 0;
+    }
+  }
+  const showRetry = canRetry && !ref.retriedGid;
   if (ref.canRetry !== showRetry) {
     ref.canRetry = showRetry;
     ref.retryBtn.style.display = showRetry ? '' : 'none';
@@ -516,7 +559,8 @@ function updateTaskNode(ref, task) {
     ref.status = status;
     // A task that moved on is no longer "already retried": if the re-queued copy
     // fails again the user must be able to retry it once more.
-    ref.retried = false;
+    ref.retriedGid = '';
+    ref.retriedSeen = 0;
     ref.badgeEl.className = `badge ${status}`;
     ref.badgeEl.textContent = labels.statusText[status] || status;
     ref.fillEl.className = `fill ${status}`;
@@ -559,6 +603,12 @@ function updateTaskNode(ref, task) {
     if (ref.sizeText !== sizeText) {
       ref.sizeText = sizeText;
       ref.sizeEl.textContent = sizeText;
+    }
+    // `title` follows the error message, not the size text: for a healthy task it
+    // is always '' and writing it on every progress tick was the single largest
+    // source of pointless DOM writes in the poll.
+    if (ref.sizeTitle !== errorMessage) {
+      ref.sizeTitle = errorMessage;
       ref.sizeEl.title = errorMessage;
     }
 
@@ -795,10 +845,32 @@ async function refreshOnce() {
       if (!seenGids.has(gid)) {
         ref.card.remove();
         taskNodes.delete(gid);
+        fileDetails.delete(gid);
         // `busyGids` is intentionally left alone: an action can still be in
         // flight for a card that just dropped out of the poll, and the task
         // may reappear later — it must come back disabled. The action's own
         // finally block clears the entry, so nothing leaks.
+      }
+    }
+
+    // Ask for file details only where the card cannot do without them.
+    const needDetail = [];
+    for (const { gid, item } of orderedTasks) {
+      const status = text(item.status);
+      const cached = fileDetails.get(gid);
+      // A finished/failed task keeps the detail it already has: its files do not
+      // change any more, and re-fetching them every poll is the cost this cache
+      // exists to avoid.
+      if (status === 'error' && !cached) needDetail.push(gid);
+      else if (!cached && !getTaskName(item)) needDetail.push(gid);
+    }
+    if (needDetail.length) {
+      try {
+        const fetched = await rpc.fetchFileDetails(needDetail.slice(0, 50));
+        for (const [gid, detail] of fetched) fileDetails.set(gid, detail);
+      } catch {
+        // The detail request is an optimisation: the poll already succeeded, so
+        // a failure here must not turn the whole refresh into an error state.
       }
     }
 
@@ -815,7 +887,13 @@ async function refreshOnce() {
         taskNodes.set(gid, ref);
       }
       try {
-        updateTaskNode(ref, item);
+        // `updateTaskNode` reads `task.files` for the name and the retry URI;
+        // the poll does not carry it, so splice in whatever we have.
+        const cachedDetail = fileDetails.get(gid);
+        const taskForRender = cachedDetail
+          ? { ...item, files: cachedDetail.files, bittorrent: item.bittorrent ?? cachedDetail.bittorrent }
+          : item;
+        updateTaskNode(ref, taskForRender, seenGids);
       } catch {
         // One malformed task must not take down the whole list.
         ref.name = ref.gid;
@@ -952,14 +1030,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     setCardBusy(ref.gid, true);
     try {
       if (act === 'retry') {
-        if (!ref.uris.length || ref.retried) return;
+        if (!ref.uris.length || ref.retriedGid) return;
         const options = buildAddOptions();
         if (ref.retryOut) options.out = ref.retryOut;
-        await activeRpc.addUri(ref.uris, options);
+        const newGid = await activeRpc.addUri(ref.uris, options);
         // The failed record stays in aria2's stopped list until the user deletes
-        // it, so without this flag the card looks untouched and a normal
-        // double-click queues the same file twice.
-        ref.retried = true;
+        // it, so without this the card looks untouched and a normal double-click
+        // queues the same file twice. Remember *which* gid was queued so the
+        // guard lifts as soon as that download is gone.
+        ref.retriedGid = typeof newGid === 'string' && newGid ? newGid : ref.gid;
+        ref.retriedSeen = 0;
         ref.canRetry = false;
         ref.retryBtn.style.display = 'none';
         showToast(t('toastRetried'));
@@ -1213,7 +1293,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!uris.length) throw new Error(t('toastProxyNotEditable'));
         const options = buildAddOptions(proxyVal);
         if (liveRef.retryOut) options.out = liveRef.retryOut;
-        await rpc.addUri(uris, options);
+        const newGid = await rpc.addUri(uris, options);
+        // Same duplicate guard as the plain retry: this branch re-queues too, so
+        // it has to arm the flag or a double-click here still queues twice.
+        liveRef.retriedGid = typeof newGid === 'string' && newGid ? newGid : gid;
+        liveRef.retriedSeen = 0;
+        liveRef.canRetry = false;
+        liveRef.retryBtn.style.display = 'none';
         showToast(proxyVal ? t('toastProxyRetried', proxyVal) : t('toastRetried'));
         triggerRefresh(true);
       } catch (err) {

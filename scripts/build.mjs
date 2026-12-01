@@ -220,7 +220,11 @@ const ABSOLUTE_REF_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i;
 // A *network* URL in an extension page is not "absolute, therefore fine": MV3
 // blocks remote script, and a remote stylesheet/image silently breaks the page
 // (or leaks a request) instead of failing the build.
-const REMOTE_REF_RE = /^(?:https?|wss?|ftp|data|blob|filesystem):/i;
+const REMOTE_REF_RE = /^(?:https?|wss?|ftp):/i;
+// Only these tag/attribute pairs load a *subresource*, which is what the MV3 CSP
+// governs. `<a href>` is a navigation (there is no `navigate-to` directive) and a
+// `data:` image is perfectly legal, so neither may fail the build.
+const SUBRESOURCE_REF_RE = /<(script|img|iframe|link|source|video|audio|track|embed|object)\b[^>]*?(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
 
 /**
  * Every relative asset a packaged page points at must actually ship next to it.
@@ -232,14 +236,7 @@ function validateHtmlAssets(outDir) {
     const html = fs.readFileSync(page, 'utf8');
     for (const match of html.matchAll(LOCAL_REF_RE)) {
       const ref = (match[1] ?? match[2] ?? '').trim();
-      if (!ref || ABSOLUTE_REF_RE.test(ref)) {
-        // MV3's CSP forbids remote script outright; catching it here turns a
-        // dead popup into a build failure.
-        if (ref && REMOTE_REF_RE.test(ref) && /^\s*(?:src|href)/i.test(match[0])) {
-          problems.push(`${path.relative(outDir, page)} -> ${ref} (remote reference blocked by the MV3 CSP)`);
-        }
-        continue;
-      }
+      if (!ref || ABSOLUTE_REF_RE.test(ref)) continue;
       // A leading "/" in an extension page means the *package* root (the page is
       // served from the extension origin), so it must not be resolved against
       // the filesystem root — doing that reported a perfectly valid
@@ -252,6 +249,19 @@ function validateHtmlAssets(outDir) {
         problems.push(`${path.relative(outDir, page)} -> ${ref} (escapes the package)`);
       } else if (!fs.existsSync(target)) {
         problems.push(`${path.relative(outDir, page)} -> ${ref}`);
+      }
+    }
+  }
+  // A remote *subresource* is silently blocked by the MV3 CSP and leaves the page
+  // broken with nothing in the console a reviewer would notice. Check only the
+  // tag/attribute pairs that load one: a plain `<a href>` is a navigation and is
+  // allowed, and `data:`/`blob:` sources are legal.
+  for (const page of collectFiles(outDir, '.html')) {
+    const html = fs.readFileSync(page, 'utf8');
+    for (const match of html.matchAll(SUBRESOURCE_REF_RE)) {
+      const ref = (match[2] ?? match[3] ?? '').trim();
+      if (ref && REMOTE_REF_RE.test(ref)) {
+        problems.push(`${path.relative(outDir, page)} -> <${match[1].toLowerCase()}> ${ref} (remote subresource blocked by the MV3 CSP)`);
       }
     }
   }
@@ -286,7 +296,91 @@ const IMPORT_BINDINGS_RE = /\bimport\s+(?:([\w$]+)\s*,?\s*)?(?:\*\s*as\s+[\w$]+\
 const REEXPORT_BINDINGS_RE = /\bexport\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/g;
 const EXPORT_STAR_RE = /\bexport\s*\*\s*(?:as\s+[\w$]+\s*)?from\s*['"]/;
 const EXPORT_NAMES_RE = /\bexport\s+(?:async\s+)?(?:function\s*\*?|class|const|let|var)\s+([\w$]+)/g;
+// `export const A = 1, B = 2;` declares more than one name.
+const EXPORT_DECL_RE = /\bexport\s+(?:const|let|var)\s+([^;]+)/g;
+// `export default function/class/expr` — none of the name patterns above match it.
+const EXPORT_DEFAULT_RE = /\bexport\s+default\b/;
 const EXPORT_LIST_RE = /\bexport\s*\{([^}]*)\}/g;
+
+/**
+ * Strip comments and string/template literals before scanning for imports and
+ * exports.
+ *
+ * Without this, a commented-out or merely *quoted* example
+ * (`// import { old } from './lib/ext.js'`) is treated as a real binding and
+ * fails the build for a file that is perfectly fine.
+ */
+// Remove line and block comments, leaving string literals intact.
+function stripComments(source) {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const c = source[i];
+    const next = source[i + 1];
+    if (c === '/' && next === '/') {
+      while (i < n && source[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      const quote = c;
+      out += c;
+      i++;
+      while (i < n) {
+        if (source[i] === '\\') { out += source.slice(i, i + 2); i += 2; continue; }
+        out += source[i];
+        if (source[i] === quote) { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+function stripCommentsAndStrings(source) {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const c = source[i];
+    const next = source[i + 1];
+    if (c === '/' && next === '/') {
+      while (i < n && source[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      const quote = c;
+      i++;
+      while (i < n) {
+        if (source[i] === '\\') { i += 2; continue; }
+        if (source[i] === quote) { i++; break; }
+        i++;
+      }
+      // Keep the delimiter pair as a placeholder so surrounding syntax stays
+      // parseable in shape, but drop the contents (which may look like code).
+      out += `${quote}${quote}`;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
 
 /**
  * The set of names a module actually exports.
@@ -296,10 +390,19 @@ const EXPORT_LIST_RE = /\bexport\s*\{([^}]*)\}/g;
  * comparison rather than risking a false positive that blocks every build.
  */
 function collectExportNames(source) {
+  const code = stripCommentsAndStrings(source);
   const names = new Set();
-  for (const match of source.matchAll(EXPORT_NAMES_RE)) names.add(match[1]);
+  for (const match of code.matchAll(EXPORT_NAMES_RE)) names.add(match[1]);
+  // `export const A = 1, B = 2;` — collect every top-level declarator name.
+  for (const match of code.matchAll(EXPORT_DECL_RE)) {
+    for (const part of match[1].split(',')) {
+      const id = /^\s*([\w$]+)\s*(?:=|$)/.exec(part);
+      if (id) names.add(id[1]);
+    }
+  }
+  if (EXPORT_DEFAULT_RE.test(code)) names.add('default');
   // `export { a, b as c }` — the *exported* name is the one after `as`.
-  for (const match of source.matchAll(EXPORT_LIST_RE)) {
+  for (const match of code.matchAll(EXPORT_LIST_RE)) {
     for (const entry of match[1].split(',')) {
       const part = entry.trim();
       if (!part) continue;
@@ -307,11 +410,14 @@ function collectExportNames(source) {
       names.add(alias ? alias[1] : part.replace(/\s+/g, ''));
     }
   }
-  return { names, hasStar: EXPORT_STAR_RE.test(source) };
+  return { names, hasStar: EXPORT_STAR_RE.test(code) };
 }
 
 /** The named bindings one module imports from `specifier`. */
-function collectImportBindings(source, specifier) {
+function collectImportBindings(rawSource, specifier) {
+  // Strip only *comments* here: the module specifier is itself a string literal,
+  // so blanking string contents would erase the very thing being matched.
+  const source = stripComments(rawSource);
   const names = new Set();
   let hasDefault = false;
   for (const match of source.matchAll(IMPORT_BINDINGS_RE)) {
@@ -351,7 +457,12 @@ function collectImportBindings(source, specifier) {
 function validateModuleImports(outDir) {
   const problems = [];
   for (const file of collectFiles(outDir, '.js')) {
-    const source = fs.readFileSync(file, 'utf8');
+    const raw = fs.readFileSync(file, 'utf8');
+    // Comments are stripped first: a commented-out or merely quoted example
+    // (`// import { old } from './lib/ext.js'`) is not a real dependency, and
+    // treating it as one both fails the build for a valid file and checks a
+    // module the page never loads.
+    const source = stripComments(raw);
     const specs = new Set();
     for (const re of [STATIC_IMPORT_RE, DYNAMIC_IMPORT_RE]) {
       for (const match of source.matchAll(re)) specs.add(match[1]);
@@ -435,13 +546,17 @@ function validateManifestSemantics(manifest, label) {
   if (typeof csp !== 'string' || !csp.trim()) {
     throw new Error(`${label}: content_security_policy.extension_pages is required for MV3`);
   }
-  // MV3 allows only 'self', 'none', 'wasm-unsafe-eval' and localhost sources in
-  // script-src. Anything else ("'unsafe-inline'", "'unsafe-eval'", a remote
-  // host) is rejected by Chrome with "Insecure CSP value".
+  // Chrome validates only a few directives for remote/inline code
+  // (csp_validator.cc: script-src, object-src, worker-src; `default-src` is
+  // explicitly ignored). Applying the allowlist to *every* directive rejects
+  // perfectly legal policies such as `style-src 'self' 'unsafe-inline'`, which
+  // is the normal way to keep an inline <style> block working.
+  const VALIDATED_DIRECTIVES = new Set(['script-src', 'object-src', 'worker-src']);
   for (const directive of csp.split(';')) {
     const parts = directive.trim().split(/\s+/).filter(Boolean);
     if (!parts.length) continue;
     const name = parts[0].toLowerCase();
+    if (!VALIDATED_DIRECTIVES.has(name)) continue;
     for (const source of parts.slice(1)) {
       const lower = source.toLowerCase();
       const allowed = lower === "'self'" || lower === "'none'" || lower === "'wasm-unsafe-eval'"

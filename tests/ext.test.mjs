@@ -237,24 +237,30 @@ for (const bad of ['', '   \n\n  ', '# only a comment', '// only a comment', nul
 assert.equal(parseExcludedDomains().size, 0, 'the default argument is an empty rule set');
 // Two spellings of the same host must not double up (the Set is the dedupe).
 assert.equal(parseExcludedDomains('Example.com\n*.example.com\nexample.com.\nhttps://example.com/x').size, 1, 'all spellings of one host collapse to a single rule');
-// A wildcard anywhere but the leading "*." form can never match: isHostExcluded()
-// compares bare labels. Keeping such a rule silently meant the user believed the
-// host was excluded while nothing ever was, so the wildcard is stripped instead.
-for (const [input, expected] of [
-  ['*example.com', 'example.com'],
-  ['example.com*', 'example.com'],
-  ['**.example.com', 'example.com'],
-  ['*.*.wild.com', 'wild.com'],
-  ['a.*.com', 'a.com']
-]) {
-  const set = parseExcludedDomains(input);
-  assert.deepEqual([...set], [expected], `${input} normalises to the host it names`);
-  assert.equal(isHostExcluded(set, expected), true, `the normalised rule from ${input} actually matches ${expected}`);
+// A hostname never begins with `*` or `.`, so a leading run of them is pure
+// decoration and is stripped: `*example.com` and `**.example.com` both mean
+// "example.com and its subdomains", exactly like `*.example.com`.
+assert.deepEqual([...parseExcludedDomains('*example.com')], ['example.com'],
+  'a leading wildcard without a dot still names the domain');
+// A wildcard anywhere ELSE has no faithful hostname equivalent and is dropped
+// rather than "repaired": stripping the `*` from "a.*.com" would yield "a.com"
+// and start excluding a host the user never named, which is a worse failure than
+// ignoring a rule that can never match anyway (isHostExcluded() compares bare
+// labels, so it never would).
+for (const input of ['example.com*', 'a.*.com']) {
+  assert.deepEqual([...parseExcludedDomains(input)], [], `${input} is dropped, not silently widened to a real domain`);
 }
+// The forms that DO have a meaning keep working.
+assert.deepEqual([...parseExcludedDomains('*.example.com')], ['example.com'],
+  'a leading wildcard means "this domain and its subdomains"');
+assert.deepEqual([...parseExcludedDomains('**.example.com')], ['example.com'],
+  'repeated leading wildcards collapse');
+assert.deepEqual([...parseExcludedDomains('*.*.wild.com')], ['wild.com'],
+  'a leading wildcard chain still names one domain');
 // A list pasted with commas or semicolons is the most common way to enter several
 // hosts at once. It used to become one rule containing a comma, which matches
 // nothing at all — a silent no-op for the whole list.
-for (const input of ['a.com,b.com', 'a.com;b.com', 'a.com, b.com; c.com']) {
+for (const input of ['a.com,b.com', 'a.com;b.com', 'a.com, b.com; c.com', 'https://a.com,https://b.com', 'a.com:8080, b.com']) {
   const set = parseExcludedDomains(input);
   assert.ok(set.size >= 2, `${JSON.stringify(input)} splits into separate rules`);
   for (const host of set) {

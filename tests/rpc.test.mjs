@@ -136,8 +136,17 @@ assert.deepEqual(batch[3].params.slice(0, 2), [-1, 20], 'tellStopped uses offset
 // lists would render as a differently-shaped card.
 assert.deepEqual(batch[1].params[0], batch[2].params[2], 'tellActive and tellWaiting ask for the same task fields');
 assert.deepEqual(batch[2].params[2], batch[3].params[2], 'tellWaiting and tellStopped ask for the same task fields');
-for (const field of ['gid', 'status', 'totalLength', 'completedLength', 'downloadSpeed', 'files', 'bittorrent', 'errorCode', 'errorMessage']) {
+for (const field of ['gid', 'status', 'totalLength', 'completedLength', 'downloadSpeed', 'bittorrent', 'errorCode', 'errorMessage']) {
   assert.equal(batch[1].params[0].includes(field), true, `the poll asks for ${field}, which the popup renders`);
+}
+// `files` is deliberately NOT in the poll. aria2 re-serialises every file entry
+// of every task on each poll while the popup only ever reads `files[0]`: a
+// 5,000-file torrent made the dashboard response ~450 KB (~1 GB/h of loopback
+// traffic at the default interval) to render one card. It is fetched on demand
+// through fetchFileDetails() instead.
+for (const call of [batch[1], batch[2], batch[3]]) {
+  assert.equal(call.params[call.params.length - 1].includes('files'), false,
+    `${call.methodName} must not ask for the per-file array on every poll`);
 }
 // With a secret the token goes into *each* call, not once around the batch.
 installFetch(() => resultResponse([[], [], [], []]));

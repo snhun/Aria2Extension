@@ -412,7 +412,7 @@ expectFailure('an HTML page loading a remote script', (repo) => {
   const file = path.join(repo, 'src', 'popup.html');
   const html = fs.readFileSync(file, 'utf8');
   fs.writeFileSync(file, html.replace('src="popup.js"', 'src="https://cdn.example.com/x.js"'), 'utf8');
-}, /remote reference blocked by the MV3 CSP/);
+}, /remote subresource blocked by the MV3 CSP/);
 // 20. A translator dropping an argument silently loses data for that language,
 //     which the key-set parity check cannot see.
 expectFailure('a locale that drops a placeholder the other language uses', (repo) => {
@@ -423,6 +423,64 @@ expectFailure('a locale that drops a placeholder the other language uses', (repo
   messages.popupGlobalStat.message = messages.popupGlobalStat.message.replace(/\s*\$3/, '');
   writeJson(file, messages);
 }, /Locale placeholder mismatch[\s\S]*popupGlobalStat/);
+// 22. The remote-subresource check must not reject things the MV3 CSP allows:
+//     a plain navigation link and a `data:` image are both legal, and rejecting
+//     them would make a legitimate page unshippable.
+{
+  const okRepo = makeRepo();
+  const file = path.join(okRepo, 'src', 'options.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('</body>',
+    '<a href="https://example.com/privacy">privacy</a>'
+    + '<img src="data:image/png;base64,iVBORw0KGgo=" alt="" /></body>'), 'utf8');
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `a navigation link and a data: image must build (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
+// 23. Chrome only validates script-src/object-src/worker-src for remote code, so
+//     the usual inline-style allowance must not fail the build.
+{
+  const okRepo = makeRepo();
+  const file = path.join(okRepo, 'src', 'manifest.base.json');
+  const manifest = readJson(file);
+  manifest.content_security_policy.extension_pages =
+    "script-src 'self'; object-src 'none'; style-src 'self' 'unsafe-inline';";
+  writeJson(file, manifest);
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `a style-src 'unsafe-inline' policy must build (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
+// 24. A commented-out import is not a binding: the export check must ignore it,
+//     or a stray comment blocks every release.
+{
+  const okRepo = makeRepo();
+  const file = path.join(okRepo, 'src', 'options.js');
+  const source = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file,
+    `// import { legacyHelper } from './lib/ext.js'\n/* import { alsoGone } from './lib/nope.js' */\n${source}`, 'utf8');
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `a commented-out import must build (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
+// 25. `export default` and multi-declarator exports are real exports and must be
+//     recognised, otherwise adding one breaks every importer's build.
+{
+  const okRepo = makeRepo();
+  fs.writeFileSync(path.join(okRepo, 'src', 'lib', 'fmt.js'),
+    'export default function fmt(v) { return String(v); }\nexport const A = 1, B = 2;\n', 'utf8');
+  const file = path.join(okRepo, 'src', 'options.js');
+  const source = fs.readFileSync(file, 'utf8');
+  const lines = source.split('\n');
+  const at = lines.findIndex((l) => l.startsWith('import '));
+  lines.splice(at, 0, "import fmt from './lib/fmt.js';", "import { A, B } from './lib/fmt.js';");
+  const body = lines.findIndex((l) => l.startsWith('const fields'));
+  lines.splice(body, 0, 'void fmt; void A; void B;');
+  fs.writeFileSync(file, lines.join('\n'), 'utf8');
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `default and multi-declarator exports must resolve (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
+
 // 21. A manifest that is not MV3 is refused outright by every current browser.
 expectFailure('a manifest that declares Manifest V2', (repo) => {
   const file = path.join(repo, 'src', 'manifest.base.json');
@@ -441,4 +499,4 @@ assert.equal(strayBuild.status, 0, 'a stray markdown file in src/ does not fail 
 assert.match(strayBuild.output, /Skipping stray file: notes\.md/, 'the build warns about the stray file it skipped');
 assert.equal(fs.existsSync(path.join(strayRepo, 'dist', 'Aria2-Download-Chromium', 'notes.md')), false, 'the stray file is not packaged');
 
-console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, root-absolute HTML references both accepted and rejected, renamed/missing export bindings and missing default exports, corrupt and mis-sized PNG icons, manifest references escaping the package, MV3-rejected CSP sources, remote script references, non-MV3 manifests, and cross-locale placeholder parity)');
+console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, root-absolute HTML references both accepted and rejected, renamed/missing export bindings and missing default exports, corrupt and mis-sized PNG icons, manifest references escaping the package, MV3-rejected CSP sources, remote script references, non-MV3 manifests, cross-locale placeholder parity, and that the remote-subresource, CSP and export checks do not reject navigation links, data: images, inline styles, commented-out imports or default/multi-declarator exports)');

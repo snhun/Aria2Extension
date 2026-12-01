@@ -84,14 +84,19 @@ export function isSupportedDownloadUrl(url) {
  * the split without re-running the whole URL/port machinery.
  */
 function normalizeRule(raw) {
+  // A hostname never begins with `*` or `.`, so any leading run of them is
+  // decoration: this covers `*.`, `**.` and `*.*.` in one step (the old
+  // `(?:\*\.)+` pattern only matched the exact `*.` spelling and left
+  // `**.example.com` with a `*` that then failed the check below).
   let s = String(raw ?? '').toLowerCase()
-    .replace(LEADING_WILDCARD_RE, '')
+    .replace(/^[*.]+/, '')
     .replace(TRAILING_DOTS_RE, '')
-    .replace(LEADING_DOTS_RE, '')
-    // A wildcard in the middle ("a.*.com") leaves an empty label once it is
-    // removed; collapse the empty labels so the rule is still a valid hostname.
-    .replace(/\*/g, '')
-    .replace(/\.{2,}/g, '.');
+    .replace(LEADING_DOTS_RE, '');
+  // Only the leading `*.` form has a faithful hostname equivalent. Any other
+  // wildcard position has no single domain to map to: stripping it would turn
+  // "a.*.com" into "a.com" and start excluding a host the user never named,
+  // which is worse than ignoring the rule. Drop it instead.
+  if (s.includes('*')) return '';
   if (!s || /\s/.test(s)) return '';
   if (NON_ASCII_RE.test(s)) {
     try {
@@ -112,7 +117,17 @@ function normalizeRule(raw) {
 export function parseExcludedDomains(text = '') {
   const set = new Set();
   if (typeof text !== 'string' || !text) return set;
+  // A list pasted with commas or semicolons is the most common way to enter
+  // several hosts at once. Expanding it into separate lines *before* the
+  // URL/port machinery is what makes "https://a.com,https://b.com" work: the
+  // split used to run after it, so the second URL lost its scheme and "https"
+  // itself became a rule.
+  const lines = [];
   for (const raw of text.split(/\r?\n/)) {
+    // Bracketed IPv6 literals contain no comma, so a plain split is safe here.
+    for (const part of raw.split(/[,;]/)) lines.push(part);
+  }
+  for (const raw of lines) {
     // Both `#` and `//` start a comment, and either may trail a rule. Stripping
     // only `#` used to leave "example.com // note" with an inner space, which
     // the whitespace check below then dropped — silently un-excluding the host.
@@ -148,15 +163,6 @@ export function parseExcludedDomains(text = '') {
       }
     }
     s = s.replace(LEADING_WILDCARD_RE, '').replace(TRAILING_DOTS_RE, '').replace(LEADING_DOTS_RE, '');
-    // A pasted list ("a.com,b.com" / "a.com;b.com") would otherwise become one
-    // rule that matches nothing. Split it and re-run each part.
-    if (/[,;]/.test(s)) {
-      for (const part of s.split(/[,;]+/)) {
-        const rule = normalizeRule(part.trim());
-        if (rule) set.add(rule);
-      }
-      continue;
-    }
     if (!s || /\s/.test(s)) continue;
     // Everything below is shared with the comma/semicolon split above: strip any
     // remaining wildcard decoration, then IDNA-encode. A wildcard that is not the

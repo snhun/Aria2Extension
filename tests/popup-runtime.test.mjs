@@ -60,6 +60,24 @@ function sequence(dashboards) {
   };
 }
 
+/**
+ * The popup fetches `files` separately from the dashboard poll (aria2
+ * re-serialises every file entry of every task on each poll, and only `files[0]`
+ * is read). A stub therefore has to answer the batched detail request too:
+ * `system.multicall` whose sub-calls are all `aria2.tellStatus`.
+ */
+function isDetailRequest(body) {
+  return body.method === 'system.multicall'
+    && Array.isArray(body.params?.[0])
+    && body.params[0].length > 0
+    && body.params[0].every((call) => call.methodName === 'aria2.tellStatus');
+}
+
+/** Answer a detail request with one `{files}` payload per requested gid. */
+function detailResponse(body, filesByGid = {}) {
+  return body.params[0].map((call) => [{ files: filesByGid[call.params[call.params.length - 2]] ?? [] }]);
+}
+
 /** Let the popup's polling loop run: one poll plus the microtask flush after it. */
 async function tick(ms = 5) {
   await settle(ms);
@@ -193,6 +211,39 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// -------------------------------------------------- poll payload stays small
+// aria2 re-serialises every file entry of every task on each poll, and the popup
+// only ever reads `files[0]`. A 5,000-file torrent made the dashboard response
+// hundreds of KB per poll (~1 GB/h of loopback traffic at the default interval)
+// to render a single card, so the poll must not request `files` at all and the
+// detail must be fetched on demand instead.
+{
+  const requestedKeys = [];
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') {
+        for (const call of body.params[0]) {
+          if (Array.isArray(call.params)) {
+            const keys = call.params[call.params.length - 1];
+            if (Array.isArray(keys)) requestedKeys.push({ method: call.methodName, keys });
+          }
+        }
+        return dashboard({ active: [task('a1')] });
+      }
+      return 'OK';
+    }
+  });
+  const dashboardKeys = requestedKeys.filter((r) => r.method !== 'aria2.tellStatus');
+  assert.ok(dashboardKeys.length >= 3, 'the poll asks for three task lists');
+  for (const { method, keys } of dashboardKeys) {
+    assert.equal(keys.includes('files'), false, `${method} must not request the per-file array`);
+  }
+  // `bittorrent.info.name` is small and is what names a torrent card, so it stays.
+  assert.equal(dashboardKeys[0].keys.includes('bittorrent'), true,
+    'the poll still asks for the torrent name, which is cheap');
+  env.close();
+}
+
 // ------------------------------------------------------------ busy bookkeeping
 // While an action is in flight its card must not accept a second click, and a
 // card that is rebuilt by a poll in the meantime must come back disabled.
@@ -297,6 +348,7 @@ async function tick(ms = 5) {
   };
   const env = await loadPopup({
     rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, { f1: failed.files });
       if (body.method === 'system.multicall') return dashboard({ stopped: [failed] });
       return 'OK';
     }
@@ -333,6 +385,7 @@ async function tick(ms = 5) {
   };
   const env = await loadPopup({
     rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, { f3: failed.files });
       if (body.method === 'system.multicall') return dashboard({ stopped: [failed] });
       return 'OK';
     }
@@ -378,6 +431,7 @@ async function tick(ms = 5) {
   };
   const env = await loadPopup({
     rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, { f2: failed.files });
       if (body.method === 'system.multicall') return dashboard({ stopped: [failed] });
       return 'OK';
     }
@@ -608,4 +662,4 @@ async function tick(ms = 5) {
   env.close();
 }
 
-console.log('ALL TESTS PASSED: popup-runtime (single-multicall render, active/waiting/stopped ordering, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, and malformed RPC payload tolerance)');
+console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, active/waiting/stopped ordering, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, and malformed RPC payload tolerance)');

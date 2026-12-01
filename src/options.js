@@ -59,12 +59,16 @@ document.addEventListener('DOMContentLoaded', async () => {
   // does not silently rewrite the user's choice.
   if (cookieCheck.checked && !(await hasCookiePermission())) {
     cookieCheck.checked = false;
-  } else if (!cfg.forwardCookies && (await hasCookiePermission())) {
-    // The permission is granted but forwarding is off — e.g. the user ticked the
-    // box, granted it, then left without saving. Release it on load so the
-    // extension does not keep a sensitive optional permission it never uses.
-    await revokeCookiePermission();
   }
+  // NOTE: a granted-but-unused permission is deliberately NOT revoked here.
+  // `permissions.remove` is extension-wide, so revoking on load would race a
+  // grant made in another options tab (tick -> grant lands while this page is
+  // awaiting its own check -> this page revokes it, and the later Save stores
+  // `forwardCookies:true` with no permission). The permission is released when
+  // the user actually unticks the box, which is the only signal that is really
+  // about *their* intent. The cost of not doing it here is a permission that
+  // lingers until the next untick — visible in the browser's own UI, harmless,
+  // and never silently wrong.
 
   cookieCheck.addEventListener('change', async () => {
     if (!cookieCheck.checked) {

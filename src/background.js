@@ -21,6 +21,10 @@ import { Aria2RPC } from './lib/rpc.js';
 
 let cachedCfg = null;
 let cfgPromise = null;
+// False while the config could not be read and we are falling back to defaults.
+// Interception refuses to act on a guessed config: cancelling the browser
+// download is irreversible, and the defaults are not the user's settings.
+let configKnown = true;
 let cfgVersion = 0;
 let cachedRpc = null;
 let excludedSet = new Set();
@@ -79,8 +83,8 @@ function ensureConfig() {
           // defaults" would *pin* them: `cachedCfg` becomes non-null, nothing
           // re-reads, and the worker runs with interception re-enabled, the
           // user's excluded domains gone and the RPC endpoint reset. So the
-          // failure is reported as `null` — the caller uses the defaults for
-          // this one event and leaves the cache empty for the next one.
+          // failure is reported as `null` and the cache is left empty for the
+          // next event. `configKnown` records that we are guessing.
           return null;
         }
         if (version === cfgVersion) return cfg;
@@ -89,7 +93,17 @@ function ensureConfig() {
     };
     const p = readFresh()
       .then((cfg) => {
-        if (!cfg) return { ...DEFAULT_CONFIG };
+        if (!cfg) {
+          // Guessing the config must never be *destructive*. The defaults turn
+          // interception on with the factory exclusion list, so acting on them
+          // would cancel and erase a browser download the user had explicitly
+          // excluded, and send it to the factory endpoint instead of theirs.
+          // Until a read succeeds, treat the config as unknown and let callers
+          // fail closed (see interceptDownload()).
+          configKnown = false;
+          return { ...DEFAULT_CONFIG };
+        }
+        configKnown = true;
         cachedCfg = cfg;
         excludedSet = parseExcludedDomains(cfg.excludedDomains);
         return cfg;
@@ -199,16 +213,23 @@ async function buildHeaders(url, referer, forwardCookies, { incognito = false, c
         parsedTarget.password = '';
         const targetHref = parsedTarget.href;
         const query = cookieStoreId ? { url: targetHref, storeId: cookieStoreId } : { url: targetHref };
+        // `getAll({url})` returns exactly the cookies a browser would send to
+        // *this* target, so forwarding them is the target's own entitlement —
+        // including the common cases where the referrer is a different host
+        // (a CDN such as files.example.com served from www.example.com) or a
+        // different scheme (an http page downloading over https). Gating this on
+        // the referrer's origin silently broke both and turned a working
+        // login-gated download into a login wall.
+        //
+        // Residual risk, which no referrer comparison can remove: aria2 applies
+        // the `header` option to every request in the download group, so if the
+        // target itself redirects cross-origin, those cookies go along. That is
+        // a limitation of aria2's static per-download headers; the feature is
+        // opt-in (`forwardCookies` defaults to off) and this is the only way to
+        // reach a session-gated URL at all. Only forward cookies that are
+        // actually scoped to the target.
         const cookies = await ext.cookies.getAll(query);
-        // A `Cookie:` header handed to aria2 is static for the whole download:
-        // aria2 re-sends the same `header` option on every request in the group,
-        // including each redirect hop. A cross-origin redirect would therefore
-        // carry this host's cookies to a different origin, which no browser would
-        // ever do. Restrict forwarding to same-origin downloads: a cross-origin
-        // one may still redirect anywhere, and losing the cookie there costs a
-        // login wall rather than leaking a session.
-        const sameOrigin = !parsedRef || parsedRef.origin === parsedTarget.origin;
-        if (cookies?.length && sameOrigin) {
+        if (cookies?.length) {
           const pairs = [];
           for (const c of cookies) {
             const name = sanitizeHeaderValue(c.name);
@@ -286,6 +307,9 @@ async function ensureResumed(client, gid, deadline = Date.now() + RESUME_BUDGET_
   const controller = new AbortController();
   const signal = controller.signal;
   const remaining = () => Math.max(0, deadline - Date.now());
+  // Whether the last thing we actually saw was "paused". This is what decides
+  // the unpause: exiting the loop is not evidence of anything on its own.
+  let sawPaused = false;
 
   try {
     for (;;) {
@@ -296,6 +320,7 @@ async function ensureResumed(client, gid, deadline = Date.now() + RESUME_BUDGET_
       // Anything but "paused" means aria2 is done with it: restarting, queued,
       // finished or already gone. None of those need an unpause.
       if (status !== 'paused') return true;
+      sawPaused = true;
       // Never sleep past the deadline: the loop must not overshoot the budget by
       // a whole poll interval either.
       const pause = Math.min(RESUME_POLL_MS, remaining());
@@ -303,20 +328,20 @@ async function ensureResumed(client, gid, deadline = Date.now() + RESUME_BUDGET_
       await new Promise(r => setTimeout(r, pause));
     }
 
-    // The poll loop only exits on "still paused" or on budget exhaustion. Once
-    // the budget is gone we cannot confirm anything, and reporting success would
-    // show the user a toast claiming the task resumed when we never saw it.
-    if (remaining() <= 0) {
-      controller.abort();
-      return false;
-    }
+    // The loop exits either because the budget ran out or because it had nothing
+    // left to wait for. Only a *definitively observed* "paused" justifies an
+    // unpause — that is the case this helper exists for: aria2 parked the group
+    // in the queue instead of restarting it. Without an observation we know
+    // nothing, and guessing would either revive a task the user paused on
+    // purpose or report success we never confirmed.
+    if (!sawPaused) return false;
+    // The unpause is the actual repair, so it gets its own (bounded) window
+    // rather than inheriting an already-exhausted budget — otherwise the polling
+    // loop would consume the whole budget and the repair could never run.
     try {
       await client.unpause(gid);
       return true;
-    } catch (err) {
-      // The unpause never reached aria2 because the budget ran out: we do not
-      // know the task's state, and "unknown" must not be reported as success.
-      if (err?.name === 'AbortError' && remaining() <= 0) return false;
+    } catch {
       // Refused because it left the paused state in the meantime: that is the
       // restart we were waiting for, not a failure. An unreadable status is not
       // evidence either way, so it stays "not confirmed".
@@ -419,6 +444,7 @@ function shouldInterceptSync(item, parsedUrl, cfg) {
 async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecked = false) {
   if (!prechecked) {
     const cfg = await ensureConfig();
+    if (!configKnown) return false;
     if (isHandled(item.id) || !shouldInterceptSync(item, parsedUrl, cfg)) return false;
   }
 
@@ -471,6 +497,11 @@ if (ext.downloads.onDeterminingFilename) {
     const safeSuggest = () => {
       try { suggest(); } catch {}
     };
+    // With no cached config there is nothing to decide synchronously, so fall
+    // through to the async path: it re-reads storage (the failure that made the
+    // config unknown may well be gone) and only fails closed if the read fails
+    // again. Bailing here instead would leave interception off until some
+    // unrelated storage event happened to arrive.
     if (cachedCfg && !cachedCfg.interceptEnabled) {
       safeSuggest();
       return;

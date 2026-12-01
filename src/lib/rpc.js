@@ -1,17 +1,24 @@
 import { parseHttpUrl } from './ext.js';
 import { t } from './i18n.js';
 
+// The dashboard poll deliberately does NOT ask for `files`. aria2 re-serialises
+// every file entry of every task on each poll, and the popup only ever reads
+// `files[0]` — for a 5,000-file torrent that was ~450 KB per poll (~1 GB/h of
+// loopback traffic) to render one card. `bittorrent.info.name` is small and
+// covers the torrent case directly, so it stays.
 const TASK_KEYS = Object.freeze([
   'gid',
   'status',
   'totalLength',
   'completedLength',
   'downloadSpeed',
-  'files',
   'bittorrent',
   'errorCode',
   'errorMessage'
 ]);
+
+// `files` is fetched separately, and only for the tasks that actually need it.
+const FILE_KEYS = Object.freeze(['files', 'bittorrent']);
 
 // `ensureResumed()` polls tellStatus in a tight loop, so the key list is shared
 // instead of being rebuilt on every poll.
@@ -240,6 +247,32 @@ export class Aria2RPC {
   unpause(gid) { return this.call('aria2.unpause', [gid]); }
   remove(gid) { return this.call('aria2.forceRemove', [gid]); }
   removeResult(gid) { return this.call('aria2.removeDownloadResult', [gid]); }
+
+  /**
+   * Fetch the `files` array for a handful of gids in one request.
+   *
+   * Used for the tasks whose card needs a file name or a retry URI. Returns a
+   * Map of gid -> task so a gid that failed to resolve is simply absent.
+   */
+  async fetchFileDetails(gids) {
+    const list = Array.isArray(gids) ? gids.filter((gid) => typeof gid === 'string' && gid) : [];
+    if (!list.length) return new Map();
+    const calls = list.map((gid) => ({
+      methodName: 'aria2.tellStatus',
+      params: this._withToken([gid, FILE_KEYS])
+    }));
+    const results = await this.call('system.multicall', [calls]);
+    const out = new Map();
+    if (!Array.isArray(results)) return out;
+    for (let i = 0; i < list.length; i++) {
+      const row = results[i];
+      // A per-call fault (the gid vanished between the poll and this request) is
+      // not worth surfacing: the card just keeps whatever it already had.
+      if (!Array.isArray(row) || !row[0] || typeof row[0] !== 'object') continue;
+      out.set(list[i], row[0]);
+    }
+    return out;
+  }
 
   /** All stopped records (newest first), for actions that must not be limited
    *  to the page currently on screen. Only gid/status are requested. */
