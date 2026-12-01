@@ -109,8 +109,14 @@ jobs:
           (cd release && sha256sum *.zip > SHA256SUMS.txt)
           # Both stores take the archive with manifest.json at its root, so a
           # nested directory would upload fine and then be rejected on review.
+          # `unzip -l` is captured to a variable rather than piped into `grep -q`:
+          # grep exits at the first match, unzip then takes EPIPE on a large
+          # listing, and `set -o pipefail` would turn a good archive into a
+          # failure.
           for z in release/*.zip; do
-            unzip -l "$z" | grep -qE ' manifest\.json$' || { echo "::error::$z has no manifest.json at its root"; exit 1; }
+            listing="$(unzip -l "$z")"
+            grep -qE '(^| )manifest\.json$' <<<"$listing" \
+              || { echo "::error::$z has no manifest.json at its root"; exit 1; }
           done
 
       - name: Upload artifacts

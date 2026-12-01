@@ -21,7 +21,9 @@ function isValidVersion(version) {
   return parts.every((part) => VERSION_PART_RE.test(part) && Number(part) <= 65535);
 }
 
-const rawVersion = (process.env.BUILD_VERSION || '1.0.0').replace(/^v/i, '').trim();
+// Trim *first*: ` v1.2.3` used to fail while ` 1.2.3` and `v 1.2.3` passed, purely
+// because the prefix strip ran before the whitespace strip.
+const rawVersion = String(process.env.BUILD_VERSION || '1.0.0').trim().replace(/^v/i, '').trim();
 if (!isValidVersion(rawVersion)) {
   throw new Error(`Invalid BUILD_VERSION: ${rawVersion} (expected 1-4 dot-separated integers, each 0-65535, no leading zeros)`);
 }
@@ -145,7 +147,14 @@ function validateHtmlAssets(outDir) {
     for (const match of html.matchAll(LOCAL_REF_RE)) {
       const ref = (match[1] ?? match[2] ?? '').trim();
       if (!ref || ABSOLUTE_REF_RE.test(ref)) continue;
-      const target = path.resolve(path.dirname(page), ref.split(/[?#]/)[0]);
+      // A leading "/" in an extension page means the *package* root (the page is
+      // served from the extension origin), so it must not be resolved against
+      // the filesystem root — doing that reported a perfectly valid
+      // `src="/icons/icon32.png"` as escaping the package.
+      const clean = ref.split(/[?#]/)[0];
+      const target = clean.startsWith('/')
+        ? path.join(outDir, clean.replace(/^\/+/, ''))
+        : path.resolve(path.dirname(page), clean);
       if (target !== outDir && !target.startsWith(outDir + path.sep)) {
         problems.push(`${path.relative(outDir, page)} -> ${ref} (escapes the package)`);
       } else if (!fs.existsSync(target)) {
@@ -173,21 +182,40 @@ function validateScriptSyntax(outDir) {
   }
 }
 
+// Static `import`/`export … from`, side-effect `import '…'`, and dynamic `import('…')`.
+// The dynamic form is matched separately because it is a call, not a declaration.
 const STATIC_IMPORT_RE = /(?:^|[\s;])(?:import|export)\s+(?:[^'"]*?\sfrom\s*)?['"]([^'"]+)['"]/g;
+const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
 
 /**
  * Syntax checking does not resolve module specifiers, so a renamed file would
- * only fail later as "Failed to load extension" inside the browser. Every
- * relative import has to point at a file that actually shipped.
+ * only fail later as "Failed to load extension" inside the browser.
+ *
+ * Two shapes are easy to miss and both are fatal at runtime:
+ *   * a **bare** specifier (`'lib/i18n.js'`) — there is no import map in an
+ *     extension page, so it throws "Failed to resolve module specifier" the
+ *     moment the page loads;
+ *   * a **dynamic** import, which only fails when that line runs — possibly
+ *     months after release, on a code path nobody exercised.
  */
 function validateModuleImports(outDir) {
   const problems = [];
   for (const file of collectFiles(outDir, '.js')) {
     const source = fs.readFileSync(file, 'utf8');
-    for (const match of source.matchAll(STATIC_IMPORT_RE)) {
-      const spec = match[1];
-      if (!spec.startsWith('.')) continue;
-      const target = path.resolve(path.dirname(file), spec);
+    const specs = new Set();
+    for (const re of [STATIC_IMPORT_RE, DYNAMIC_IMPORT_RE]) {
+      for (const match of source.matchAll(re)) specs.add(match[1]);
+    }
+    for (const spec of specs) {
+      // A scheme (http:, data:, chrome:) is not ours to resolve.
+      if (/^[a-z][a-z0-9+.-]*:/i.test(spec)) continue;
+      if (!spec.startsWith('.') && !spec.startsWith('/')) {
+        problems.push(`${path.relative(outDir, file)} -> ${spec} (bare specifier, no import map)`);
+        continue;
+      }
+      const target = spec.startsWith('/')
+        ? path.join(outDir, spec.replace(/^\/+/, ''))
+        : path.resolve(path.dirname(file), spec);
       if (!target.startsWith(outDir + path.sep) || !fs.existsSync(target)) {
         problems.push(`${path.relative(outDir, file)} -> ${spec}`);
       }

@@ -164,12 +164,16 @@ function normalizeProxy(raw) {
 }
 
 /**
+ * Validate an `all-proxy` value.
+ *
  * Aria2 normalises the proxy itself (OptionHandlerImpl.cc): it accepts an
- * `http://`, `https://` or `ftp://` prefix, rewrites the scheme to `http` and
- * stores the result as a plain-HTTP proxy. So `https://` here means "an HTTP
- * proxy reached over plain TCP" — it must stay accepted, and rejecting it would
- * break configurations aria2 handles fine. SOCKS is rejected because aria2
- * cannot use it for `--all-proxy` at all.
+ * `http://` or `https://` prefix, rewrites the scheme to `http` and stores the
+ * result as a plain-HTTP proxy. So `https://` here means "an HTTP proxy reached
+ * over plain TCP" — it must stay accepted, and rejecting it would break
+ * configurations aria2 handles fine. An `ftp://` prefix is accepted by aria2 as
+ * well, but this UI only offers HTTP/HTTPS and `parseHttpUrl` is what keeps a
+ * `javascript:`-style value out, so ftp is rejected here deliberately.
+ * SOCKS is rejected because aria2 cannot use it for `--all-proxy` at all.
  */
 export function validateProxy(raw) {
   const normalized = normalizeProxy(raw);
