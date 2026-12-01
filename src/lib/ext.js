@@ -185,7 +185,12 @@ export function validateProxy(raw) {
   if (!parsed || (parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
     return { ok: false, value: normalized, errorKey: 'errInvalidProxy' };
   }
-  return { ok: true, value: normalized };
+  // aria2 matches the scheme with a byte-wise, case-sensitive prefix test
+  // (`util::startsWith(optarg, "http://")`), so "HTTP://host" would be stored
+  // verbatim and then read back as host "HTTP" — validation passes, every
+  // request fails. Lower-case just the scheme; the host is already lower-cased
+  // by the URL parser and userinfo/path must keep their case.
+  return { ok: true, value: normalized.replace(/^([A-Za-z]+):\/\//, (m, scheme) => `${scheme.toLowerCase()}://`) };
 }
 
 export function getSafeProxy(raw) {

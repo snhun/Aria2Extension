@@ -89,7 +89,18 @@ function formatBytes(bytes) {
     v /= 1024;
     i++;
   }
-  return `${v.toFixed(1)} ${BYTE_UNITS[i]}`;
+  // Round *before* the unit is final. Picking the unit from the raw value and
+  // then rounding to one decimal printed "1024.0 KB" for anything in
+  // [1048570, 1048576) instead of "1.0 MB" — a value that reads as a bug to
+  // anyone looking at a download that is exactly 1 MiB minus a few bytes.
+  // Promoting on the rounded value keeps every printed number below 1024.
+  let rounded = Number(v.toFixed(1));
+  if (rounded >= 1024 && i < BYTE_UNITS.length - 1) {
+    v /= 1024;
+    i++;
+    rounded = Number(v.toFixed(1));
+  }
+  return `${rounded.toFixed(1)} ${BYTE_UNITS[i]}`;
 }
 
 function magnetDisplayName(uri) {
@@ -112,6 +123,48 @@ const METADATA_PREFIX = '[METADATA]';
 const isPlaceholderName = (name) => name.startsWith(METADATA_PREFIX);
 const stripPlaceholderName = (name) => (isPlaceholderName(name) ? name.slice(METADATA_PREFIX.length).trim() : name);
 
+/**
+ * The file name aria2 will use, taken from the *file entry* rather than its path.
+ *
+ * `files[0].path` is the full target path, so for a task whose name is not known
+ * yet it is just the download directory (`/downloads/`) and `extractFilename()`
+ * dutifully returns the directory's own name — which then showed up as the task
+ * title, and worse, was fed back as `out` on retry (renaming the download to
+ * "downloads"). `files[0].uris[0].uri` is the *file* URI with the trailing path
+ * segment removed (aria2's `FileEntry::getBasename`), which is exactly the name.
+ * Only when that is unusable does the path get consulted, and then only if it
+ * actually names a file rather than a directory.
+ *
+ * SECURITY: this value can be handed to aria2 as `out`, and aria2 treats `out`
+ * as a path relative to `--dir` with no validation of its own (manual: "always
+ * relative to the directory given in --dir"). A URI such as
+ * `http://host/%2e%2e%2f.bashrc` percent-decodes to `../.bashrc` and would let a
+ * remote server choose where the file lands. So the result is reduced to a bare
+ * final segment, and anything that is still not a plain file name is dropped.
+ */
+function fileEntryName(file) {
+  const uriName = text(file?.uris?.[0]?.uri);
+  if (uriName) {
+    const base = extractFilename(uriName.split(/[?#]/)[0]);
+    if (base && !base.endsWith(':')) {
+      let decoded = base;
+      try {
+        decoded = decodeURIComponent(base);
+      } catch {}
+      // Re-run the basename reduction *after* decoding, then re-check: decoding
+      // can reintroduce separators (`%2f`), dot segments and control characters
+      // that the raw URI never contained.
+      const safe = extractFilename(decoded);
+      if (safe) return safe;
+    }
+  }
+  // `path` is a directory when it ends in a separator; extractFilename() strips
+  // that and would hand back the directory name, so check the raw value first.
+  const rawPath = text(file?.path);
+  if (!rawPath || /[\\/]$/.test(rawPath)) return '';
+  return extractFilename(rawPath);
+}
+
 function getTaskName(task) {
   // Every field below comes from the RPC peer, so never trust its type: an
   // unexpected shape must degrade the label, not blow up the whole list.
@@ -119,9 +172,8 @@ function getTaskName(task) {
   if (btName && !isPlaceholderName(btName)) return btName;
 
   const file = task.files?.[0];
-  const filePath = text(file?.path);
+  const fileBase = fileEntryName(file);
   const rawUri = text(file?.uris?.[0]?.uri);
-  const fileBase = extractFilename(filePath);
 
   if (fileBase && !isPlaceholderName(fileBase)) return fileBase;
 
@@ -133,14 +185,6 @@ function getTaskName(task) {
   const stripped = stripPlaceholderName(btName) || stripPlaceholderName(fileBase);
   if (stripped) return stripped;
 
-  const base = extractFilename(rawUri.split(/[?#]/)[0]);
-  if (base && !base.endsWith(':')) {
-    try {
-      return decodeURIComponent(base);
-    } catch {
-      return base;
-    }
-  }
   return task.gid;
 }
 
@@ -171,6 +215,33 @@ function applyCardBusy(ref, busy) {
   ref.toggleBtn.disabled = busy;
   ref.retryBtn.disabled = busy;
   ref.delBtn.disabled = busy;
+}
+
+/**
+ * Give each per-task button an accessible name that includes the task.
+ *
+ * The visible label is a bare verb ("Pause", "Delete"), which is fine next to a
+ * card but meaningless when a screen reader lists the buttons, and ambiguous
+ * when the same verb appears on twenty cards. `title` carries the same string so
+ * a sighted user hovering the button also sees which task it acts on.
+ */
+function applyActionLabels(ref) {
+  const name = ref.name || ref.gid;
+  // The toggle verb depends on the status: the button starts hidden and without
+  // any text for a finished task, so fall back to the label the *current* status
+  // would give it rather than skipping the button (which left it unlabelled).
+  const toggleLabel = ref.toggleBtn.textContent
+    || (ref.status === 'paused' ? labels.btnResume : labels.btnPause);
+  for (const [btn, label] of [
+    [ref.toggleBtn, toggleLabel],
+    [ref.retryBtn, labels.btnRetry],
+    [ref.delBtn, labels.btnDelete]
+  ]) {
+    if (!btn || !label) continue;
+    const full = t('taskActionLabel', [label, name]);
+    btn.setAttribute('aria-label', full);
+    btn.title = full;
+  }
 }
 
 /** base64 of a byte array, chunked so large torrents cannot blow the stack. */
@@ -298,6 +369,13 @@ function createTaskNode(gid) {
 
   actions.append(toggleBtn, retryBtn, delBtn);
   card.append(head, meta, bar, actions);
+  // The card is a group so a screen reader announces the task name together with
+  // the three buttons below it, instead of reading "Pause, Retry, Delete" with no
+  // idea which download they belong to (there can be twenty cards on screen).
+  // The name is also applied to each button as a suffix; `aria-labelledby` would
+  // be enough in a perfect AT, but a per-button label survives a card whose name
+  // is still the gid placeholder.
+  card.setAttribute('role', 'group');
 
   return {
     gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, retryBtn, delBtn,
@@ -330,7 +408,6 @@ function updateTaskNode(ref, task) {
   const uris = singleFile && Array.isArray(files[0]?.uris)
     ? files[0].uris.map((entry) => text(entry?.uri)).filter(Boolean)
     : [];
-  const filePath = text(files[0]?.path);
   ref.uris = uris;
   const canRetry = uris.length > 0;
   // live = edit the running task through aria2.changeOption;
@@ -339,8 +416,11 @@ function updateTaskNode(ref, task) {
   const modeChanged = ref.proxyMode !== proxyMode;
   ref.proxyMode = proxyMode;
   if (canRetry) {
-    // Never re-download into a "[METADATA]…" name.
-    const retryBase = extractFilename(filePath);
+    // `out` must be a *file* name: the old code took it from the full path, so a
+    // task whose path was only the download directory re-queued as "out=downloads"
+    // and aria2 wrote the file under that name. `fileEntryName()` never returns a
+    // directory, and a "[METADATA]…" placeholder is not a name either.
+    const retryBase = fileEntryName(files[0]);
     ref.retryOut = retryBase && !isPlaceholderName(retryBase) ? retryBase : '';
   } else if (ref.retryOut) {
     ref.retryOut = '';
@@ -357,6 +437,8 @@ function updateTaskNode(ref, task) {
   if (nameChanged) {
     ref.name = name;
     ref.nameEl.textContent = name;
+    ref.card.setAttribute('aria-label', name);
+    applyActionLabels(ref);
   }
   if (nameChanged || modeChanged) {
     ref.nameEl.title = isEditable
@@ -391,6 +473,8 @@ function updateTaskNode(ref, task) {
     } else {
       ref.toggleBtn.style.display = 'none';
     }
+    // The verb changed (Pause <-> Resume), so the accessible name has to follow.
+    applyActionLabels(ref);
   }
 
   const errorMessage = status === 'error' ? describeFailure(task) : '';

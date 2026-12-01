@@ -1,0 +1,424 @@
+/**
+ * Behavioural tests for src/lib/rpc.js — the aria2 JSON-RPC client — against a
+ * mocked `globalThis.fetch`.
+ *
+ * rpc.js reads the *global* `fetch` at request time (no captured reference), so
+ * swapping `globalThis.fetch` is enough to intercept every call. Each section
+ * installs its own mock, which also resets the capture list; the real fetch is
+ * put back at the very end.
+ *
+ * There is no `chrome.i18n` under Node, so `t()` falls back to its key
+ * (src/lib/i18n.js: `getMessage(key) || key`). The assertions below therefore
+ * compare error messages against those keys ('errTimeout', 'errBadRpcResponse',
+ * ...): that pins *which* user-facing message the client chose, without
+ * depending on the locale files or on the browser.
+ */
+import assert from 'node:assert/strict';
+import { Aria2RPC } from '../src/lib/rpc.js';
+
+const RPC_URL = 'http://127.0.0.1:6800/jsonrpc';
+
+// --------------------------------------------------------------- fetch harness
+const realFetch = globalThis.fetch;
+let captured = [];
+
+/**
+ * Install a fetch stand-in. `handler(entry)` receives the parsed request and
+ * returns (or resolves to) a fetch-like response object.
+ */
+function installFetch(handler) {
+  captured = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const entry = {
+      url: String(url),
+      init,
+      body: init.body === undefined ? undefined : JSON.parse(String(init.body))
+    };
+    captured.push(entry);
+    return handler(entry);
+  };
+}
+function uninstallFetch() {
+  globalThis.fetch = realFetch;
+}
+/** A successful transport response carrying a JSON-RPC envelope. */
+const jsonResponse = (payload, { ok = true, status = 200 } = {}) => ({ ok, status, json: async () => payload });
+/** A response whose body is not JSON at all (an HTML error page, a proxy splash). */
+const nonJsonResponse = ({ ok = true, status = 200 } = {}) => ({
+  ok,
+  status,
+  json: async () => { throw new SyntaxError('Unexpected token < in JSON at position 0'); }
+});
+/** A JSON-RPC success envelope around `result`. */
+const resultResponse = (result) => jsonResponse({ jsonrpc: '2.0', id: '1', result });
+/** Await a promise without letting a rejection abort the script. */
+async function capture(promise) {
+  try {
+    return { value: await promise, error: null };
+  } catch (error) {
+    return { value: undefined, error };
+  }
+}
+/** The four calls merged into one system.multicall request. */
+const batchOf = (entry) => entry.body.params[0];
+
+// -------------------------------------------------------- request shape / token
+// aria2 needs `method` + `params`; the secret is a *positional* parameter
+// ("token:<secret>"), which is why it has to be prepended on every method call
+// rather than set once on the client.
+installFetch(() => resultResponse({ version: '1.37.0' }));
+const plain = new Aria2RPC(RPC_URL);
+const version = await plain.getVersion();
+assert.equal(version.version, '1.37.0', 'the JSON-RPC result object is handed back to the caller');
+assert.equal(captured.length, 1, 'one method call is one HTTP request');
+assert.equal(captured[0].url, RPC_URL, 'the request goes to the configured endpoint');
+assert.equal(captured[0].init.method, 'POST', 'aria2 JSON-RPC is POST-only');
+assert.equal(captured[0].init.cache, 'no-store', 'a polled RPC response must not be served from the HTTP cache');
+assert.equal(captured[0].init.credentials, 'omit', 'the extension never sends ambient cookies to the RPC host');
+assert.equal(captured[0].init.headers['Content-Type'], 'application/json', 'the body is announced as JSON');
+assert.equal(captured[0].init.headers.Authorization, undefined, 'a credential-free endpoint gets no Authorization header');
+assert.equal(captured[0].body.jsonrpc, '2.0', 'the envelope is JSON-RPC 2.0');
+assert.equal(captured[0].body.method, 'aria2.getVersion', 'the method name is passed through');
+assert.equal(typeof captured[0].body.id, 'string', 'the request id is a string (aria2 rejects numeric ids in some builds)');
+assert.deepEqual(captured[0].body.params, [], 'no token parameter when the secret is empty');
+assert.ok(captured[0].init.signal instanceof AbortSignal, 'every request carries an abort signal');
+// Ids increase so a late reply can never be mistaken for the current one.
+await plain.getVersion();
+assert.notEqual(captured[1].body.id, captured[0].body.id, 'successive requests carry different ids');
+
+// The token is added by the client, not by the caller, and it must be the first
+// parameter — aria2 reads it positionally.
+installFetch(() => resultResponse('ok'));
+const withSecret = new Aria2RPC(RPC_URL, 's3cret');
+await withSecret.getVersion();
+assert.deepEqual(captured[0].body.params, ['token:s3cret'], 'a configured secret is prepended as token:<secret>');
+await withSecret.addUri('https://example.com/f.zip', { out: 'f.zip' });
+assert.deepEqual(captured[1].body.params, ['token:s3cret', ['https://example.com/f.zip'], { out: 'f.zip' }], 'the token does not replace the real parameters');
+// Adding a task takes a *list* of URIs (mirrors are one task); a single string is
+// wrapped, and a list is passed through.
+await withSecret.addUri(['https://a.example/f.zip', 'https://b.example/f.zip']);
+assert.deepEqual(captured[2].body.params[1], ['https://a.example/f.zip', 'https://b.example/f.zip'], 'an array of mirrors is passed through unchanged');
+// An empty or whitespace-only secret must not produce a bare "token:" parameter:
+// aria2 would treat it as a secret mismatch and every call would fail.
+installFetch(() => resultResponse('ok'));
+const emptySecret = new Aria2RPC(RPC_URL, '   ');
+assert.equal(emptySecret.secret, '', 'a whitespace-only secret normalises to empty');
+await emptySecret.getVersion();
+assert.deepEqual(captured[0].body.params, [], 'a whitespace-only secret sends no token parameter');
+assert.equal(JSON.stringify(captured[0].body).includes('token'), false, 'no token: parameter leaks into the request when the secret is empty');
+const noSecret = new Aria2RPC(RPC_URL);
+assert.equal(noSecret.secret, '', 'the default secret is empty');
+assert.equal(JSON.stringify(noSecret._withToken(['x'])), JSON.stringify(['x']), 'the token helper is a no-op without a secret');
+
+// ------------------------------------------------------------- multicall shape
+// The popup's poll is one HTTP round trip: four aria2 methods merged with the
+// token prepended per call, not once at the top level.
+installFetch(() => resultResponse([[], [], [], []]));
+const dashboardClient = new Aria2RPC(RPC_URL);
+await dashboardClient.fetchDashboard();
+assert.equal(captured[0].body.method, 'system.multicall', 'the dashboard poll uses system.multicall');
+assert.equal(captured[0].body.params.length, 1, 'system.multicall takes exactly one argument: the call list');
+const batch = batchOf(captured[0]);
+assert.equal(Array.isArray(batch), true, 'the multicall argument is an array of calls');
+assert.equal(batch.length, 4, 'exactly four aria2 methods are merged into one request');
+assert.deepEqual(batch.map((call) => call.methodName), ['aria2.getGlobalStat', 'aria2.tellActive', 'aria2.tellWaiting', 'aria2.tellStopped'], 'the batch asks for the global stat plus the three task lists');
+assert.deepEqual(batch[0].params, [], 'getGlobalStat takes no parameters and gets no token without a secret');
+assert.equal(batch[1].params.length, 1, 'tellActive is called with a single argument: the key list');
+assert.equal(Array.isArray(batch[1].params[0]), true, 'the key list is an array, which is what aria2 expects');
+assert.deepEqual(batch[2].params.slice(0, 2), [0, 20], 'tellWaiting starts at offset 0 with the default page size');
+assert.deepEqual(batch[3].params.slice(0, 2), [-1, 20], 'tellStopped uses offset -1, i.e. the newest N records');
+// Every list request must ask for the same field set: the popup renders one card
+// per row from a single shared shape, so a field missing from one of the three
+// lists would render as a differently-shaped card.
+assert.deepEqual(batch[1].params[0], batch[2].params[2], 'tellActive and tellWaiting ask for the same task fields');
+assert.deepEqual(batch[2].params[2], batch[3].params[2], 'tellWaiting and tellStopped ask for the same task fields');
+for (const field of ['gid', 'status', 'totalLength', 'completedLength', 'downloadSpeed', 'files', 'bittorrent', 'errorCode', 'errorMessage']) {
+  assert.equal(batch[1].params[0].includes(field), true, `the poll asks for ${field}, which the popup renders`);
+}
+// With a secret the token goes into *each* call, not once around the batch.
+installFetch(() => resultResponse([[], [], [], []]));
+await new Aria2RPC(RPC_URL, 's3cret').fetchDashboard();
+const secureBatch = batchOf(captured[0]);
+assert.deepEqual(secureBatch.map((call) => call.params[0]), ['token:s3cret', 'token:s3cret', 'token:s3cret', 'token:s3cret'], 'every merged call carries the token');
+assert.deepEqual(secureBatch[2].params.slice(1, 3), [0, 20], 'the token is prepended, it does not replace the waiting offset');
+
+// ------------------------------------------------------------- result shaping
+// aria2 answers a multicall with one `[result]` array per call. Anything missing
+// must degrade to an empty value: the popup renders every field itself.
+installFetch(() => resultResponse([[], [], [], []]));
+const emptyDash = await new Aria2RPC(RPC_URL).fetchDashboard();
+assert.deepEqual(emptyDash, { stat: {}, active: [], waiting: [], stopped: [] }, 'a missing stat degrades to {} and missing lists to []');
+const stat = { downloadSpeed: '1024', numActive: '1' };
+installFetch(() => resultResponse([[stat], [[{ gid: 'a' }]], [[{ gid: 'b' }]], []]));
+const filledDash = await new Aria2RPC(RPC_URL).fetchDashboard();
+assert.deepEqual(filledDash.stat, stat, 'the global stat object is returned as-is');
+assert.equal(filledDash.active[0].gid, 'a', 'active tasks come from the second call');
+assert.equal(filledDash.waiting[0].gid, 'b', 'waiting tasks come from the third call');
+assert.deepEqual(filledDash.stopped, [], 'an empty stopped list stays an empty array');
+// A single "gid" string result (aria2.addUri) is returned untouched.
+installFetch(() => resultResponse('gid123'));
+assert.equal(await new Aria2RPC(RPC_URL).addUri('https://example.com/f.zip'), 'gid123', 'addUri hands back the gid string');
+
+// ------------------------------------------------------------ error reporting
+// aria2 reports a *per-call* failure inside system.multicall as an object
+// ({code, message}) in the slot where the array would be. Reading that slot as
+// a task list is how a broken (or unauthenticated) aria2 ends up rendering as an
+// empty, healthy popup.
+installFetch(() => resultResponse([{ code: 1, message: 'No such method' }, [], [], []]));
+const perCallError = await capture(new Aria2RPC(RPC_URL).fetchDashboard());
+assert.ok(perCallError.error, 'a per-call error object rejects the dashboard request');
+assert.equal(perCallError.error.message, 'No such method', 'the per-call error message is surfaced verbatim');
+assert.equal(perCallError.error.name, 'RpcError', 'errors are RpcError instances so callers can recognise them');
+// The error can appear in any slot, not only in the first one.
+installFetch(() => resultResponse([[], [], { code: 3, message: 'Resource not found' }, []]));
+const laterSlotError = await capture(new Aria2RPC(RPC_URL).fetchDashboard());
+assert.equal(laterSlotError.error?.message, 'Resource not found', 'a per-call error in any slot rejects the dashboard request');
+// A code with no message still has to produce an error, not an empty list. The
+// message text is the i18n key for "Error code $1" (t() falls back to the key
+// under Node), so what this pins is that the code path is taken at all.
+installFetch(() => resultResponse([{ code: 9 }, [], [], []]));
+const codeOnlyError = await capture(new Aria2RPC(RPC_URL).fetchDashboard());
+assert.ok(codeOnlyError.error, 'a per-call error carrying only a code still rejects');
+assert.equal(codeOnlyError.error.message, 'errCode', 'a code-only error is reported through the errCode message');
+
+// -------------------------------------------------------- envelope-level errors
+// A top-level `error` object (bad method, bad params, auth failure) must reject.
+// The message deliberately avoids "unauthorized"/"failed to fetch" so this test
+// pins the plumbing, not the message remapping covered further down.
+installFetch(() => jsonResponse({ jsonrpc: '2.0', id: '1', error: { code: -32601, message: 'No such method.' } }));
+const envelopeError = await capture(new Aria2RPC(RPC_URL).getVersion());
+assert.equal(envelopeError.error?.message, 'No such method.', 'a top-level error object rejects with its message');
+// A response with neither `result` nor `error` is not a JSON-RPC response.
+installFetch(() => jsonResponse({ jsonrpc: '2.0', id: '1' }));
+assert.equal((await capture(new Aria2RPC(RPC_URL).getVersion())).error?.message, 'errBadRpcResponse', 'a response with no result key is rejected as a bad response');
+// A body that is not JSON at all (a reverse proxy's HTML error page) is the same
+// class of failure and must not escape as a raw SyntaxError.
+installFetch(() => nonJsonResponse());
+assert.equal((await capture(new Aria2RPC(RPC_URL).getVersion())).error?.message, 'errBadRpcResponse', 'a non-JSON body is reported as a bad RPC response');
+// JSON, but not an object.
+for (const payload of [null, 'ok', 42]) {
+  installFetch(() => jsonResponse(payload));
+  assert.equal((await capture(new Aria2RPC(RPC_URL).getVersion())).error?.message, 'errBadRpcResponse', `a JSON body of ${JSON.stringify(payload)} is reported as a bad RPC response`);
+}
+// `result` for a multicall must be an array; anything else is unusable.
+for (const badResult of [{}, 'nope', 42, null]) {
+  installFetch(() => resultResponse(badResult));
+  assert.equal((await capture(new Aria2RPC(RPC_URL).fetchDashboard())).error?.message, 'errBadRpcResponse', `a non-array multicall result (${JSON.stringify(badResult)}) is rejected`);
+}
+// Fewer slots than calls means the batch was truncated: partial data would show
+// a wrong task list, so it is rejected as a whole.
+for (const shortResult of [[], [[{}]], [[{}], [], []]]) {
+  installFetch(() => resultResponse(shortResult));
+  assert.equal((await capture(new Aria2RPC(RPC_URL).fetchDashboard())).error?.message, 'errBadRpcResponse', `a multicall result with ${shortResult.length} of 4 slots is rejected`);
+}
+
+// ------------------------------------------------------------------ HTTP status
+// A 401 almost always means "wrong rpc-secret or wrong Basic credentials", which
+// deserves its own message instead of a generic HTTP failure.
+installFetch(() => nonJsonResponse({ ok: false, status: 401 }));
+assert.equal((await capture(new Aria2RPC(RPC_URL).getVersion())).error?.message, 'errUnauthorized', 'HTTP 401 without a JSON body reports the unauthorized message');
+installFetch(() => jsonResponse({ error: { code: 1, message: 'Unauthorized' } }, { ok: false, status: 401 }));
+assert.equal((await capture(new Aria2RPC(RPC_URL).getVersion())).error?.message, 'errUnauthorized', 'HTTP 401 with a JSON body still reports the unauthorized message');
+// For any other status the JSON error detail from the reverse proxy wins, because
+// that is the only text that says *why* ("no route to host", ...).
+installFetch(() => jsonResponse({ error: { message: 'aria2 is not running' } }, { ok: false, status: 502 }));
+assert.equal((await capture(new Aria2RPC(RPC_URL).getVersion())).error?.message, 'aria2 is not running', 'a non-ok status with a JSON error body uses that detail');
+installFetch(() => jsonResponse({ error: { code: 7 } }, { ok: false, status: 403 }));
+assert.equal((await capture(new Aria2RPC(RPC_URL).getVersion())).error?.message, 'errCode', 'a JSON error body with only a code is reported through errCode');
+// Without a JSON body the status itself is all we have.
+installFetch(() => nonJsonResponse({ ok: false, status: 500 }));
+assert.equal((await capture(new Aria2RPC(RPC_URL).getVersion())).error?.message, 'HTTP 500', 'a non-ok status without a JSON body keeps the status in the message');
+
+// ---------------------------------------------------------------------- timeout
+// A hung socket (or a proxy accepting the connection and never answering) must
+// end in the timeout message, not in a promise that never settles: the popup's
+// poll loop awaits this call. 500 ms is the constructor's floor, so this is as
+// fast as the client will ever give up.
+installFetch((entry) => new Promise((_, reject) => {
+  entry.init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+}));
+const slowClient = new Aria2RPC(RPC_URL, '', 500);
+assert.equal(slowClient.timeoutMs, 500, 'a custom timeout is honoured down to the 500 ms floor');
+const startedAt = Date.now();
+const timedOut = await capture(slowClient.getVersion());
+const elapsed = Date.now() - startedAt;
+assert.ok(timedOut.error, 'a request that never settles must reject instead of hanging');
+assert.equal(timedOut.error?.message, 'errTimeout', 'a timed-out request reports the timeout message, not an abort');
+assert.ok(elapsed >= 400, `the timeout fired after roughly the configured 500 ms (saw ${elapsed} ms)`);
+assert.ok(elapsed < 3000, `the timeout does not fall back to the default 3500 ms (saw ${elapsed} ms)`);
+// The constructor clamps its own timeout so a bad config value cannot disable it.
+assert.equal(new Aria2RPC(RPC_URL, '', 100).timeoutMs, 3500, 'a timeout below the 500 ms floor falls back to the default');
+assert.equal(new Aria2RPC(RPC_URL, '', 999999).timeoutMs, 30000, 'a huge timeout is clamped to 30 s');
+assert.equal(new Aria2RPC(RPC_URL, '', 'abc').timeoutMs, 3500, 'an unparsable timeout falls back to the default');
+
+// --------------------------------------------------------------- abort handling
+// Cancelling the poll must cancel the request. An AbortError is control flow for
+// the caller (the popup stops polling on it), so it must never be rewritten into
+// a user-visible "request failed" message.
+installFetch(() => resultResponse('never reached'));
+const preAborted = new AbortController();
+preAborted.abort();
+const preAbortedResult = await capture(new Aria2RPC(RPC_URL).call('aria2.getVersion', [], preAborted.signal));
+assert.ok(preAbortedResult.error, 'an already-aborted signal rejects');
+assert.equal(preAbortedResult.error.name, 'AbortError', 'an already-aborted signal rejects with AbortError, not an RpcError');
+assert.equal(captured.length, 0, 'an already-aborted signal does not send a request at all');
+// Mid-flight abort: the signal is handed to fetch, so the socket is torn down.
+installFetch((entry) => new Promise((_, reject) => {
+  entry.init.signal.addEventListener('abort', () => reject(new DOMException('The user aborted a request.', 'AbortError')), { once: true });
+}));
+const inflight = new AbortController();
+const pendingCall = new Aria2RPC(RPC_URL).call('aria2.getVersion', [], inflight.signal);
+assert.equal(captured.length, 1, 'the request is in flight before the abort');
+inflight.abort();
+const abortedResult = await capture(pendingCall);
+assert.ok(abortedResult.error, 'aborting mid-flight rejects the call');
+assert.equal(abortedResult.error.name, 'AbortError', 'a mid-flight abort propagates AbortError, not a generic error');
+assert.notEqual(abortedResult.error.message, 'errTimeout', 'a caller abort is not reported as a timeout');
+assert.notEqual(abortedResult.error.name, 'RpcError', 'a caller abort is not wrapped in an RpcError');
+// An abort after a successful response has no effect on the resolved value.
+installFetch(() => resultResponse({ version: '1' }));
+const lateAbort = new AbortController();
+assert.equal((await new Aria2RPC(RPC_URL).call('aria2.getVersion', [], lateAbort.signal)).version, '1', 'a signal that aborts later does not affect a completed call');
+lateAbort.abort();
+
+// ------------------------------------------------------- endpoint credentials
+// `fetch()` refuses a URL that carries userinfo, so credentials embedded in the
+// RPC URL (documented in the README) have to become an Authorization header on a
+// credential-free endpoint.
+installFetch(() => resultResponse({ version: '1' }));
+await new Aria2RPC('http://user:pw@127.0.0.1:6800/jsonrpc').getVersion();
+assert.equal(captured[0].url, 'http://127.0.0.1:6800/jsonrpc', 'the request URL carries no userinfo');
+assert.equal(captured[0].init.headers.Authorization?.startsWith('Basic '), true, 'embedded credentials become a Basic Authorization header');
+assert.equal(atob(captured[0].init.headers.Authorization.slice('Basic '.length)), 'user:pw', 'the Basic header decodes to user:pw');
+// Percent-encoded credentials are decoded before encoding, otherwise a password
+// containing ":" or "@" would arrive mangled (basic auth splits on the first ":").
+installFetch(() => resultResponse({ version: '1' }));
+await new Aria2RPC('http://us%40er:p%3Aw@127.0.0.1:6800/jsonrpc').getVersion();
+assert.equal(atob(captured[0].init.headers.Authorization.slice('Basic '.length)), 'us@er:p:w', 'percent-encoded credentials are decoded before base64 encoding');
+// Non-ASCII credentials must be UTF-8 encoded; btoa alone would throw on them.
+installFetch(() => resultResponse({ version: '1' }));
+await new Aria2RPC('http://us%C3%A9r:p%C3%A4%3Ass@127.0.0.1:6800/jsonrpc').getVersion();
+const utf8Header = atob(captured[0].init.headers.Authorization.slice('Basic '.length));
+const utf8Decoded = new TextDecoder().decode(Uint8Array.from(utf8Header, (ch) => ch.charCodeAt(0)));
+assert.equal(utf8Decoded, 'usér:pä:ss', 'non-ASCII credentials are base64-encoded as UTF-8');
+// A username without a password still authenticates.
+installFetch(() => resultResponse({ version: '1' }));
+await new Aria2RPC('http://user@127.0.0.1:6800/jsonrpc').getVersion();
+assert.equal(atob(captured[0].init.headers.Authorization.slice('Basic '.length)), 'user:', 'a username without a password becomes "user:"');
+// If base64 is unavailable the request must still go out unauthenticated rather
+// than throwing from the constructor.
+const realBtoa = globalThis.btoa;
+globalThis.btoa = () => { throw new Error('btoa unavailable'); };
+try {
+  installFetch(() => resultResponse({ version: '1' }));
+  const degraded = await capture(new Aria2RPC('http://user:pw@127.0.0.1:6800/jsonrpc').getVersion());
+  assert.equal(degraded.error, null, 'a missing base64 implementation cannot break the RPC client');
+  assert.equal(captured[0].init.headers.Authorization, undefined, 'without base64 the request is sent unauthenticated');
+  assert.equal(captured[0].url, 'http://127.0.0.1:6800/jsonrpc', 'the endpoint is still credential-free when base64 fails');
+} finally {
+  globalThis.btoa = realBtoa;
+}
+
+// ------------------------------------------------------------------ invalid URL
+// An invalid endpoint must fail before any network activity: the RPC host is a
+// user-supplied string and a nonsense one has to be an instant, named error.
+for (const badUrl of ['', '   ', 'ftp://127.0.0.1/jsonrpc', 'not a url', 'javascript:alert(1)', 'file:///tmp/socket', undefined, null, 42]) {
+  installFetch(() => resultResponse('unreachable'));
+  const badClient = new Aria2RPC(badUrl);
+  const invalid = await capture(badClient.getVersion());
+  assert.ok(invalid.error, `an invalid RPC URL (${JSON.stringify(badUrl)}) is rejected`);
+  assert.equal(invalid.error?.message, 'errInvalidRpcUrl', `an invalid RPC URL (${JSON.stringify(badUrl)}) reports the invalid-URL message`);
+  assert.equal(captured.length, 0, `an invalid RPC URL (${JSON.stringify(badUrl)}) never reaches fetch`);
+}
+// A whitespace-padded but valid URL is accepted (the options page trims, storage
+// may not).
+installFetch(() => resultResponse({ version: '1' }));
+await new Aria2RPC('  http://127.0.0.1:6800/jsonrpc  ').getVersion();
+assert.equal(captured[0].url, RPC_URL, 'a padded endpoint is trimmed before the request');
+
+// ------------------------------------------------------- dashboard page clamping
+// The page sizes come from the popup, but the client is the last line of defence:
+// aria2 would happily be asked for 5000 records, and a 0/negative/NaN limit would
+// come back as "everything" or as an error.
+async function dashboardParams(maxWaiting, maxStopped) {
+  installFetch(() => resultResponse([[], [], [], []]));
+  await new Aria2RPC(RPC_URL).fetchDashboard(maxWaiting, maxStopped);
+  const calls = batchOf(captured[0]);
+  return { waiting: calls[2].params.slice(0, 2), stopped: calls[3].params.slice(0, 2) };
+}
+assert.deepEqual(await dashboardParams(5, 3), { waiting: [0, 5], stopped: [-1, 3] }, 'explicit page sizes are passed through');
+assert.deepEqual(await dashboardParams(0, 5), { waiting: [0, 20], stopped: [-1, 5] }, 'a zero waiting limit falls back to the default, not to 0');
+assert.deepEqual(await dashboardParams(5000, 5000), { waiting: [0, 1000], stopped: [-1, 1000] }, 'a huge page size is clamped to 1000');
+assert.deepEqual(await dashboardParams(-5, -5), { waiting: [0, 20], stopped: [-1, 20] }, 'a negative page size falls back to the default');
+assert.deepEqual(await dashboardParams('7', '9'), { waiting: [0, 7], stopped: [-1, 9] }, 'numeric strings are accepted (values may come from storage)');
+assert.deepEqual(await dashboardParams('abc', undefined), { waiting: [0, 20], stopped: [-1, 20] }, 'an unparsable page size falls back to the default');
+
+// ------------------------------------------------------------- bulk operations
+// Removing stopped records is one multicall: the popup's "clear all" must not
+// turn into N round trips, and a record that vanished between the poll and the
+// click must not fail the whole batch.
+installFetch(() => resultResponse([[0], [0]]));
+const removed = await new Aria2RPC(RPC_URL).removeResults(['g1', '', null, 42, 'g2']);
+assert.equal(captured.length, 1, 'all gids are removed in a single request');
+assert.equal(captured[0].body.method, 'system.multicall', 'bulk removal uses system.multicall');
+const removalBatch = batchOf(captured[0]);
+assert.equal(removalBatch.length, 2, 'empty and non-string gids are ignored');
+assert.deepEqual(removalBatch.map((call) => call.methodName), ['aria2.removeDownloadResult', 'aria2.removeDownloadResult'], 'each gid becomes one removeDownloadResult call');
+assert.deepEqual(removalBatch[0].params, ['g1'], 'the first gid is passed as the only parameter');
+assert.deepEqual(removalBatch[1].params, ['g2'], 'the last gid is passed even though invalid entries came before it');
+assert.deepEqual(removed, [[0], [0]], 'the per-call results are returned to the caller');
+// Per-call failures are *not* errors here: a record that is already gone is the
+// desired end state.
+installFetch(() => resultResponse([{ code: 3, message: 'Resource not found' }]));
+const partialRemoval = await capture(new Aria2RPC(RPC_URL).removeResults(['gone']));
+assert.equal(partialRemoval.error, null, 'a failed per-record removal does not reject the batch');
+assert.equal(partialRemoval.value.length, 1, 'the caller still receives the per-call result slot');
+// Nothing to remove means no request at all.
+installFetch(() => resultResponse('unreachable'));
+assert.deepEqual(await new Aria2RPC(RPC_URL).removeResults([]), [], 'an empty gid list removes nothing and sends nothing');
+assert.deepEqual(await new Aria2RPC(RPC_URL).removeResults(['', null, 7]), [], 'a list of only invalid gids sends nothing');
+assert.deepEqual(await new Aria2RPC(RPC_URL).removeResults(null), [], 'a non-array gid list is treated as empty');
+assert.equal(captured.length, 0, 'an empty removal list never reaches fetch');
+// With a secret the token has to be prepended per call as usual.
+installFetch(() => resultResponse([[0]]));
+await new Aria2RPC(RPC_URL, 's3cret').removeResults(['g1']);
+assert.deepEqual(batchOf(captured[0])[0].params, ['token:s3cret', 'g1'], 'a bulk removal call carries the token when a secret is set');
+
+// The purge flow first lists every stopped record, then removes the failures-safe
+// subset; both halves are pinned here.
+installFetch(() => resultResponse([{ gid: 'a', status: 'complete' }, { gid: 'b', status: 'error' }]));
+const stoppedRows = await new Aria2RPC(RPC_URL).listStopped();
+assert.equal(captured[0].body.method, 'aria2.tellStopped', 'listStopped is a plain tellStopped call, not a multicall');
+assert.deepEqual(captured[0].body.params.slice(0, 2), [-1, 1000], 'listStopped asks for the newest 1000 records');
+assert.deepEqual(captured[0].body.params[2], ['gid', 'status'], 'listStopped asks only for the two fields the purge decision needs');
+assert.equal(stoppedRows.length, 2, 'the stopped records are returned');
+installFetch(() => resultResponse('not a list'));
+assert.deepEqual(await new Aria2RPC(RPC_URL).listStopped(), [], 'a non-array stopped result degrades to an empty list');
+// Task-level methods keep their argument shapes stable: these are the ones the
+// popup calls per row.
+installFetch(() => resultResponse({}));
+await new Aria2RPC(RPC_URL).getStatus('g1');
+assert.deepEqual(captured[0].body.params, ['g1', ['status']], 'getStatus asks only for the status field (used in a tight resume poll)');
+installFetch(() => resultResponse({}));
+await new Aria2RPC(RPC_URL).pause('g1');
+assert.deepEqual(captured[0].body.params, ['g1'], 'pause takes the gid');
+installFetch(() => resultResponse({}));
+await new Aria2RPC(RPC_URL).remove('g1');
+assert.equal(captured[0].body.method, 'aria2.forceRemove', 'removing a task forces the removal (a normal remove can refuse an active task)');
+installFetch(() => resultResponse({}));
+await new Aria2RPC(RPC_URL).pauseAll();
+assert.deepEqual(captured[0].body.params, [], 'pauseAll sends no parameters');
+installFetch(() => resultResponse({}));
+await new Aria2RPC(RPC_URL).getOption('g1');
+assert.deepEqual(captured[0].body.params, ['g1'], 'getOption takes the gid');
+installFetch(() => resultResponse({}));
+await new Aria2RPC(RPC_URL).changeOption('g1', { 'all-proxy': 'http://127.0.0.1:7890' });
+assert.deepEqual(captured[0].body.params, ['g1', { 'all-proxy': 'http://127.0.0.1:7890' }], 'changeOption takes the gid and the option patch');
+installFetch(() => resultResponse({}));
+await new Aria2RPC(RPC_URL).addTorrent('BASE64', ['https://example.com/a.torrent']);
+assert.deepEqual(captured[0].body.params, ['BASE64', ['https://example.com/a.torrent'], {}], 'addTorrent takes the raw torrent, the web seeds and options');
+
+uninstallFetch();
+assert.equal(globalThis.fetch, realFetch, 'the global fetch is restored when the suite finishes');
+
+console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, four-call multicall payload with shared task field list, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, single-request bulk removal with per-call failure tolerance, stopped-record listing and the remaining task-level method parameter shapes)');

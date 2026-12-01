@@ -290,11 +290,20 @@ async function handleApplyTaskProxy({ gid, proxy, needReconnect }) {
 
   const cfg = await ensureConfig();
   const rpc = getRpcClient(cfg);
+
+  // Decide from the *live* status, not from the popup's snapshot: the popup's
+  // last poll can be a couple of seconds stale, and aria2 only restarts a group
+  // that was active when changeOption landed. If the popup saw "waiting" but the
+  // group had already started, trusting it would leave the task parked in
+  // "paused" while the toast claimed the proxy was applied. Reading the status
+  // here also keeps the "never revive a task the user paused on purpose" rule:
+  // a genuinely paused task reports "paused" and is left alone.
+  const before = await rpc.getStatus(gid).catch(() => null);
+  const wasActive = before ? before.status === 'active' : Boolean(needReconnect);
+
   await rpc.changeOption(gid, { 'all-proxy': check.value });
 
-  // The popup decides `needReconnect` from its last poll, which may be stale:
-  // a task the user paused on purpose must never be revived by a proxy edit.
-  const resumed = needReconnect ? await ensureResumed(rpc, gid) : true;
+  const resumed = wasActive ? await ensureResumed(rpc, gid) : true;
   return { proxy: check.value, resumed };
 }
 

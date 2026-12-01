@@ -149,6 +149,17 @@
   "btnRetry": {
     "message": "重试"
   },
+  "taskActionLabel": {
+    "message": "$1：$2",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      },
+      "2": {
+        "content": "$2"
+      }
+    }
+  },
   "taskProxyRetryTooltip": {
     "message": "$1（点击用指定代理重试）",
     "placeholders": {

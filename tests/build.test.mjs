@@ -1,0 +1,333 @@
+/**
+ * Build / packaging tests for scripts/build.mjs.
+ *
+ * The build script is the last thing between a `src/` edit and a store upload,
+ * and it is entirely top-level code: importing it *runs* it, and it always
+ * writes to `<repo>/dist`. So every case here copies `src/` + `scripts/build.mjs`
+ * into a fresh temp directory and runs the CLI there. The script resolves its
+ * ROOT from its own location, which makes the copy a complete, isolated repo —
+ * the suite can never delete, race, or leave anything in the real `dist/`.
+ *
+ * The positive cases pin the two manifests the stores will actually receive. The
+ * negative cases break exactly one input and assert the build fails with the
+ * message that names it: a validator that silently accepts a broken input is the
+ * failure mode that costs the most, because by then the artifact is published.
+ */
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SRC_DIR = path.join(ROOT, 'src');
+
+/** Temp repo copies are collected and removed on exit, pass or fail. */
+const tempDirs = [];
+process.on('exit', () => {
+  for (const dir of tempDirs) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+});
+
+/**
+ * A throwaway copy of everything the build reads: `src/` and the build script
+ * itself (whose directory placement relative to `src/` is what it resolves ROOT
+ * from).
+ */
+function makeRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aria2-build-'));
+  tempDirs.push(dir);
+  fs.cpSync(SRC_DIR, path.join(dir, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'build.mjs'), path.join(dir, 'scripts', 'build.mjs'));
+  return dir;
+}
+
+/**
+ * Run the build CLI inside a temp repo and report its exit status plus both
+ * output streams. `spawnSync` rather than `execFileSync` because the build's
+ * warnings go to stderr on the *success* path too, and those warnings are part of
+ * what the suite pins.
+ */
+function runBuild(repo, { version = '1.4.2' } = {}) {
+  const result = spawnSync(process.execPath, [path.join(repo, 'scripts', 'build.mjs')], {
+    cwd: repo,
+    env: { ...process.env, BUILD_VERSION: version },
+    encoding: 'utf8',
+    timeout: 120000
+  });
+  const stderr = result.stderr ?? '';
+  return {
+    ok: result.status === 0,
+    status: typeof result.status === 'number' ? result.status : -1,
+    stdout: result.stdout ?? '',
+    stderr,
+    output: `${result.stdout ?? ''}${stderr}`
+  };
+}
+
+const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+const writeJson = (file, value) => fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+
+/** Every file under `dir` as [posix-relative path, sha256], sorted. */
+function snapshotTree(dir) {
+  const files = [];
+  const walk = (current) => {
+    const entries = fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else {
+        const digest = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+        files.push([path.relative(dir, full).split(path.sep).join('/'), digest]);
+      }
+    }
+  };
+  walk(dir);
+  return files;
+}
+
+/**
+ * Break one input, rebuild, and assert the build fails *and* says why. The
+ * message is part of the contract: a release engineer has to be able to find the
+ * offending file from the CI log alone.
+ */
+function expectFailure(label, mutate, expected) {
+  const repo = makeRepo();
+  mutate(repo);
+  const result = runBuild(repo);
+  assert.equal(result.ok, false, `${label}: the build must fail`);
+  assert.match(result.output, expected, `${label}: the failure must name the problem (output: ${result.output.trim().split('\n').slice(0, 6).join(' | ')})`);
+  return { repo, result };
+}
+
+// --------------------------------------------------------------- the real build
+const repo = makeRepo();
+const build = runBuild(repo, { version: '1.4.2' });
+assert.equal(build.status, 0, `the shipped sources must build (stderr: ${build.stderr.slice(0, 600)})`);
+assert.match(build.stdout, /Aria2-Download-Chromium \(v1\.4\.2\)/, 'the build log names the Chromium target and its version');
+assert.match(build.stdout, /Aria2-Download-Firefox \(v1\.4\.2\)/, 'the build log names the Firefox target and its version');
+
+const distDir = path.join(repo, 'dist');
+assert.deepEqual(
+  fs.readdirSync(distDir).sort(),
+  ['Aria2-Download-Chromium', 'Aria2-Download-Firefox'],
+  'exactly the two store targets are produced and nothing else'
+);
+const chromiumDir = path.join(distDir, 'Aria2-Download-Chromium');
+const firefoxDir = path.join(distDir, 'Aria2-Download-Firefox');
+const chromium = readJson(path.join(chromiumDir, 'manifest.json'));
+const firefox = readJson(path.join(firefoxDir, 'manifest.json'));
+
+// ---------------------------------------------------------------- Chromium target
+assert.equal(chromium.manifest_version, 3, 'Chromium ships a Manifest V3 manifest');
+assert.equal(chromium.default_locale, 'en', 'the default locale is declared (extension pages fall back to it)');
+assert.equal(chromium.version, '1.4.2', 'the Chromium manifest carries BUILD_VERSION');
+assert.equal(Object.keys(chromium.icons ?? {}).length >= 3, true, 'the Chromium manifest declares the icon sizes the store listing needs');
+// Chromium runs the background as a module service worker, which is what lets
+// background.js use `import`.
+assert.equal(chromium.background.service_worker, 'background.js', 'Chromium uses a background service worker');
+assert.equal(chromium.background.type, 'module', 'the service worker is loaded as an ES module');
+assert.equal(chromium.background.scripts, undefined, 'Chromium does not use the Firefox background.scripts form');
+assert.ok(Number(chromium.minimum_chrome_version) >= 109, 'the manifest states the supported Chrome floor (109+)');
+assert.equal(chromium.browser_specific_settings, undefined, 'Chromium does not ship the Firefox-only settings block');
+assert.equal(chromium.action.default_popup, 'popup.html', 'the toolbar button opens the popup');
+assert.equal(chromium.options_ui.page, 'options.html', 'the settings page is declared');
+// Permissions are the extension's visible privacy surface: no wildcard host
+// access beyond http/https, and cookies stay optional.
+for (const permission of ['downloads', 'storage', 'contextMenus', 'notifications']) {
+  assert.equal(chromium.permissions.includes(permission), true, `Chromium requests the ${permission} permission it uses`);
+}
+assert.equal(chromium.optional_permissions.includes('cookies'), true, 'cookie access is optional (requested only when the user opts in)');
+assert.equal(chromium.permissions.includes('cookies'), false, 'cookie access is not granted up front');
+assert.deepEqual(chromium.host_permissions, ['http://*/*', 'https://*/*'], 'host access covers exactly the protocols the extension fetches');
+assert.equal(JSON.stringify(chromium).includes('file://'), false, 'no file:// host access is requested');
+
+// ------------------------------------------------------------------ Firefox target
+assert.equal(firefox.manifest_version, 3, 'Firefox ships a Manifest V3 manifest too');
+assert.equal(firefox.version, '1.4.2', 'the Firefox manifest carries BUILD_VERSION');
+assert.deepEqual(firefox.background.scripts, ['background.js'], 'Firefox uses the background.scripts form');
+assert.equal(firefox.background.service_worker, undefined, 'Firefox does not ship the Chromium service-worker form');
+assert.equal(firefox.background.type, 'module', 'the Firefox background script is loaded as an ES module');
+assert.ok(Number(firefox.browser_specific_settings.gecko.strict_min_version) >= 121, 'the manifest states the supported Firefox floor (121+)');
+assert.equal(typeof firefox.browser_specific_settings.gecko.id, 'string', 'the gecko extension id is declared (required for signed updates)');
+assert.notEqual(firefox.browser_specific_settings.gecko.id, '', 'the gecko extension id is not empty');
+assert.equal(firefox.minimum_chrome_version, undefined, 'Firefox does not ship the Chromium-only version floor');
+assert.equal(firefox.default_locale, 'en', 'Firefox also declares the default locale');
+
+// ------------------------------------------------------- both targets: packaging
+for (const [label, dir, manifest] of [['Chromium', chromiumDir, chromium], ['Firefox', firefoxDir, firefox]]) {
+  // Store rules: 1-4 dot-separated integers, 0-65535, no leading zeros. The
+  // build validates BUILD_VERSION, and the manifest must carry exactly that.
+  const parts = manifest.version.split('.');
+  assert.ok(parts.length >= 1 && parts.length <= 4, `${label}: the version has 1-4 parts`);
+  for (const part of parts) {
+    assert.match(part, /^(?:0|[1-9]\d*)$/, `${label}: version part "${part}" has no leading zero`);
+    assert.ok(Number(part) <= 65535, `${label}: version part "${part}" fits the store's 65535 ceiling`);
+  }
+  // Every asset the manifest points at must have shipped.
+  for (const [size, file] of Object.entries(manifest.icons)) {
+    assert.equal(fs.existsSync(path.join(dir, file)), true, `${label}: icon ${size} (${file}) is packaged`);
+  }
+  for (const [size, file] of Object.entries(manifest.action.default_icon)) {
+    assert.equal(fs.existsSync(path.join(dir, file)), true, `${label}: action icon ${size} (${file}) is packaged`);
+  }
+  for (const page of [manifest.action.default_popup, manifest.options_ui.page]) {
+    assert.equal(fs.existsSync(path.join(dir, page)), true, `${label}: ${page} is packaged`);
+  }
+  assert.equal(fs.existsSync(path.join(dir, 'background.js')), true, `${label}: the background script is packaged`);
+  for (const mod of ['lib/ext.js', 'lib/rpc.js', 'lib/i18n.js']) {
+    assert.equal(fs.existsSync(path.join(dir, mod)), true, `${label}: ${mod} is packaged`);
+  }
+  // The base template must never reach a browser: `manifest.base.json` has no
+  // background entry and would load as a broken extension.
+  assert.equal(fs.existsSync(path.join(dir, 'manifest.base.json')), false, `${label}: the manifest template is not shipped`);
+  // Stray source docs are excluded by extension.
+  assert.equal(fs.existsSync(path.join(dir, 'README.md')), false, `${label}: no stray markdown ships`);
+  // Both locales, because the store validator requires parity.
+  for (const lang of ['en', 'zh_CN']) {
+    assert.equal(fs.existsSync(path.join(dir, '_locales', lang, 'messages.json')), true, `${label}: the ${lang} locale is packaged`);
+  }
+  // Every `__MSG_key__` placeholder must resolve in the shipped default locale,
+  // otherwise Chrome renders the raw token as the extension name.
+  const messages = readJson(path.join(dir, '_locales', 'en', 'messages.json'));
+  const referenced = [...JSON.stringify(manifest).matchAll(/__MSG_([A-Za-z0-9_@]+)__/g)].map((match) => match[1]);
+  assert.ok(referenced.length >= 2, `${label}: the manifest really uses localised strings (non-vacuous check)`);
+  for (const key of referenced) {
+    assert.equal(Object.hasOwn(messages, key), true, `${label}: __MSG_${key}__ resolves in the default locale`);
+  }
+  // No unresolved placeholder anywhere else in the manifest either.
+  assert.equal(/__MSG_[A-Za-z0-9_@]+__/.test(JSON.stringify(manifest.icons)), false, `${label}: no placeholder is left in the icon paths`);
+}
+
+// ---------------------------------------------------------------- reproducibility
+// A store upload is compared against a previous package, and a nondeterministic
+// build makes that diff meaningless. Two runs of the same version must produce
+// byte-identical trees, and the second run must start from an empty dist so a
+// renamed file cannot survive from the previous build.
+const firstSnapshot = snapshotTree(distDir);
+assert.ok(firstSnapshot.length > 10, 'the first build really produced a tree to compare');
+const stalePath = path.join(chromiumDir, 'stale-left-over.js');
+fs.writeFileSync(stalePath, '// left over from an older build\n');
+const secondBuild = runBuild(repo, { version: '1.4.2' });
+assert.equal(secondBuild.status, 0, 'the second build succeeds');
+assert.equal(fs.existsSync(stalePath), false, 'a rebuild starts from an empty dist, so stale files cannot ship');
+assert.deepEqual(snapshotTree(distDir), firstSnapshot, 'two builds of the same sources and version are byte-identical');
+
+// ------------------------------------------------------------- version handling
+// The version is the one input CI feeds the build, so its validation is the one
+// that has to be airtight: a looser rule passes CI and is refused by the stores
+// at upload, after the artifact is public.
+const versionRepo = makeRepo();
+for (const badVersion of ['01.0.0', '00', '70000', '1.2.3.4.5', '1.2.3-rc1', '1.2.3.0.0', '1..2', 'v', '1.65536']) {
+  const result = runBuild(versionRepo, { version: badVersion });
+  assert.equal(result.ok, false, `BUILD_VERSION=${JSON.stringify(badVersion)} must be rejected`);
+  assert.match(result.stderr, /Invalid BUILD_VERSION/, `BUILD_VERSION=${JSON.stringify(badVersion)} is rejected with the version message`);
+}
+// The accepted forms, including the `v` prefix the release workflow allows, the
+// 4-part / 65535 boundaries the stores allow, and an unset variable falling back
+// to the default version (which is how a local build runs).
+for (const [input, expected] of [['v1.2.3', '1.2.3'], ['0.0.1', '0.0.1'], ['65535.65535.65535.65535', '65535.65535.65535.65535'], [' 1.2.3 ', '1.2.3'], ['', '1.0.0']]) {
+  const result = runBuild(versionRepo, { version: input });
+  assert.equal(result.status, 0, `BUILD_VERSION=${JSON.stringify(input)} is accepted`);
+  const produced = readJson(path.join(versionRepo, 'dist', 'Aria2-Download-Chromium', 'manifest.json')).version;
+  assert.equal(produced, expected, `BUILD_VERSION=${JSON.stringify(input)} produces manifest version ${expected}`);
+}
+
+// ------------------------------------------------------------------- validators
+// 1. Locale parity: a key present in one language but not the other means some
+//    users see a raw key token where a label should be.
+expectFailure('a locale file with a missing key', (repo) => {
+  const file = path.join(repo, 'src', '_locales', 'zh_CN', 'messages.json');
+  const messages = readJson(file);
+  delete messages[Object.keys(messages)[0]];
+  writeJson(file, messages);
+}, /Locale mismatch/);
+// 2. An empty or non-string message is accepted by JSON but rejected by Chrome.
+expectFailure('a locale message with no text', (repo) => {
+  const file = path.join(repo, 'src', '_locales', 'en', 'messages.json');
+  const messages = readJson(file);
+  messages[Object.keys(messages)[0]].message = '   ';
+  writeJson(file, messages);
+}, /Invalid or empty locale message/);
+// 3. A placeholder used in the text but not declared in `placeholders` renders as
+//    a literal "$2" (or throws) instead of the value.
+expectFailure('a locale message using an undeclared placeholder', (repo) => {
+  const file = path.join(repo, 'src', '_locales', 'en', 'messages.json');
+  const messages = readJson(file);
+  const [key] = Object.keys(messages).filter((name) => Object.keys(messages[name].placeholders ?? {}).length === 1);
+  assert.ok(key, 'the default locale has a single-placeholder message to break');
+  messages[key].message = 'Broken: $2';
+  writeJson(file, messages);
+}, /Missing placeholder \$2/);
+// 4. A manifest pointing at an icon that was not copied fails at load time with
+//    "Could not load icon", so the build has to catch it.
+expectFailure('a manifest referencing a missing icon', (repo) => {
+  const file = path.join(repo, 'src', 'manifest.base.json');
+  const manifest = readJson(file);
+  manifest.icons['16'] = 'icons/icon16-missing.png';
+  writeJson(file, manifest);
+}, /Manifest references missing file: icons\/icon16-missing\.png/);
+// 5. A page pointing at a stylesheet that does not exist renders an unstyled (or
+//    blank) popup with no error anywhere.
+const htmlFailure = expectFailure('an HTML page referencing a missing asset', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  const [, ref] = html.match(/(?:href|src)="(?!https?:|__MSG_)([^"#?]+)"/) ?? [];
+  assert.ok(ref, 'the popup references at least one local asset to break');
+  const segments = ref.split('/');
+  segments[segments.length - 1] = `missing-${segments[segments.length - 1]}`;
+  fs.writeFileSync(file, html.replace(ref, segments.join('/')), 'utf8');
+}, /HTML references missing assets[\s\S]*missing-/);
+// The validators run before the manifest is written, so a failed target cannot
+// leave behind a manifest.json that claims the package is fine.
+assert.equal(
+  fs.existsSync(path.join(htmlFailure.repo, 'dist', 'Aria2-Download-Chromium', 'manifest.json')),
+  false,
+  'a failed build does not write a manifest that claims success'
+);
+// 6. A relative import that does not resolve is only diagnosed by the browser at
+//    load time ("Failed to load extension") unless the build checks the specifier.
+expectFailure('a JS file with an unresolved relative import', (repo) => {
+  fs.writeFileSync(
+    path.join(repo, 'src', 'lib', 'broken-import.js'),
+    "import { missing } from './missing-module.js';\nexport const value = missing;\n",
+    'utf8'
+  );
+}, /Unresolved module imports[\s\S]*missing-module\.js/);
+// 7. A literal t('key') with no locale entry renders the raw key as the label,
+//    which is exactly what the i18n scan exists to prevent.
+expectFailure('a JS file calling t() with a missing key', (repo) => {
+  const file = path.join(repo, 'src', 'options.js');
+  fs.appendFileSync(file, "\nvoid t('definitelyMissingKey');\n", 'utf8');
+}, /Missing locale keys[\s\S]*definitelyMissingKey/);
+// 8. The same scan covers data-i18n attributes in the packaged HTML.
+expectFailure('an HTML attribute referencing a missing locale key', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  const [attribute] = html.match(/data-i18n="[A-Za-z0-9_]+"/) ?? [];
+  assert.ok(attribute, 'the popup has a data-i18n attribute to break');
+  fs.writeFileSync(file, html.replace(attribute, 'data-i18n="missingAttrKey"'), 'utf8');
+}, /Missing locale keys[\s\S]*missingAttrKey/);
+// 9. A syntax error ships as a dead extension: the background worker never starts
+//    and the popup is blank, with nothing in the build log.
+expectFailure('a JS file with a syntax error', (repo) => {
+  const file = path.join(repo, 'src', 'options.js');
+  fs.appendFileSync(file, '\nconst broken = (;\n', 'utf8');
+}, /Syntax error in options\.js/);
+
+// ---------------------------------------------------- stray files are skipped
+// A stray note in src/ must not ship, and must not fail the build: the copy step
+// warns instead, which is the difference between noise and a broken release.
+const strayRepo = makeRepo();
+fs.writeFileSync(path.join(strayRepo, 'src', 'notes.md'), '# scratch\n', 'utf8');
+const strayBuild = runBuild(strayRepo);
+assert.equal(strayBuild.status, 0, 'a stray markdown file in src/ does not fail the build');
+assert.match(strayBuild.output, /Skipping stray file: notes\.md/, 'the build warns about the stray file it skipped');
+assert.equal(fs.existsSync(path.join(strayRepo, 'dist', 'Aria2-Download-Chromium', 'notes.md')), false, 'the stray file is not packaged');
+
+console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping)');

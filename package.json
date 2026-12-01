@@ -1,0 +1,13 @@
+{
+  "name": "aria2-download-extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node tests/ext.test.mjs && node tests/rpc.test.mjs && node tests/build.test.mjs && node tests/popup.test.mjs && node tests/popup-source.test.mjs",
+    "build": "node scripts/build.mjs"
+  }
+}

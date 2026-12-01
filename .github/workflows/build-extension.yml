@@ -24,6 +24,9 @@ on:
 permissions:
   contents: write
 
+# Keyed on the *version* for manual runs: two dispatches of the same version from
+# different refs would otherwise run in parallel and race for the same v<version>
+# tag (which is repository-global), and the loser fails after doing all the work.
 concurrency:
   group: build-extension-${{ github.event_name }}-${{ inputs.version || github.ref }}
   cancel-in-progress: false
@@ -45,6 +48,13 @@ jobs:
         env:
           BUILD_VERSION: '0.0.0'
         run: node scripts/build.mjs
+
+      # Zero dependencies, so no `npm install` step is needed. The suite covers
+      # the libs the build cannot execute (URL/proxy/config helpers, the RPC
+      # client against a mocked fetch) and drives scripts/build.mjs itself from a
+      # throwaway copy of src/.
+      - name: Test
+        run: npm test
 
   # Release path: manual dispatch only.
   build:
@@ -91,10 +101,17 @@ jobs:
 
       - name: Package
         run: |
+          set -euo pipefail
+          command -v zip >/dev/null || { echo "::error::zip is not installed on this runner"; exit 1; }
           mkdir -p release
           (cd dist/Aria2-Download-Chromium && zip -qr "../../release/Aria2-Download-Chromium.zip" .)
           (cd dist/Aria2-Download-Firefox && zip -qr "../../release/Aria2-Download-Firefox.zip" .)
           (cd release && sha256sum *.zip > SHA256SUMS.txt)
+          # Both stores take the archive with manifest.json at its root, so a
+          # nested directory would upload fine and then be rejected on review.
+          for z in release/*.zip; do
+            unzip -l "$z" | grep -qE ' manifest\.json$' || { echo "::error::$z has no manifest.json at its root"; exit 1; }
+          done
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -116,4 +133,9 @@ jobs:
             echo "::error::Release v${VER} already exists. Refresh its notes with: gh release edit v${VER} --notes-file release-notes.md"
             exit 1
           fi
-          gh release create "v${VER}" release/* --title "Aria2 下载 / Aria2 Download v${VER}" --notes-file release-notes.md
+          # --target: the tag must point at the commit this run built, not at
+          # whatever the default branch head happens to be when the release is
+          # created (a dispatch from a branch or an older commit would otherwise
+          # ship assets that do not match the tag).
+          gh release create "v${VER}" release/* --target "$GITHUB_SHA" \
+            --title "Aria2 下载 / Aria2 Download v${VER}" --notes-file release-notes.md

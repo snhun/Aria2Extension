@@ -1,0 +1,550 @@
+/**
+ * Behavioural tests for src/lib/ext.js — the pure helper layer shared by the
+ * background worker, the popup and the options page.
+ *
+ * Plain script, top-level asserts, one PASSED line: no runner, no dependencies,
+ * `node tests/ext.test.mjs` is the whole harness. Every assertion carries a
+ * message that names the behaviour, so a failure reads as a bug report instead
+ * of a line number.
+ *
+ * The module is imported with no browser globals installed, so `ext` is
+ * `undefined`. That is deliberate: every helper tested here is pure and must
+ * stay usable (and testable) outside a browser. The three wrappers that *do*
+ * touch `ext` (getConfig / saveConfig / hasCookiePermission) are covered at the
+ * bottom against a second module instance with a fake `chrome` global.
+ */
+import assert from 'node:assert/strict';
+import {
+  ext,
+  DEFAULT_CONFIG,
+  extractFilename,
+  parseHttpUrl,
+  isHttpUrl,
+  parseSupportedUrl,
+  isSupportedDownloadUrl,
+  parseExcludedDomains,
+  isHostExcluded,
+  validateProxy,
+  getSafeProxy,
+  clampPollInterval,
+  clampMinSizeMB,
+  normalizeConfig,
+  applyStorageChanges,
+  sanitizeHeaderValue,
+  getErrorMessage,
+  hasConfigChanges,
+  getConfig
+} from '../src/lib/ext.js';
+import { t } from '../src/lib/i18n.js';
+
+assert.equal(ext, undefined, 'the suite runs without a browser global, so `ext` must be undefined here');
+
+// ---------------------------------------------------------------- URL parsing
+// `parseHttpUrl` gates everything the extension will fetch itself (the RPC
+// endpoint, the referer it forwards) and `parseSupportedUrl` gates everything it
+// hands to aria2. Both must reject far more than they accept: a javascript: or
+// data: URL that slips through becomes either an SSRF or a script injection.
+const HTTP_URLS = [
+  'http://example.com/file.zip',
+  'https://example.com/file.zip',
+  'HTTPS://EXAMPLE.COM/a.bin',
+  'http://127.0.0.1:6800/jsonrpc',
+  'https://user:pass@example.com:8443/f.zip',
+  'http://example.com'
+];
+for (const url of HTTP_URLS) {
+  assert.equal(isHttpUrl(url), true, `isHttpUrl accepts ${url}`);
+  assert.equal(parseHttpUrl(url) !== null, true, `parseHttpUrl returns a URL object for ${url}`);
+}
+const NOT_HTTP_URLS = [
+  'ftp://example.com/f.zip',
+  'magnet:?xt=urn:btih:abcdef',
+  'javascript:alert(document.cookie)',
+  'data:text/html,<script>x</script>',
+  'file:///etc/passwd',
+  'chrome://settings',
+  'about:blank',
+  'ws://example.com/socket',
+  'blob:http://example.com/1234'
+];
+for (const url of NOT_HTTP_URLS) {
+  assert.equal(parseHttpUrl(url), null, `parseHttpUrl rejects ${url}`);
+  assert.equal(isHttpUrl(url), false, `isHttpUrl rejects ${url}`);
+}
+// A scheme with no host cannot be fetched. The WHATWG parser already throws for
+// "http://" and for an empty host of a special scheme, and the guard in ext.js
+// has to turn that throw into `null` rather than letting it escape.
+assert.equal(parseHttpUrl('http://'), null, 'a scheme with no authority is not an HTTP URL');
+assert.equal(parseHttpUrl('http://@/path'), null, 'a URL the parser itself rejects is reported as invalid, not thrown');
+assert.equal(parseHttpUrl('http://:8080/path'), null, 'a port with no host is not an HTTP URL');
+
+// The same URLs are checked by the download gate, which additionally allows ftp
+// and magnet — the two protocols aria2 can actually download.
+for (const url of ['http://example.com/f', 'https://example.com/f', 'ftp://example.com/f', 'magnet:?xt=urn:btih:abcdef&dn=name']) {
+  assert.equal(isSupportedDownloadUrl(url), true, `isSupportedDownloadUrl accepts ${url}`);
+  assert.equal(parseSupportedUrl(url) !== null, true, `parseSupportedUrl returns a URL object for ${url}`);
+}
+for (const url of ['javascript:alert(1)', 'data:text/html,x', 'file:///etc/passwd', 'chrome://settings', 'about:blank', 'ws://example.com/']) {
+  assert.equal(parseSupportedUrl(url), null, `parseSupportedUrl rejects the non-download scheme in ${url}`);
+  assert.equal(isSupportedDownloadUrl(url), false, `isSupportedDownloadUrl rejects ${url}`);
+}
+// A magnet without a query string carries no infohash at all, so aria2 would
+// reject it (or download nothing) — it must not reach the queue.
+assert.equal(parseSupportedUrl('magnet:'), null, 'a magnet with no query string is rejected');
+assert.equal(parseSupportedUrl('magnet:?'), null, 'a magnet with an empty query string is rejected');
+assert.equal(parseSupportedUrl('magnet:?xt=urn:btih:abcdef').searchParams.get('xt'), 'urn:btih:abcdef', 'a magnet with a real query string keeps its parameters');
+// `ftp:` also needs a host; the parser throws when there is none, which must
+// surface as "unsupported" rather than as an exception.
+assert.equal(parseSupportedUrl('ftp://@/path'), null, 'an ftp URL the parser rejects is unsupported, not thrown');
+
+// Control characters are the classic way to smuggle a second value past a check
+// (header/option injection, or a "URL" that the consumer re-parses differently).
+// The check runs after trim(), so the cases that must be rejected are the ones
+// that survive trimming: anything *inside* the string, plus a NUL at either end
+// (NUL is not whitespace, so trim() leaves it in place).
+for (const bad of ['http://exa\r\nmple.com/f.zip', 'https://example.com/f\rzip', 'https://example.com/f\nzip', 'https://example.com/f\0zip', '\0http://example.com/f', 'http://example.com/f\0', 'http://ex\rample.com/f', 'http://example.com/\nf']) {
+  assert.equal(parseHttpUrl(bad), null, `parseHttpUrl rejects a control character in ${JSON.stringify(bad)}`);
+  assert.equal(parseSupportedUrl(bad), null, `parseSupportedUrl rejects a control character in ${JSON.stringify(bad)}`);
+  assert.equal(isSupportedDownloadUrl(bad), false, `isSupportedDownloadUrl rejects a control character in ${JSON.stringify(bad)}`);
+}
+// Surrounding CR/LF is trimmed away rather than rejected: a URL pasted from a
+// terminal or from a text file carries one, and the trimmed value is clean. The
+// property that matters downstream is that *no* control character can reach the
+// parsed result — that is what would forge a header or an aria2 option.
+assert.equal(parseHttpUrl('\r\nhttp://example.com/f.zip\n').href, 'http://example.com/f.zip', 'surrounding CR/LF is trimmed off before parsing');
+for (const controlFree of ['\r\nhttp://example.com/f.zip\n', '  https://example.com/f  ', 'magnet:?xt=urn:btih:abcdef\n']) {
+  const parsed = parseSupportedUrl(controlFree);
+  assert.ok(parsed, `a URL that only carried surrounding whitespace still parses (${JSON.stringify(controlFree)})`);
+  assert.equal(/[\r\n\0]/.test(parsed.href), false, `the parsed URL carries no control character (${JSON.stringify(controlFree)})`);
+}
+
+// Empty, blank and non-string input: every call site passes values straight out
+// of storage or the DOM, where "undefined" and "42" really do happen.
+for (const bad of ['', '   ', '\t\n', null, undefined, 42, 0, true, {}, [], ['http://example.com/f']]) {
+  assert.equal(parseHttpUrl(bad), null, `parseHttpUrl rejects non-URL input ${JSON.stringify(bad)}`);
+  assert.equal(parseSupportedUrl(bad), null, `parseSupportedUrl rejects non-URL input ${JSON.stringify(bad)}`);
+  assert.equal(isHttpUrl(bad), false, `isHttpUrl rejects non-URL input ${JSON.stringify(bad)}`);
+  assert.equal(isSupportedDownloadUrl(bad), false, `isSupportedDownloadUrl rejects non-URL input ${JSON.stringify(bad)}`);
+}
+// A String *object* is not a string: `typeof` is what the guards use, and the
+// distinction matters because the value came from JSON/storage, not from a literal.
+assert.equal(parseHttpUrl(new String('http://example.com/f')), null, 'a boxed String is not accepted as a URL');
+
+// Surrounding whitespace is trimmed (clipboard/newline noise), the URL itself is
+// normalised by the parser rather than by hand.
+const trimmed = parseHttpUrl('  https://example.com/f.zip  ');
+assert.equal(trimmed?.href, 'https://example.com/f.zip', 'surrounding whitespace is trimmed before parsing');
+assert.equal(parseSupportedUrl(' magnet:?xt=urn:btih:abcdef ').href, 'magnet:?xt=urn:btih:abcdef', 'a magnet link is trimmed before parsing');
+
+// Credentials embedded in the RPC URL are legal (README documents them) and must
+// still parse; rpc.js is what turns them into an Authorization header.
+const withCreds = parseHttpUrl('http://user:pw@example.com:8080/f.zip');
+assert.ok(withCreds, 'a URL with embedded credentials still parses');
+assert.equal(withCreds.username, 'user', 'the username is exposed to the caller');
+assert.equal(withCreds.password, 'pw', 'the password is exposed to the caller');
+assert.equal(withCreds.hostname, 'example.com', 'the hostname excludes the credentials');
+assert.equal(withCreds.port, '8080', 'the port survives credential parsing');
+assert.equal(withCreds.origin, 'http://example.com:8080', 'the origin strips the credentials so it is safe to compare');
+
+// ------------------------------------------------------------- extractFilename
+// Chrome hands a full filesystem path in DownloadItem.filename (both separators,
+// depending on the OS) and the result is fed back to aria2 as `out`. A name that
+// still contains a separator, a control character or surrounding whitespace
+// would split or forge an aria2 option value.
+assert.equal(extractFilename('/home/u/Downloads/ubuntu.iso'), 'ubuntu.iso', 'POSIX path yields the last segment');
+assert.equal(extractFilename('C:\\Users\\u\\Downloads\\file.txt'), 'file.txt', 'Windows path yields the last segment');
+assert.equal(extractFilename('C:/Users/u/Downloads/file.txt'), 'file.txt', 'mixed separators are handled in one path');
+assert.equal(extractFilename('file.txt'), 'file.txt', 'a bare name is returned unchanged');
+assert.equal(extractFilename('sub/dir/file.tar.gz'), 'file.tar.gz', 'only the last extension group belongs to the name');
+// A trailing separator is never the file name. Known sharp edge: the last *real*
+// segment is returned, so `extractFilename('/downloads/')` is 'downloads' — a
+// directory name. Callers that must reject a directory check the raw value first
+// (popup.js does exactly that before using the result as a task title).
+assert.equal(extractFilename('/home/u/Downloads/dir/'), 'dir', 'a trailing separator does not become the name');
+assert.equal(extractFilename('/home/u/Downloads/dir///'), 'dir', 'repeated trailing separators are ignored');
+assert.equal(extractFilename('C:\\Users\\u\\Downloads\\'), 'Downloads', 'a trailing Windows separator does not become the name');
+// `.` and `..` are path segments, not names.
+assert.equal(extractFilename('/home/u/Documents/.'), '', 'a trailing "." is not a file name');
+assert.equal(extractFilename('/home/u/Documents/..'), '', 'a trailing ".." is not a file name');
+assert.equal(extractFilename('.'), '', 'a bare "." is not a file name');
+assert.equal(extractFilename('..'), '', 'a bare ".." is not a file name');
+// Degenerate input: nothing to return, and never the string 'undefined'.
+for (const bad of ['', '   ', '/', '///', '\\', null, undefined, 42, {}, []]) {
+  assert.equal(extractFilename(bad), '', `extractFilename returns "" for ${JSON.stringify(bad)}`);
+}
+// Control characters would end the aria2 option value early or corrupt the RPC
+// payload; they are stripped, not escaped.
+assert.equal(extractFilename('file\r\n.zip'), 'file.zip', 'CR/LF are stripped from the name');
+assert.equal(extractFilename('fi\0le.zip'), 'file.zip', 'a NUL byte is stripped from the name');
+assert.equal(extractFilename('/tmp/a\rb.zip'), 'ab.zip', 'a CR inside the name is stripped, not turned into a separator');
+// Whitespace around the name is not part of it (a Windows-style path may carry it).
+assert.equal(extractFilename(' file.zip '), 'file.zip', 'surrounding whitespace is trimmed');
+assert.equal(extractFilename('/tmp/ file.zip '), 'file.zip', 'whitespace around the last segment is trimmed');
+assert.equal(extractFilename('/tmp/two words.zip'), 'two words.zip', 'inner spaces stay: they are legal in a file name');
+
+// -------------------------------------------------- excluded domains (textarea)
+// The textarea is free text typed by the user. Every accepted rule must end up as
+// a bare lowercase hostname, because that is what it is compared against
+// (URL.hostname, already lowercased and punycoded by the browser).
+const RULE_TEXT = [
+  'Example.COM',                        // case is normalised
+  'example.com.',                       // a trailing dot is the same host
+  '*.wild.com',                         // the wildcard marker is not part of the host
+  '*.*.deepwild.com',                   // repeated wildcards collapse too
+  'Port.com:8080',                      // a port is not part of the host
+  '[::1]',                              // bracketed IPv6 literal
+  '[::1]:6800',                         // ... with a port
+  'https://Full.example/path?q=1#frag', // full URL form
+  'http://user:pw@creds.example/x',     // userinfo goes away with the scheme
+  'trail.example # note',               // trailing "#" comment
+  'trail2.example // note',             // trailing "//" comment
+  '# a whole comment line',
+  '// another whole comment line',
+  '   spaced.example   ',               // surrounding whitespace
+  'localhost',                          // single-label host
+  '例え.com',                            // IDN -> punycode, as the browser reports it
+  '',                                   // blank lines are not rules
+  'bad rule.example'                    // a rule with a space inside is dropped
+].join('\n');
+const rules = parseExcludedDomains(RULE_TEXT);
+assert.ok(rules instanceof Set, 'parseExcludedDomains returns a Set, not an array of lines');
+assert.deepEqual([...rules].sort(), [
+  '[::1]',
+  'creds.example',
+  'deepwild.com',
+  'example.com',
+  'full.example',
+  'localhost',
+  'port.com',
+  'spaced.example',
+  'trail.example',
+  'trail2.example',
+  'wild.com',
+  'xn--r8jz45g.com'
+].sort(), 'every accepted rule form normalises to a bare hostname');
+// Structural guarantees for every rule, so a future normalisation step cannot
+// silently start storing '\n', '*.' or 'host:port'.
+for (const rule of rules) {
+  assert.equal(rule, rule.toLowerCase(), `a stored rule is lowercase (${rule})`);
+  assert.equal(/[#*/?@\s]/.test(rule), false, `a stored rule has no comment, wildcard, path or userinfo (${rule})`);
+  if (!rule.startsWith('[')) assert.equal(rule.includes(':'), false, `a stored rule has no port (${rule})`);
+  else assert.equal(rule.endsWith(']'), true, `a bracketed IPv6 rule keeps its brackets (${rule})`);
+}
+// Degenerate input must yield an empty set, never a rule that matches everything.
+for (const bad of ['', '   \n\n  ', '# only a comment', '// only a comment', null, undefined, 42, {}]) {
+  assert.equal(parseExcludedDomains(bad).size, 0, `no rule is produced from ${JSON.stringify(bad)}`);
+}
+assert.equal(parseExcludedDomains().size, 0, 'the default argument is an empty rule set');
+// Two spellings of the same host must not double up (the Set is the dedupe).
+assert.equal(parseExcludedDomains('Example.com\n*.example.com\nexample.com.\nhttps://example.com/x').size, 1, 'all spellings of one host collapse to a single rule');
+
+// ------------------------------------------------------ excluded host matching
+const excl = parseExcludedDomains('example.com\nsub.test.com\n127.0.0.1');
+assert.equal(isHostExcluded(excl, 'example.com'), true, 'an excluded host is excluded');
+assert.equal(isHostExcluded(excl, 'a.b.example.com'), true, 'a subdomain of an excluded host is excluded');
+assert.equal(isHostExcluded(excl, 'EXAMPLE.COM'), true, 'matching is case-insensitive (hostnames arrive either way)');
+assert.equal(isHostExcluded(excl, 'example.com.'), true, 'a trailing dot still matches (absolute-form names)');
+assert.equal(isHostExcluded(excl, 'sub.test.com'), true, 'a subdomain rule matches itself');
+assert.equal(isHostExcluded(excl, 'deep.sub.test.com'), true, 'a subdomain rule matches deeper descendants');
+assert.equal(isHostExcluded(excl, '127.0.0.1'), true, 'an IP literal rule matches that literal');
+// The three ways a suffix match goes wrong:
+assert.equal(isHostExcluded(excl, 'notexample.com'), false, 'a rule never matches a different host that merely ends with it');
+assert.equal(isHostExcluded(excl, 'test.com'), false, 'a rule matches its subdomains, never its parent');
+assert.equal(isHostExcluded(excl, 'sub.test.com.evil.example'), false, 'a rule never matches a longer host that merely starts with it');
+assert.equal(isHostExcluded(excl, '127.0.0.1.evil.example'), false, 'an IP rule does not leak into a hostname that prefixes it');
+assert.equal(isHostExcluded(excl, 'example.co'), false, 'a one-letter-shorter TLD is a different host');
+// A wildcard rule degrades to the bare host, which then also covers the parent —
+// that is the documented "excluded domain or a subdomain of one" semantics.
+const wildcard = parseExcludedDomains('*.wild.com');
+assert.equal(isHostExcluded(wildcard, 'anything.wild.com'), true, 'a wildcard rule excludes subdomains');
+assert.equal(isHostExcluded(wildcard, 'wild.com'), true, 'a wildcard rule also excludes the bare domain');
+assert.equal(isHostExcluded(wildcard, 'notwild.com'), false, 'a wildcard rule does not exclude a lookalike');
+// An IDN rule must match the punycode hostname the browser actually reports.
+const idn = parseExcludedDomains('例え.com');
+assert.equal(isHostExcluded(idn, 'xn--r8jz45g.com'), true, 'an IDN rule is stored as punycode so it matches the browser hostname');
+assert.equal(isHostExcluded(idn, '例え.com'), false, 'an IDN rule is not compared in its unicode form');
+// IPv6 rules are stored with brackets, which is what URL.hostname returns.
+const v6 = parseExcludedDomains('[::1]');
+assert.equal(isHostExcluded(v6, '[::1]'), true, 'a bracketed IPv6 rule matches the bracketed hostname');
+// Degenerate input never throws and never matches.
+assert.equal(isHostExcluded(new Set(), 'example.com'), false, 'an empty rule set excludes nothing');
+assert.equal(isHostExcluded(null, 'example.com'), false, 'a missing rule set excludes nothing');
+assert.equal(isHostExcluded(undefined, 'example.com'), false, 'an undefined rule set excludes nothing');
+assert.equal(isHostExcluded(excl, ''), false, 'an empty hostname is never excluded');
+assert.equal(isHostExcluded(excl, null), false, 'a non-string hostname is never excluded');
+assert.equal(isHostExcluded(excl, 42), false, 'a numeric hostname is never excluded');
+
+// --------------------------------------------------------------------- proxies
+// aria2 rewrites http://, https:// and ftp:// proxy prefixes to a plain-HTTP
+// proxy and rejects socks for --all-proxy, so the validator must accept the two
+// HTTP schemes, reject socks loudly, and never let a path/query/hash or a
+// control character through into an RPC option.
+for (const [input, expected] of [['', ''], ['   ', ''], ['none', ''], ['NONE', ''], ['direct', ''], [' Direct ', '']]) {
+  assert.deepEqual(validateProxy(input), { ok: true, value: '' }, `an unset/direct proxy (${JSON.stringify(input)}) is valid and normalises to ""`);
+}
+for (const input of ['http://127.0.0.1:7890', 'https://127.0.0.1:7890', '127.0.0.1:7890', 'http://proxy.example:3128', '  http://127.0.0.1:7890  ']) {
+  const check = validateProxy(input);
+  assert.equal(check.ok, true, `validateProxy accepts ${input}`);
+  assert.equal(check.value, input.trim(), `validateProxy returns the trimmed input for ${input}`);
+  assert.equal(check.errorKey, undefined, `a valid proxy carries no error key (${input})`);
+  assert.equal(getSafeProxy(input), input.trim(), `getSafeProxy returns the normalised proxy for ${input}`);
+}
+// A missing port is not an error: aria2 fills in the scheme's default port, so
+// both the bare host and the bare scheme form stay accepted. A trailing slash is
+// likewise the same address (the URL parser adds an empty path all by itself).
+assert.deepEqual(validateProxy('proxy.example'), { ok: true, value: 'proxy.example' }, 'a bare host without a port is accepted');
+assert.deepEqual(validateProxy('http://proxy.example'), { ok: true, value: 'http://proxy.example' }, 'a host without a port is accepted');
+assert.deepEqual(validateProxy('http://127.0.0.1:7890/'), { ok: true, value: 'http://127.0.0.1:7890/' }, 'a trailing slash alone is still the same proxy address');
+// A scheme typed in capitals is the same scheme; rejecting it would fail a user
+// for a cosmetic difference. aria2 compares the prefix byte-wise on its side, so
+// whatever this returns must still name the http scheme in a form aria2 accepts.
+const upperScheme = validateProxy('HTTP://127.0.0.1:7890');
+assert.equal(upperScheme.ok, true, 'an uppercase proxy scheme is accepted, not rejected');
+assert.equal(/^http:\/\//i.test(upperScheme.value), true, 'the accepted proxy value still names the http scheme');
+for (const input of ['socks5://127.0.0.1:1080', 'socks4://127.0.0.1:1080', 'SOCKS://127.0.0.1:1080', 'socks5h://127.0.0.1:1080']) {
+  const check = validateProxy(input);
+  assert.equal(check.ok, false, `validateProxy rejects the socks proxy ${input}`);
+  assert.equal(check.errorKey, 'errSocksProxyUnsupported', `a socks proxy is rejected with the dedicated message (${input})`);
+  assert.equal(getSafeProxy(input), '', `getSafeProxy drops the socks proxy ${input}`);
+}
+for (const input of [
+  'http://127.0.0.1:7890/proxy',      // a path is an aria2 option injection vector
+  'http://127.0.0.1:7890?x=1',        // a query string
+  'http://127.0.0.1:7890#frag',       // a fragment
+  'http://127.0.0.1:99999',           // port out of range
+  'http://127.0.0.1:-1',              // negative port
+  'http://127.0.0.1:7890 extra',      // inner whitespace
+  'http://127.0.0.1:7890\r\nX: 1',    // header injection attempt
+  'ftp://127.0.0.1:21',               // not an HTTP proxy scheme
+  'http://'                           // no host
+]) {
+  const check = validateProxy(input);
+  const label = JSON.stringify(input);
+  assert.equal(check.ok, false, `validateProxy rejects ${label}`);
+  assert.equal(check.errorKey === 'errInvalidProxy' || check.errorKey === 'errSocksProxyUnsupported', true, `a rejected proxy carries an error key (${label})`);
+  assert.equal(getSafeProxy(input), '', `getSafeProxy returns "" for the invalid proxy ${label}`);
+}
+// A NUL is a control character too, and it survives trim().
+assert.equal(validateProxy('http://127.0.0.1:7890\0').ok, false, 'a NUL byte in the proxy is rejected');
+// Non-string input is treated as "not configured" rather than crashing the save.
+for (const bad of [null, undefined, 42, {}, []]) {
+  assert.deepEqual(validateProxy(bad), { ok: true, value: '' }, `a non-string proxy (${JSON.stringify(bad)}) counts as unset`);
+  assert.equal(getSafeProxy(bad), '', `getSafeProxy returns "" for a non-string proxy (${JSON.stringify(bad)})`);
+}
+
+// ---------------------------------------------------------------- clamp: poll
+// The popup polls on this interval: 0 would busy-loop, a huge value would freeze
+// the UI, so both ends are clamped to the range the options page advertises
+// (500-60000 ms) and anything unparsable falls back to the default.
+assert.equal(clampPollInterval(''), DEFAULT_CONFIG.pollIntervalMs, 'an empty interval field means "unset", not zero');
+assert.equal(clampPollInterval('   '), DEFAULT_CONFIG.pollIntervalMs, 'a whitespace-only interval means "unset"');
+assert.equal(clampPollInterval(null), DEFAULT_CONFIG.pollIntervalMs, 'a null interval means "unset"');
+assert.equal(clampPollInterval(undefined), DEFAULT_CONFIG.pollIntervalMs, 'an undefined interval means "unset"');
+assert.equal(clampPollInterval('abc'), DEFAULT_CONFIG.pollIntervalMs, 'a non-numeric interval falls back to the default');
+assert.equal(clampPollInterval(NaN), DEFAULT_CONFIG.pollIntervalMs, 'NaN falls back to the default');
+assert.equal(clampPollInterval(Infinity), DEFAULT_CONFIG.pollIntervalMs, 'an infinite interval falls back to the default');
+assert.equal(clampPollInterval(0), DEFAULT_CONFIG.pollIntervalMs, 'a zero interval falls back to the default (0 ms is not a poll rate)');
+assert.equal(clampPollInterval(-5), DEFAULT_CONFIG.pollIntervalMs, 'a negative interval falls back to the default');
+assert.equal(clampPollInterval(1), 500, 'an interval below the floor is raised to 500 ms');
+assert.equal(clampPollInterval(499), 500, 'the floor is exactly 500 ms');
+assert.equal(clampPollInterval(500), 500, 'the floor itself is kept');
+assert.equal(clampPollInterval('1500'), 1500, 'a numeric string is accepted (form values are strings)');
+assert.equal(clampPollInterval(1234.6), 1235, 'a fractional interval is rounded to an integer');
+assert.equal(clampPollInterval(59999), 59999, 'anything inside the range is kept');
+assert.equal(clampPollInterval(60000), 60000, 'the ceiling itself is kept');
+assert.equal(clampPollInterval(60001), 60000, 'an interval above the ceiling is clamped to 60000 ms');
+assert.equal(clampPollInterval(1e9), 60000, 'a huge interval is clamped to 60000 ms');
+
+// ------------------------------------------------------------- clamp: min size
+// "Minimum intercept file size". An empty number input reads as "" and means
+// "not filled in", not zero — falling back to default is what stops clearing the
+// field from silently intercepting every tiny file. "Intercept everything" has to
+// be typed as 0.
+assert.equal(clampMinSizeMB(''), DEFAULT_CONFIG.minSizeMB, 'an empty size field falls back to the default, not to 0');
+assert.equal(clampMinSizeMB(null), DEFAULT_CONFIG.minSizeMB, 'a null size falls back to the default');
+assert.equal(clampMinSizeMB(undefined), DEFAULT_CONFIG.minSizeMB, 'an undefined size falls back to the default');
+assert.equal(clampMinSizeMB('abc'), DEFAULT_CONFIG.minSizeMB, 'a non-numeric size falls back to the default');
+assert.equal(clampMinSizeMB(NaN), DEFAULT_CONFIG.minSizeMB, 'NaN falls back to the default');
+assert.equal(clampMinSizeMB(Infinity), DEFAULT_CONFIG.minSizeMB, 'an infinite size falls back to the default');
+assert.equal(clampMinSizeMB(0), 0, '0 means "intercept everything" and must not be coerced to the default');
+assert.equal(clampMinSizeMB('0'), 0, 'a "0" typed into the number input also means "intercept everything"');
+assert.equal(clampMinSizeMB(-1), 0, 'a negative size is clamped to 0, not left to compare as negative');
+assert.equal(clampMinSizeMB(-1e9), 0, 'a hugely negative size is clamped to 0');
+assert.equal(clampMinSizeMB(25), 25, 'a size inside the range is kept');
+assert.equal(clampMinSizeMB('25'), 25, 'a numeric string size is accepted');
+assert.equal(clampMinSizeMB(0.5), 0.5, 'a fractional size is kept (0.5 MB is a real threshold)');
+assert.equal(clampMinSizeMB(1048576), 1048576, 'the ceiling itself is kept');
+assert.equal(clampMinSizeMB(999999999), 1048576, 'a huge size is clamped to 1 TiB in MB');
+assert.equal(clampMinSizeMB(Infinity), DEFAULT_CONFIG.minSizeMB, 'Infinity is not clamped to the ceiling but treated as unparsable');
+
+// ------------------------------------------------------------ normalizeConfig
+// Every consumer is allowed to assume `cfg.interceptEnabled` is a boolean and
+// `cfg.pollIntervalMs` a clamped integer: storage content is hand-editable, so a
+// corrupted fragment must never escape with the wrong type.
+assert.deepEqual(normalizeConfig(undefined), { ...DEFAULT_CONFIG }, 'a missing config normalises to the defaults');
+assert.deepEqual(normalizeConfig(null), { ...DEFAULT_CONFIG }, 'a null config normalises to the defaults');
+assert.deepEqual(normalizeConfig('not an object'), { ...DEFAULT_CONFIG }, 'a string config normalises to the defaults');
+assert.deepEqual(normalizeConfig(42), { ...DEFAULT_CONFIG }, 'a numeric config normalises to the defaults');
+assert.deepEqual(normalizeConfig({}), { ...DEFAULT_CONFIG }, 'an empty config is filled with the defaults');
+assert.deepEqual(normalizeConfig({ bogus: 1, nested: { rpcUrl: 'http://evil.example/' } }), { ...DEFAULT_CONFIG }, 'unknown keys are ignored, including nested ones');
+const normalized = normalizeConfig({ rpcUrl: 42, rpcSecret: null, excludedDomains: ['a.example'], interceptEnabled: 'no', forwardCookies: 'ON', minSizeMB: '999999999', pollIntervalMs: 70000 });
+assert.equal(normalized.rpcUrl, '42', 'a numeric rpcUrl is stringified rather than dropped');
+assert.equal(normalized.rpcSecret, '', 'a null secret becomes an empty string');
+assert.equal(normalized.excludedDomains, 'a.example', 'an array excludedDomains is stringified (one element)');
+assert.equal(normalized.interceptEnabled, false, 'the string "no" is coerced to false');
+assert.equal(normalized.forwardCookies, true, 'the string "ON" is coerced to true');
+assert.equal(normalized.minSizeMB, 1048576, 'a huge minSizeMB is clamped');
+assert.equal(normalized.pollIntervalMs, 60000, 'a huge pollIntervalMs is clamped');
+// Type-level contract: this is what every consumer relies on.
+for (const key of ['rpcUrl', 'rpcSecret', 'globalProxy', 'excludedDomains']) {
+  assert.equal(typeof normalized[key], 'string', `normalizeConfig always yields a string for ${key}`);
+}
+for (const key of ['interceptEnabled', 'forwardCookies']) {
+  assert.equal(typeof normalized[key], 'boolean', `normalizeConfig always yields a boolean for ${key}`);
+}
+assert.equal(normalizeConfig({ minSizeMB: 2.5 }).minSizeMB, 2.5, 'a fractional threshold survives normalisation (0.5 MB is a real value)');
+assert.equal(typeof normalizeConfig({ minSizeMB: 'x' }).minSizeMB, 'number', 'a corrupted minSizeMB still yields a number');
+assert.equal(Number.isInteger(normalizeConfig({ pollIntervalMs: 'x' }).pollIntervalMs), true, 'a corrupted pollIntervalMs still yields an integer');
+// Boolean coercion table, one row per accepted spelling.
+for (const [value, expected] of [['false', false], ['0', false], ['no', false], ['off', false], ['OFF', false], ['', DEFAULT_CONFIG.interceptEnabled], ['  ', DEFAULT_CONFIG.interceptEnabled], ['yes', true], ['1', true], ['true', true], [0, false], [1, true], [-1, true], [null, DEFAULT_CONFIG.interceptEnabled], [undefined, DEFAULT_CONFIG.interceptEnabled], [{}, DEFAULT_CONFIG.interceptEnabled], [[], DEFAULT_CONFIG.interceptEnabled]]) {
+  assert.equal(normalizeConfig({ interceptEnabled: value }).interceptEnabled, expected, `interceptEnabled=${JSON.stringify(value)} normalises to ${expected}`);
+}
+// The shared default object is frozen and never returned by reference.
+assert.equal(Object.isFrozen(DEFAULT_CONFIG), true, 'DEFAULT_CONFIG is frozen so no consumer can corrupt every other one');
+const fresh = normalizeConfig({});
+assert.notEqual(fresh, DEFAULT_CONFIG, 'normalizeConfig returns a fresh object, not the frozen default');
+fresh.rpcUrl = 'http://mutated.example/';
+assert.equal(DEFAULT_CONFIG.rpcUrl, 'http://127.0.0.1:6800/jsonrpc', 'mutating a normalised config cannot touch DEFAULT_CONFIG');
+assert.equal(normalizeConfig({}).rpcUrl, DEFAULT_CONFIG.rpcUrl, 'a later normalization still starts from the defaults');
+
+// --------------------------------------------------------- applyStorageChanges
+// The background worker and the popup both cache a config object and patch it in
+// place from storage.onChanged. The patch must merge (never drop the other
+// fields), must restore the default when a key is deleted, and must re-normalise
+// so a corrupted value cannot reach a consumer as the wrong type.
+const target = normalizeConfig({ rpcUrl: 'http://keep.example/jsonrpc', interceptEnabled: false, minSizeMB: 3 });
+applyStorageChanges(target, { rpcUrl: { oldValue: 'http://keep.example/jsonrpc', newValue: 'http://new.example/jsonrpc' } });
+assert.equal(target.rpcUrl, 'http://new.example/jsonrpc', 'a changed key is applied');
+assert.equal(target.interceptEnabled, false, 'a merge preserves the fields that did not change');
+assert.equal(target.minSizeMB, 3, 'a merge preserves numeric fields too');
+assert.equal(target.pollIntervalMs, DEFAULT_CONFIG.pollIntervalMs, 'a merge preserves untouched default fields');
+// `storage.local.remove()` and `clear()` report `newValue: undefined`: the key is
+// gone, so the cached object must fall back to the default instead of keeping a
+// stale value or becoming "undefined".
+const removed = normalizeConfig({ rpcUrl: 'http://stale.example/jsonrpc', minSizeMB: 7 });
+applyStorageChanges(removed, { rpcUrl: { oldValue: 'http://stale.example/jsonrpc', newValue: undefined }, minSizeMB: { oldValue: 7, newValue: undefined } });
+assert.equal(removed.rpcUrl, DEFAULT_CONFIG.rpcUrl, 'a deleted key falls back to its default');
+assert.equal(removed.minSizeMB, DEFAULT_CONFIG.minSizeMB, 'a deleted numeric key falls back to its default');
+// Corrupted values are re-normalised on the way in.
+const corrupted = normalizeConfig({});
+applyStorageChanges(corrupted, { pollIntervalMs: { newValue: {} }, interceptEnabled: { newValue: 'maybe' }, rpcUrl: { newValue: 7 }, minSizeMB: { newValue: 'oops' } });
+assert.equal(Number.isInteger(corrupted.pollIntervalMs), true, 'a corrupted patch cannot leave pollIntervalMs non-numeric');
+assert.equal(corrupted.pollIntervalMs, DEFAULT_CONFIG.pollIntervalMs, 'a corrupted pollIntervalMs is replaced by the default');
+assert.equal(typeof corrupted.interceptEnabled, 'boolean', 'a corrupted patch cannot leave interceptEnabled non-boolean');
+assert.equal(corrupted.interceptEnabled, DEFAULT_CONFIG.interceptEnabled, 'an unparsable boolean is replaced by the default');
+assert.equal(corrupted.rpcUrl, '7', 'a corrupted rpcUrl is stringified, not left as a number');
+assert.equal(corrupted.minSizeMB, DEFAULT_CONFIG.minSizeMB, 'a corrupted minSizeMB is replaced by the default');
+assert.equal(corrupted.minSizeMB, DEFAULT_CONFIG.minSizeMB, 'a corrupted minSizeMB still yields the default, not NaN');
+// Unknown keys and malformed change objects are ignored, never fatal.
+const untouched = normalizeConfig({ rpcUrl: 'http://keep.example/jsonrpc' });
+applyStorageChanges(untouched, { bogusKey: { newValue: 1 }, rpcSecret2: { newValue: 'x' } });
+assert.equal(untouched.rpcUrl, 'http://keep.example/jsonrpc', 'an unknown key does not disturb the known ones');
+assert.deepEqual(untouched, normalizeConfig({ rpcUrl: 'http://keep.example/jsonrpc' }), 'a change set with no known key leaves the config untouched');
+applyStorageChanges(untouched, { rpcUrl: null });
+assert.equal(untouched.rpcUrl, DEFAULT_CONFIG.rpcUrl, 'a malformed change entry (null) is treated as a deletion, not a crash');
+applyStorageChanges(untouched, {});
+assert.equal(untouched.rpcUrl, DEFAULT_CONFIG.rpcUrl, 'an empty change set is a no-op');
+
+// --------------------------------------------------- sanitizeHeaderValue et al
+// Header values are built from cookie names/values and from a Referer URL, all
+// of which come from the web. A surviving CR/LF would let a download URL forge
+// extra aria2 options or headers.
+assert.equal(sanitizeHeaderValue('plain-value'), 'plain-value', 'a plain header value is unchanged');
+assert.equal(sanitizeHeaderValue('  padded  '), 'padded', 'surrounding whitespace is trimmed');
+assert.equal(/[\r\n\0]/.test(sanitizeHeaderValue('value\r\nX-Injected: 1')), false, 'CR/LF cannot survive into a header value');
+assert.equal(sanitizeHeaderValue('value\r\nX-Injected: 1'), 'valueX-Injected: 1', 'the injected line is defused, not silently truncated into a second header');
+assert.equal(sanitizeHeaderValue('a\0b'), 'ab', 'a NUL byte is removed');
+assert.equal(sanitizeHeaderValue('a\r\r\n\nb'), 'ab', 'runs of control characters are removed');
+for (const bad of [null, undefined, 42, {}, [], true]) {
+  assert.equal(sanitizeHeaderValue(bad), '', `a non-string header value (${JSON.stringify(bad)}) sanitises to ""`);
+}
+
+assert.equal(getErrorMessage('a message', 'fallback'), 'a message', 'a string error is used as the message');
+assert.equal(getErrorMessage(new Error('boom'), 'fallback'), 'boom', 'an Error is used via its message');
+assert.equal(getErrorMessage({ message: 'from object' }, 'fallback'), 'from object', 'an error-like object is used via its message');
+assert.equal(getErrorMessage('', 'fallback'), 'fallback', 'an empty string error falls back');
+assert.equal(getErrorMessage(null, 'fallback'), 'fallback', 'a null error falls back');
+assert.equal(getErrorMessage(undefined, 'fallback'), 'fallback', 'an undefined error falls back');
+assert.equal(getErrorMessage({}, 'fallback'), 'fallback', 'an object with no message falls back');
+assert.equal(getErrorMessage({ message: '' }, 'fallback'), 'fallback', 'an empty message falls back');
+assert.equal(getErrorMessage({ message: 42 }, 'fallback'), 'fallback', 'a non-string message falls back');
+assert.equal(getErrorMessage(42, 'fallback'), 'fallback', 'a numeric error falls back');
+assert.equal(getErrorMessage(new Error(''), 'fallback'), 'fallback', 'an Error with an empty message falls back');
+
+assert.equal(hasConfigChanges({}), false, 'an empty change set has no config changes');
+assert.equal(hasConfigChanges({ unknown: { newValue: 1 } }), false, 'an unknown key is not a config change (the popup must not reload for it)');
+assert.equal(hasConfigChanges({ rpcUrl: { newValue: 'x' } }), true, 'a changed rpcUrl is a config change');
+for (const key of Object.keys(DEFAULT_CONFIG)) {
+  assert.equal(hasConfigChanges({ [key]: { newValue: null } }), true, `a change to ${key} is a config change`);
+}
+assert.equal(hasConfigChanges({ rpcUrl: {}, other: {} }), true, 'one known key among unknowns still counts');
+
+// ------------------------------------------------- browser-API wrappers + i18n
+// With no `ext`, `t()` falls back to the key. That is the contract rpc.js relies
+// on for its error messages, and it is what makes the RPC assertions able to name
+// exactly which message was chosen.
+assert.equal(t('extName'), 'extName', 't() falls back to the key when chrome.i18n is unavailable');
+assert.equal(t('errTimeout', 'x'), 'errTimeout', 't() falls back to the key even with substitutions');
+
+// getConfig() must never reject: a broken storage area would otherwise take the
+// whole background worker down before it can report anything.
+const noStorage = await getConfig();
+assert.deepEqual(noStorage, { ...DEFAULT_CONFIG }, 'getConfig() falls back to the defaults when storage is unavailable');
+
+// The remaining wrappers need a browser API surface, so they get their own module
+// instance imported while a fake `chrome` is installed. The instance imported at
+// the top of this file stays `ext === undefined` and is unaffected.
+globalThis.chrome = {
+  storage: {
+    local: {
+      get: async (defaults) => ({ ...defaults }),
+      set: async () => {}
+    }
+  },
+  permissions: {
+    contains: async () => true
+  }
+};
+const browserBound = await import(new URL('../src/lib/ext.js?browser-stub=1', import.meta.url).href);
+assert.ok(browserBound.ext, 'the second module instance sees the installed browser global');
+
+// Whatever storage returns is passed through normalizeConfig, so a stale or
+// hand-edited entry cannot hand the worker an un-clamped number.
+globalThis.chrome.storage.local.get = async (defaults) => ({ ...defaults, interceptEnabled: 'yes', minSizeMB: '999999999', pollIntervalMs: 1, rpcUrl: 42, bogus: true });
+const fromStorage = await browserBound.getConfig();
+assert.equal(fromStorage.interceptEnabled, true, 'getConfig() normalises a stored boolean-like value');
+assert.equal(fromStorage.minSizeMB, 1048576, 'getConfig() clamps a stored minSizeMB');
+assert.equal(fromStorage.pollIntervalMs, 500, 'getConfig() clamps a stored pollIntervalMs');
+assert.equal(fromStorage.rpcUrl, '42', 'getConfig() stringifies a stored rpcUrl');
+assert.equal(Object.hasOwn(fromStorage, 'bogus'), false, 'getConfig() drops stored keys it does not know');
+// A storage read that rejects must not reject getConfig().
+globalThis.chrome.storage.local.get = async () => { throw new Error('storage unavailable'); };
+assert.deepEqual(await browserBound.getConfig(), { ...DEFAULT_CONFIG }, 'getConfig() falls back to the defaults when storage throws');
+// saveConfig() writes the patch it was given, unchanged.
+let saved = null;
+globalThis.chrome.storage.local.set = async (patch) => { saved = patch; };
+await browserBound.saveConfig({ rpcUrl: 'http://saved.example/jsonrpc' });
+assert.deepEqual(saved, { rpcUrl: 'http://saved.example/jsonrpc' }, 'saveConfig() forwards the patch to storage.local.set');
+// hasCookiePermission() must degrade to false, never throw: it gates cookie
+// forwarding, and a throw here would break every dispatch.
+globalThis.chrome.permissions.contains = async () => true;
+assert.equal(await browserBound.hasCookiePermission(), true, 'hasCookiePermission() reports a granted permission');
+globalThis.chrome.permissions.contains = async () => false;
+assert.equal(await browserBound.hasCookiePermission(), false, 'hasCookiePermission() reports a missing permission');
+globalThis.chrome.permissions.contains = async () => { throw new Error('permission API unavailable'); };
+assert.equal(await browserBound.hasCookiePermission(), false, 'hasCookiePermission() treats a throwing permission check as "not granted"');
+globalThis.chrome.permissions = undefined;
+assert.equal(await browserBound.hasCookiePermission(), false, 'hasCookiePermission() returns false when the API does not exist');
+delete globalThis.chrome;
+
+console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN forms, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected), poll-interval and min-size clamping at every documented boundary, config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, browser-storage/permission wrappers and the i18n key fallback)');
