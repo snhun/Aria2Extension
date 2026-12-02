@@ -42,6 +42,11 @@ const RESUME_BUDGET_MS = 1200;
 // The repair (unpause) gets at least this long even when the polling loop has
 // consumed the whole budget: it is the operation that actually fixes the task.
 const REPAIR_MIN_MS = 400;
+// Hard ceiling on how long `onDeterminingFilename` may hold the browser's download
+// pipeline open. Must exceed the RPC timeout (3.5s) so a merely slow daemon still
+// gets its answer, and stay well under the point where a user would call the
+// download hung.
+const SUGGEST_WATCHDOG_MS = 5000;
 let lastNotify = { key: '', at: 0 };
 
 function markHandled(id) {
@@ -376,9 +381,22 @@ async function ensureResumed(client, gid, deadline = Date.now() + RESUME_BUDGET_
       // Refused because it left the paused state in the meantime: that is the
       // restart we were waiting for, not a failure. An unreadable status is not
       // evidence either way, so it stays "not confirmed".
-      const live = await client.getStatus(gid, repair.signal).catch(() => null);
-      const status = typeof live?.status === 'string' ? live.status : '';
-      return status !== '' && status !== 'paused';
+      //
+      // This read needs its OWN controller. `repair.signal` is already aborted on
+      // the timeout path — the only path that reaches this catch — and `rpc.call`
+      // throws before sending anything when its signal is aborted, so the read was
+      // short-circuited and this branch could never observe anything. That made
+      // the "it left the paused state by itself" case structurally unreachable and
+      // reported a definitive `resumed: false` with zero reads after the unpause.
+      const probe = new AbortController();
+      const probeTimer = setTimeout(() => probe.abort(), REPAIR_MIN_MS);
+      try {
+        const live = await client.getStatus(gid, probe.signal).catch(() => null);
+        const status = typeof live?.status === 'string' ? live.status : '';
+        return status !== '' && status !== 'paused';
+      } finally {
+        clearTimeout(probeTimer);
+      }
     } finally {
       clearTimeout(repairTimer);
     }
@@ -418,11 +436,11 @@ async function handleApplyTaskProxy({ gid, proxy }) {
   const timer = setTimeout(() => controller.abort(), RESUME_BUDGET_MS);
   try {
     const before = await rpc.getStatus(gid, signal).catch(() => null);
-    // An unreadable status is NOT evidence that the task is running. Using the
-    // popup's stale `needReconnect` as a fallback made a single failed read
-    // authoritative: ensureResumed() then saw "paused" and unpaused a task the
-    // user had deliberately paused, while reporting success. When we cannot read
-    // the status we still apply the option, but never take the resume path.
+    // An unreadable status is NOT evidence that the task is running. Falling back
+    // to the popup's last-poll snapshot made a single failed read authoritative:
+    // ensureResumed() then saw "paused" and unpaused a task the user had
+    // deliberately paused, while reporting success. When we cannot read the
+    // status we still apply the option, but never take the resume path.
     const wasActive = before ? before.status === 'active' : false;
 
     // `changeOption` gets its own controller. Sharing the handler-wide one means
@@ -436,14 +454,23 @@ async function handleApplyTaskProxy({ gid, proxy }) {
     const applyTimer = setTimeout(() => apply.abort(), Math.max(REPAIR_MIN_MS, RESUME_BUDGET_MS));
     try {
       await rpc.changeOption(gid, { 'all-proxy': check.value }, apply.signal);
+    } catch (err) {
+      // `rpc.call` deliberately rethrows the raw AbortError when *its own* signal
+      // was aborted (that is right for a page teardown, where the caller wants to
+      // know it was cancelled). Here the abort is our own deadline, so letting it
+      // through surfaced the untranslated internal string "Aborted" in the popup
+      // toast — and skipped the resume repair entirely, because the handler
+      // rejected before reaching it. Report a real timeout instead.
+      if (err?.name === 'AbortError') throw new Error(t('errTimeout'));
+      throw err;
     } finally {
       clearTimeout(applyTimer);
     }
 
-    // The popup sends `needReconnect`, but it is deliberately ignored: it is a
-    // snapshot from the last poll, and treating it as evidence is what caused a
-    // deliberately paused task to be revived. Only a live "active" read justifies
-    // the resume dance.
+    // The popup's last-poll snapshot is deliberately not used as evidence: it can
+    // be seconds stale, and treating it as such is what caused a deliberately
+    // paused task to be revived. Only a live "active" read justifies the resume
+    // dance.
     //
     // When the status could not be read at all we have observed nothing, so the
     // result must not claim a resume either: aria2 pauses the group on
@@ -451,7 +478,17 @@ async function handleApplyTaskProxy({ gid, proxy }) {
     // `resumed === false`. Reporting `true` there told the user everything was
     // fine while the task could be sitting parked.
     if (!before) return { proxy: check.value, resumed: false };
-    const resumed = wasActive ? await ensureResumed(rpc, gid, deadline) : true;
+    // `ensureResumed` gets a floor of its own, exactly like the repair does. The
+    // shared deadline is taken *before* `getStatus`, so on a slow-but-healthy
+    // daemon (600ms per call is ordinary for the remote setup the README
+    // advertises) the two pre-calls consume the whole 1.2s budget and
+    // `ensureResumed` returns at its first `remaining() <= 0` check without ever
+    // reading the status. The popup then told the user "could not be resumed
+    // automatically, please resume it manually" for a task that was running the
+    // whole time — and pressing Resume on an active task is an aria2 error.
+    // Budgeting exists to bound an *unresponsive* daemon, not to refuse to look.
+    const resumeDeadline = Math.max(deadline, Date.now() + RESUME_BUDGET_MS);
+    const resumed = wasActive ? await ensureResumed(rpc, gid, resumeDeadline) : true;
     return { proxy: check.value, resumed };
   } finally {
     clearTimeout(timer);
@@ -579,8 +616,28 @@ if (ext.downloads.onDeterminingFilename) {
       safeSuggest();
       return;
     }
+    // Chrome's contract: "the DownloadItem will not complete until all listeners
+    // have called suggest". Returning `true` means the browser will NOT
+    // auto-suggest for us, so a listener that never calls it leaves the download
+    // pending for ever — no error, no file, nothing in the UI to explain it.
+    //
+    // Today that window is real but bounded: a daemon that accepts the connection
+    // and never answers holds the chain for the full RPC timeout (measured
+    // ~3.5s), and a service worker killed inside that window (memory pressure,
+    // extension update, profile shutdown) never suggests at all. A watchdog makes
+    // the worst case "the download falls back to the browser after 5s" instead of
+    // "the download never completes". `finish` guarantees exactly one suggest(),
+    // which the contract also requires.
+    let settled = false;
+    const finish = (fn) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(watchdog);
+      fn();
+    };
+    const watchdog = setTimeout(() => finish(safeSuggest), SUGGEST_WATCHDOG_MS);
     interceptDownload(item, parsedUrl, true, warmChecked)
-      .then((canceled) => { if (!canceled) safeSuggest(); }, safeSuggest);
+      .then((canceled) => finish(() => { if (!canceled) safeSuggest(); }), () => finish(safeSuggest));
     return true;
   });
 } else {

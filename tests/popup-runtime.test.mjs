@@ -1113,4 +1113,121 @@ async function tick(ms = 5) {
   globalThis.setTimeout = realSetTimeout;
 }
 
+// ------------------------------ two links on ONE line are two downloads
+// Splitting on line breaks only silently merged a same-line paste into a single
+// bogus URI: the WHATWG parser turns the separating space into `%20` and keeps the
+// first host, so aria2 received one download whose path contained the second URL.
+// The toast still said "added" and the input was cleared.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') {
+        const subs = body.params?.[0] ?? [];
+        if (subs.length && subs.every((c) => c.methodName === 'aria2.addUri')) {
+          return subs.map(() => ['gid']);
+        }
+        return dashboard({});
+      }
+      if (body.method === 'aria2.addUri') return 'gid';
+      return 'ok';
+    }
+  });
+  await tick();
+  const cases = [
+    ['http://a.example/1.zip http://b.example/2.zip', 2],
+    ['https://a/1.zip ftp://b/2.zip magnet:?xt=urn:btih:abc', 3],
+    ['http://a/1.zip\nhttp://b/2.zip', 2]
+  ];
+  for (const [input, expected] of cases) {
+    env.requests.length = 0;
+    env.dom.uriInput.value = input;
+    env.dom.addBtn.dispatchEvent({ type: 'click', target: env.dom.addBtn });
+    await tick(20);
+    const singles = env.requests.filter((r) => r.body?.method === 'aria2.addUri');
+    const batch = env.requests.find((r) => r.body?.method === 'system.multicall'
+      && r.body.params?.[0]?.every?.((c) => c.methodName === 'aria2.addUri'));
+    const count = singles.length + (batch ? batch.body.params[0].length : 0);
+    assert.equal(count, expected, `${JSON.stringify(input)} queues ${expected} separate downloads`);
+  }
+  // A space inside a path, and a magnet's dn, must survive untouched.
+  for (const [input, expected] of [
+    ['http://host/my file.pdf', 'http://host/my file.pdf'],
+    ['magnet:?xt=urn:btih:abc&dn=my file name', 'magnet:?xt=urn:btih:abc&dn=my file name']
+  ]) {
+    env.requests.length = 0;
+    env.dom.uriInput.value = input;
+    env.dom.addBtn.dispatchEvent({ type: 'click', target: env.dom.addBtn });
+    await tick(20);
+    const single = env.requests.find((r) => r.body?.method === 'aria2.addUri');
+    assert.equal(single.body.params[0][0], expected, `${JSON.stringify(input)} is not split on its internal space`);
+  }
+  env.close();
+}
+
+// --------------------------------- a failed action still re-polls
+// The failure is usually *because* the task moved on (aria2 answers "Active
+// Download not found for GID#…" for a download that just finished). Without a
+// refresh the card kept showing "Downloading · Pause" for a task that had already
+// completed, until the next scheduled poll — up to the 60s maximum interval.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, { g1: [{ path: '/d/a.bin', uris: [{ uri: 'http://h/a.bin' }] }] });
+      if (body.method === 'aria2.pause') throw new Error('GID cannot be paused now');
+      if (body.method === 'system.multicall') return dashboard({ active: [task('g1')] });
+      return 'ok';
+    }
+  });
+  await tick();
+  const before = env.requests.length;
+  const card = cardFor(env.dom.list, 'g1');
+  const toggle = card.children.find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'toggle');
+  toggle.dispatchEvent({ type: 'click', target: toggle });
+  await tick(30);
+  const dashboards = env.requests.slice(before).filter((r) => r.body?.method === 'system.multicall'
+    && r.body.params?.[0]?.[0]?.methodName === 'aria2.getGlobalStat');
+  assert.equal(dashboards.length >= 1, true,
+    'a failed action triggers a re-poll instead of leaving the card stale');
+  env.close();
+}
+
+// ------------------------- error codes are translated, not just numbered
+{
+  const env = await loadPopup({
+    messages: {
+      errCode: { message: 'Error code $1', placeholders: { 1: { content: '$1' } } },
+      aria2Err9: { message: 'Not enough disk space' },
+      aria2Err24: { message: 'HTTP authentication failed' }
+    },
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, {
+        e9: [{ path: '/d/a.bin', uris: [{ uri: 'http://h/a.bin' }] }],
+        e24: [{ path: '/d/b.bin', uris: [{ uri: 'http://h/b.bin' }] }],
+        e99: [{ path: '/d/c.bin', uris: [{ uri: 'http://h/c.bin' }] }]
+      });
+      if (body.method === 'system.multicall') {
+        return dashboard({ stopped: [
+          task('e9', { status: 'error', errorCode: '9', errorMessage: '' }),
+          task('e24', { status: 'error', errorCode: '24', errorMessage: '' }),
+          task('e99', { status: 'error', errorCode: '99', errorMessage: '' })
+        ] });
+      }
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  const sizeOf = (gid) => {
+    const meta = cardFor(env.dom.list, gid).children.find((c) => c.classList.contains('meta'));
+    return meta.children[0].textContent;
+  };
+  assert.equal(sizeOf('e9'), 'Not enough disk space (Error code 9)',
+    'a known aria2 error code is explained, keeping the number for reference');
+  assert.equal(sizeOf('e24'), 'HTTP authentication failed (Error code 24)',
+    'a second code maps independently');
+  assert.equal(sizeOf('e99'), 'Error code 99',
+    'an unknown code still shows the bare number rather than inventing a meaning');
+  env.close();
+}
+
 console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, and malformed RPC payload tolerance)');

@@ -29,7 +29,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  * the captured `ext` binding both persist for the life of a process, so sharing
  * one would make the cases order-dependent.
  */
-function runScenario(body, { storage = {}, cancelThrows = false, pauseThrows = false, rpcThrows = false, addUriThrows = false, storageFailsOn = [], firefox = false } = {}) {
+function runScenario(body, { storage = {}, cancelThrows = false, pauseThrows = false, rpcThrows = false, addUriThrows = false, storageFailsOn = [], storageHangs = false, firefox = false } = {}) {
   const script = `
 import { installBrowserEnv, settle } from ${JSON.stringify(new URL('./helpers/dom.mjs', import.meta.url).href)};
 
@@ -37,6 +37,7 @@ const SCENARIO = process.env.BG_SCENARIO;
 const env = installBrowserEnv({ messages: {} });
 const storage = ${JSON.stringify(storage)};
 const storageFailsOn = ${JSON.stringify(storageFailsOn)};
+const storageHangs = ${JSON.stringify(storageHangs)};
 const knobs = ${JSON.stringify({ cancelThrows, pauseThrows, rpcThrows, addUriThrows })};
 const firefox = ${JSON.stringify(firefox)};
 let storageReads = 0;
@@ -49,6 +50,9 @@ Object.assign(globalThis.chrome, {
     local: {
       get: async (defaults) => {
         storageReads++;
+        // A read that never settles models the one link the RPC timeout cannot
+        // rescue: only the suggest watchdog can end the listener.
+        if (storageHangs) return new Promise(() => {});
         if (storageFailsOn.includes(storageReads)) throw new Error('transient storage failure');
         const out = { ...defaults };
         for (const k of Object.keys(defaults)) if (Object.hasOwn(storage, k)) out[k] = storage[k];
@@ -217,6 +221,92 @@ const scenarios = {
     };
     const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
     return { resp, calls, requests };
+  },
+  proxyChangeOptionSlow: async () => {
+    // changeOption is slower than its own deadline but well under the RPC timeout.
+    // The abort is OUR deadline, so the reply must be a translated timeout, never
+    // the raw DOMException text, and the resume repair must still be attempted.
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      if (b.method === 'aria2.changeOption') {
+        // Honour the abort signal like a real fetch, so the client's own deadline
+        // is what ends the request.
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, 2600);
+          i.signal?.addEventListener('abort', () => {
+            clearTimeout(t);
+            reject(new DOMException('Aborted', 'AbortError'));
+          }, { once: true });
+        });
+        return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result: 'OK' }) };
+      }
+      const result = b.method === 'aria2.tellStatus' ? { status: 'active' } : 'OK';
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result }) };
+    };
+    const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
+    return { resp, calls, requests };
+  },
+  proxySlowButHealthy: async () => {
+    // tellStatus + changeOption together exceed the 1.2s handler budget, but the
+    // daemon is healthy and the task is genuinely active. resumed must be
+    // confirmed from a real read, not defaulted to false.
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      // 700ms per call: two pre-calls exceed the 1200ms handler budget, which is
+      // exactly the slow-but-healthy daemon case.
+      await new Promise((r) => setTimeout(r, 700));
+      const result = b.method === 'aria2.tellStatus' ? { status: 'active' } : 'OK';
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result }) };
+    };
+    const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
+    return { resp, calls, requests };
+  },
+  repairConfirmAfterTimeout: async () => {
+    // The unpause request reaches aria2 and IS applied, but the client aborts at
+    // its repair deadline before the reply lands. The confirmation read must use a
+    // fresh controller: reusing the aborted repair signal meant rpc.call threw
+    // before sending anything, so the daemon was never asked and the popup
+    // reported "not resumed" with zero reads after the unpause.
+    let unpauseSeen = false;
+    let statusReads = 0;
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      if (b.method === 'aria2.unpause') {
+        unpauseSeen = true;
+        // Never answers; the repair deadline aborts it.
+        return new Promise((_, reject) => {
+          i.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+      }
+      // The handler's first read sees the task active (so the resume path is
+      // taken); every read after changeOption sees it parked, which is what
+      // justifies the repair.
+      statusReads++;
+      const status = statusReads === 1 ? 'active' : (unpauseSeen ? 'active' : 'paused');
+      const result = b.method === 'aria2.tellStatus' ? { status } : 'OK';
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result }) };
+    };
+    const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
+    return { resp, calls, requests };
+  },
+  suggestWatchdog: async () => {
+    // A daemon that accepts the connection and never answers. Without a watchdog
+    // the listener returns true and never calls suggest(), so Chrome keeps the
+    // download pending for ever: no error, no file, nothing in the UI.
+    let suggests = 0;
+    const listener = listeners.determining[0] ?? listeners.created[0];
+    const returned = listener(item(9), () => { suggests++; });
+    // The watchdog (5s) deliberately outlives the RPC timeout (3.5s): the RPC
+    // timeout is the normal rescue, and the watchdog only matters when the chain
+    // never settles (worker killed mid-flight, a slower internal step). Sample
+    // just after the watchdog fires to prove it is armed and fires exactly once.
+    await settle(5100);
+    const suggestsDuringHang = suggests;
+    await settle(1500);
+    return { returned, suggests, suggestsDuringHang, cancelIssued: calls.some(([n]) => n === 'cancel'), requests };
   },
   downgradeReferer: async () => ({
     suggests: await fire(15, {
@@ -450,6 +540,44 @@ const methods = (requests) => requests.map((r) => r.body.method);
   assert.equal(r.resp.ok, true, 'a hung status read does not turn into a raw "Aborted" failure');
   assert.equal(r.calls.some(([name]) => name === 'unpause'), false,
     'an unreadable status still never justifies an unpause');
+}
+
+{
+  const r = runScenario('proxyChangeOptionSlow', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.resp.ok, false, 'a changeOption that misses its deadline fails');
+  assert.notEqual(r.resp.error, 'Aborted',
+    'the raw DOMException text never reaches the UI (it must be a translated timeout)');
+  assert.match(String(r.resp.error), /errTimeout/, 'the failure is reported as a timeout');
+}
+{
+  const r = runScenario('proxySlowButHealthy', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.resp.ok, true, 'a slow but healthy daemon still applies the proxy');
+  assert.equal(r.resp.resumed, true,
+    'a genuinely running task is reported as resumed, not "please resume it manually"');
+  assert.equal(r.requests.filter((q) => q.body.method === 'aria2.tellStatus').length >= 2, true,
+    'the resume path reads the status again instead of giving up at the deadline');
+}
+
+{
+  const r = runScenario('repairConfirmAfterTimeout', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.unpause'), true,
+    'the repair actually issues the unpause');
+  const readsAfterUnpause = r.requests.filter((q) => q.body.method === 'aria2.tellStatus').length;
+  assert.equal(readsAfterUnpause >= 2, true,
+    'the status is re-read after the repair instead of trusting an already-aborted signal');
+  assert.equal(r.resp.resumed, true,
+    'a daemon that applied the unpause is reported as resumed');
+}
+
+{
+  const r = runScenario('suggestWatchdog', { storage: { interceptEnabled: true, minSizeMB: 10 }, storageHangs: true });
+  assert.equal(r.returned, true, 'the listener keeps the async suggest path open');
+  assert.equal(r.suggestsDuringHang, 1,
+    'the watchdog fires on its own deadline and releases the download');
+  assert.equal(r.suggests, 1,
+    'suggest is called exactly once overall (watchdog and the late settle do not double-fire)');
+  assert.equal(r.cancelIssued, false,
+    'the browser download is handed back rather than cancelled without an aria2 copy');
 }
 
 console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), and cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working)');

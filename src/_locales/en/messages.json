@@ -59,6 +59,99 @@
       }
     }
   },
+  "aria2Err1": {
+    "message": "Unknown error"
+  },
+  "aria2Err2": {
+    "message": "Timed out"
+  },
+  "aria2Err3": {
+    "message": "Resource not found"
+  },
+  "aria2Err4": {
+    "message": "Too many \"file not found\" responses"
+  },
+  "aria2Err5": {
+    "message": "Aborted because the download speed was too slow"
+  },
+  "aria2Err6": {
+    "message": "Network problem"
+  },
+  "aria2Err8": {
+    "message": "Could not resume the previous download"
+  },
+  "aria2Err9": {
+    "message": "Not enough disk space"
+  },
+  "aria2Err10": {
+    "message": "Piece length changed for a torrent already in progress"
+  },
+  "aria2Err11": {
+    "message": "This download is already in the queue"
+  },
+  "aria2Err12": {
+    "message": "This torrent is already in the queue"
+  },
+  "aria2Err13": {
+    "message": "File already existed"
+  },
+  "aria2Err14": {
+    "message": "Could not rename the file"
+  },
+  "aria2Err15": {
+    "message": "Could not open the existing file"
+  },
+  "aria2Err16": {
+    "message": "Could not create a new file"
+  },
+  "aria2Err17": {
+    "message": "File I/O error"
+  },
+  "aria2Err18": {
+    "message": "Could not create the directory"
+  },
+  "aria2Err19": {
+    "message": "Could not resolve the host name"
+  },
+  "aria2Err20": {
+    "message": "Could not parse the Metalink document"
+  },
+  "aria2Err21": {
+    "message": "FTP command failed"
+  },
+  "aria2Err22": {
+    "message": "HTTP response was malformed"
+  },
+  "aria2Err23": {
+    "message": "Too many redirects"
+  },
+  "aria2Err24": {
+    "message": "HTTP authentication failed"
+  },
+  "aria2Err25": {
+    "message": "Could not parse the bencoded file"
+  },
+  "aria2Err26": {
+    "message": "Could not parse the torrent file"
+  },
+  "aria2Err27": {
+    "message": "Could not parse the magnet URI"
+  },
+  "aria2Err28": {
+    "message": "Bad or unrecognised option"
+  },
+  "aria2Err29": {
+    "message": "The server is temporarily unable to service the request"
+  },
+  "aria2Err30": {
+    "message": "Could not parse the JSON-RPC response"
+  },
+  "aria2Err31": {
+    "message": "Removed by the user"
+  },
+  "aria2Err32": {
+    "message": "Checksum validation failed"
+  },
   "popupConnecting": {
     "message": "Connecting..."
   },

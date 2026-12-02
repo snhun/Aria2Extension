@@ -59,6 +59,99 @@
       }
     }
   },
+  "aria2Err1": {
+    "message": "未知错误"
+  },
+  "aria2Err2": {
+    "message": "超时"
+  },
+  "aria2Err3": {
+    "message": "资源不存在"
+  },
+  "aria2Err4": {
+    "message": "连续返回「文件不存在」的次数过多"
+  },
+  "aria2Err5": {
+    "message": "下载速度过慢，任务已中止"
+  },
+  "aria2Err6": {
+    "message": "网络问题"
+  },
+  "aria2Err8": {
+    "message": "无法续传先前的下载"
+  },
+  "aria2Err9": {
+    "message": "磁盘空间不足"
+  },
+  "aria2Err10": {
+    "message": "进行中的种子任务分片长度发生变化"
+  },
+  "aria2Err11": {
+    "message": "该下载已在队列中"
+  },
+  "aria2Err12": {
+    "message": "该种子任务已在队列中"
+  },
+  "aria2Err13": {
+    "message": "文件已存在"
+  },
+  "aria2Err14": {
+    "message": "无法重命名文件"
+  },
+  "aria2Err15": {
+    "message": "无法打开已存在的文件"
+  },
+  "aria2Err16": {
+    "message": "无法创建新文件"
+  },
+  "aria2Err17": {
+    "message": "文件读写错误"
+  },
+  "aria2Err18": {
+    "message": "无法创建目录"
+  },
+  "aria2Err19": {
+    "message": "无法解析主机名"
+  },
+  "aria2Err20": {
+    "message": "无法解析 Metalink 文档"
+  },
+  "aria2Err21": {
+    "message": "FTP 命令执行失败"
+  },
+  "aria2Err22": {
+    "message": "HTTP 响应格式错误"
+  },
+  "aria2Err23": {
+    "message": "重定向次数过多"
+  },
+  "aria2Err24": {
+    "message": "HTTP 认证失败"
+  },
+  "aria2Err25": {
+    "message": "无法解析 bencode 文件"
+  },
+  "aria2Err26": {
+    "message": "无法解析种子文件"
+  },
+  "aria2Err27": {
+    "message": "无法解析磁力链接"
+  },
+  "aria2Err28": {
+    "message": "选项无效或无法识别"
+  },
+  "aria2Err29": {
+    "message": "服务器暂时无法处理请求"
+  },
+  "aria2Err30": {
+    "message": "无法解析 JSON-RPC 响应"
+  },
+  "aria2Err31": {
+    "message": "已被用户移除"
+  },
+  "aria2Err32": {
+    "message": "校验和验证失败"
+  },
   "popupConnecting": {
     "message": "正在连接..."
   },
