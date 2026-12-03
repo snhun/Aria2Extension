@@ -415,6 +415,9 @@
   "toastProxyAppliedNotResumed": {
     "message": "单任务代理已生效，但任务未能自动恢复下载，请手动点击“继续”"
   },
+  "toastProxyUnconfirmed": {
+    "message": "代理修改已发出，但 aria2 未在时限内确认，请检查任务状态后再依赖该设置。"
+  },
   "toastProxySaveFailed": {
     "message": "修改代理失败：$1",
     "placeholders": {

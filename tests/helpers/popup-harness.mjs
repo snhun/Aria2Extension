@@ -157,6 +157,14 @@ export async function loadPopup({ messages = {}, manifest = { version: '1.0.0' }
     pendingTimers: () => pendingTimers.size,
     setFetch: (fn) => { globalThis.fetch = makeFetch(fn); },
     /**
+     * Replace the `runtime.sendMessage` answer.
+     *
+     * The popup's per-task proxy path goes through the worker, and the worker can
+     * report states the default stub never produces (`unconfirmed`, `resumed:
+     * false`). Driving those needs a per-test answer instead of editing the stub.
+     */
+    setSendMessage: (fn) => { chrome.api.runtime.sendMessage = fn; },
+    /**
      * Force a poll now instead of waiting out the (>=500ms) interval.
      *
      * popup.js re-polls immediately on a visibility change, which is what

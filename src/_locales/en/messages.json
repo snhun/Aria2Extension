@@ -415,6 +415,9 @@
   "toastProxyAppliedNotResumed": {
     "message": "Task proxy applied, but the task could not be resumed automatically. Please resume it manually."
   },
+  "toastProxyUnconfirmed": {
+    "message": "Proxy change sent, but aria2 did not confirm it in time — check the task status before relying on it."
+  },
   "toastProxySaveFailed": {
     "message": "Failed to update proxy: $1",
     "placeholders": {

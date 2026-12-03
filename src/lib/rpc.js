@@ -409,15 +409,24 @@ export class Aria2RPC {
    * A timeout on `addUri` is not a refusal: the request was already on the wire,
    * so aria2 may have created the task and only the response was lost. Falling
    * back to the browser then downloads the file twice. aria2 accepts a
-   * client-chosen `gid`, so the caller supplies one it can look for afterwards;
-   * this answers with the matching gid, or `''` when no such task exists.
+   * client-chosen `gid` (manual, `--gid`: "The GID must be hex string of 16
+   * characters... The GID must be unique, otherwise error is reported and the
+   * download is not added"), so the caller supplies one it can look for
+   * afterwards; this answers with the matching gid, or `''` when no such task
+   * exists.
    *
-   * `tellStatus` on the candidate gid is the cheap first probe and covers the
-   * overwhelmingly common case. The list scans are the fallback for a daemon that
-   * ignored the requested gid: the task can be active, waiting (either end) or
-   * already stopped, because the timeout may outlast its time in the queue.
+   * ONLY the gid is probed. An earlier version also scanned active/waiting/stopped
+   * for a task whose `files[].uris[]` matched the URI, to cover a daemon that
+   * ignored the requested gid. That fallback was actively harmful: a user
+   * re-downloading a URL they already had queued got the *pre-existing* task
+   * matched, the add was declared "landed", and `interceptDownload()` then
+   * cancelled the browser copy — so the second download silently never happened
+   * and only the old one remained. A wrong "it landed" answer costs the download;
+   * a wrong "it did not" only costs a duplicate the user can see and delete, and
+   * it is unreachable anyway because a daemon that honours `--gid` always answers
+   * `tellStatus`.
    */
-  async findAddedGid(gid, uri = '', signal = null) {
+  async findAddedGid(gid, signal = null) {
     if (typeof gid !== 'string' || !gid) return '';
     const status = await this.call('aria2.tellStatus', [gid, ['gid', 'status']], signal).catch((err) => {
       // "GID ... is not found" is the answer we are looking for. A timeout means
@@ -426,27 +435,6 @@ export class Aria2RPC {
       if (err?.isTimeout) throw err;
       return null;
     });
-    if (status && typeof status.gid === 'string' && status.gid) return status.gid;
-    if (!uri) return '';
-    // The requested gid was not honoured; match on the URI, which is what the
-    // download actually is.
-    const keys = ['gid', 'files'];
-    const lists = await Promise.all([
-      this.call('aria2.tellActive', [keys], signal).catch(() => []),
-      this.call('aria2.tellWaiting', [-1, 100, keys], signal).catch(() => []),
-      this.call('aria2.tellStopped', [-1, 100, keys], signal).catch(() => [])
-    ]);
-    for (const rows of lists) {
-      if (!Array.isArray(rows)) continue;
-      for (const row of rows) {
-        if (typeof row?.gid !== 'string' || !row.gid) continue;
-        for (const file of Array.isArray(row.files) ? row.files : []) {
-          for (const entry of Array.isArray(file?.uris) ? file.uris : []) {
-            if (entry?.uri === uri) return row.gid;
-          }
-        }
-      }
-    }
-    return '';
+    return status && typeof status.gid === 'string' ? status.gid : '';
   }
 }

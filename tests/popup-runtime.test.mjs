@@ -1202,6 +1202,39 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// ------------------------------ an unconfirmed proxy change is not claimed as done
+// When `changeOption` misses the worker's deadline the reply is lost, so whether
+// aria2 applied the proxy is unknown. The popup used to show "Task proxy applied",
+// a positive claim about an operation logged as unknown — if the daemon never
+// received it, the task keeps the old proxy and the user was told otherwise.
+{
+  const env = await loadPopup({
+    messages: {
+      toastProxyUnconfirmed: { message: 'Proxy change not confirmed' },
+      toastProxyApplied: { message: 'Task proxy applied: $1', placeholders: { 1: { content: '$1' } } }
+    },
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') return dashboard({ active: [task('p1')] });
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+  // The worker reports the timeout path.
+  env.setSendMessage(async () => ({ ok: true, proxy: 'http://p:1', resumed: true, unconfirmed: true }));
+  const card = cardFor(env.dom.list, 'p1');
+  const nameEl = card.children.find((c) => c.classList.contains('task-head')).children
+    .find((c) => c.classList.contains('name'));
+  nameEl.click();
+  await tick(10);
+  env.dom.proxyInput.value = 'http://p:1';
+  env.dom.proxySaveBtn.click();
+  await tick(20);
+  assert.match(env.dom.toast.textContent, /not confirmed/,
+    'an unconfirmed proxy change says so instead of claiming it took effect');
+  env.close();
+}
+
 // ------------------- a transient storage failure must not pin the defaults
 // `getConfig()` substitutes DEFAULT_CONFIG when storage is unreadable, which is
 // fine for a one-shot use but fatal for a value the popup then caches for its whole
@@ -1414,4 +1447,4 @@ async function tick(ms = 5) {
   env.close();
 }
 
-console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, and malformed RPC payload tolerance)');
+console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, an unconfirmed proxy change being reported as such instead of claimed as applied, and malformed RPC payload tolerance)');

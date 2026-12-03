@@ -1821,7 +1821,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!resp?.ok) {
         throw new Error(resp?.error || t('errUnknown'));
       }
-      if (resp.resumed === false) {
+      // `unconfirmed` means the worker could not tell whether aria2 accepted the
+      // change (its reply was cut off at the handler's deadline). Claiming the
+      // proxy "took effect" there is a positive assertion about an operation that
+      // is logged as unknown — if the daemon never received it, the task keeps the
+      // old proxy and the user was told otherwise.
+      if (resp.unconfirmed) {
+        showToast(t('toastProxyUnconfirmed'), true);
+      } else if (resp.resumed === false) {
         showToast(t('toastProxyAppliedNotResumed'), true);
       } else {
         showToast(proxyVal ? t('toastProxyApplied', proxyVal) : t('toastProxyCleared'));

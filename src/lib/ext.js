@@ -253,23 +253,23 @@ export function validateProxy(raw) {
   const scheme = normalized.includes('://') ? normalized.slice(0, normalized.indexOf('://')).toLowerCase() : '';
   const explicitPort = explicitPortOf(normalized);
   const port = parsed.port ? `:${parsed.port}` : (explicitPort ? `:${explicitPort}` : '');
-  // Decode the userinfo before rebuilding it. `parsed.username`/`password` are the
-  // *percent-encoded* forms, and aria2 does no percent-decoding, so a password
-  // containing `@`, `:` or `%` was silently rewritten into a different credential
-  // (`user:p@ss` -> `user:p%40ss`) and every proxied download answered 407. The
-  // raw text is what aria2 expects, so it is restored here. A value that is not
-  // valid percent-encoding is kept as-is rather than dropped.
-  const decode = (value) => {
-    if (!value) return '';
-    try {
-      return decodeURIComponent(value);
-    } catch {
-      return value;
-    }
-  };
-  const user = decode(parsed.username);
-  const pass = decode(parsed.password);
-  const userinfo = user || pass ? `${user}${pass ? `:${pass}` : ''}@` : '';
+  // Keep the userinfo percent-ENCODED, which is exactly what `URL` gives us.
+  //
+  // aria2 decodes it itself: `uri::parse` runs `util::percentDecode` over both
+  // `username` and `password`, and `uri::construct` re-encodes them when the option
+  // is stored (src/uri.cc). So `user:p%40ss@host` reaches the proxy as `p@ss` —
+  // the credential the user typed — and a raw `@` in the value would be
+  // *ambiguous* to `uri_split`, which only tolerates it because it tracks the last
+  // `@`.
+  //
+  // Decoding here is therefore a regression, not a fix: the URI grammar ends the
+  // userinfo at the first `/ ? # [` (src/uri_split.c), so a password containing any
+  // of those — only expressible as `%2F`, `%3F`, `%23`, `%5B` — would be written
+  // out raw and make the whole proxy value "unrecognized proxy format", failing
+  // every download that carries it.
+  const userinfo = parsed.username || parsed.password
+    ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
+    : '';
   return { ok: true, value: `${scheme ? `${scheme}://` : ''}${userinfo}${parsed.hostname}${port}` };
 }
 

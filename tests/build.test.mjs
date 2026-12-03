@@ -539,7 +539,7 @@ expectFailure('a remote srcset candidate', (repo) => {
   const html = fs.readFileSync(file, 'utf8');
   fs.writeFileSync(file, html.replace('<body>',
     '<body>\n  <img src="icons/icon32.png" srcset="https://cdn.example.com/i.png 2x" alt="">'), 'utf8');
-}, /<srcset> https:\/\/cdn\.example\.com\/i\.png/);
+}, /<img srcset> https:\/\/cdn\.example\.com\/i\.png/);
 
 expectFailure('a remote <base href>', (repo) => {
   const file = path.join(repo, 'src', 'popup.html');
@@ -602,6 +602,103 @@ expectFailure('a base manifest declaring its own background', (repo) => {
   assert.equal(result.ok, true, 'a data-src attribute is not a real asset reference');
 }
 
+// ------------------------------- a `>` inside an attribute does not blind the scan
+// `[^>]*?` cannot cross a `>`, yet `>` is legal inside a quoted attribute value.
+// One `>` earlier in the tag — `<script data-info="1 > 0" src="//host/x.js">`, or a
+// genuine media query like `<link media="(width > 600px)">` — hid the whole tag from
+// the remote-subresource check, so a package whose script the CSP blocks built
+// cleanly. The scanner now parses tags instead of regex-matching them.
+expectFailure('a remote script behind an attribute containing >', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<body>',
+    '<body>\n  <script data-info="1 > 0" src="//cdn.example.com/x.js"></script>'), 'utf8');
+}, /<script> \/\/cdn\.example\.com\/x\.js/);
+
+expectFailure('a remote stylesheet behind a media query containing >', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('</head>',
+    '  <link media="(width > 600px)" rel="stylesheet" href="//cdn.example.com/x.css">\n</head>'), 'utf8');
+}, /<link> \/\/cdn\.example\.com\/x\.css/);
+
+// `<object data>` fetches a subresource too, and is dead under `object-src 'none'`.
+expectFailure('a remote object data attribute', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<body>',
+    '<body>\n  <object data="//cdn.example.com/x.svg"></object>'), 'utf8');
+}, /<object> \/\/cdn\.example\.com\/x\.svg/);
+
+// A CSS `@import "…"` carries no `url()`, so the url() scan never saw it.
+expectFailure('a remote css @import in string form', (repo) => {
+  const file = path.join(repo, 'src', 'theme.css');
+  fs.appendFileSync(file, '\n@import "//cdn.example.com/theme.css";\n', 'utf8');
+}, /@import in css \/\/cdn\.example\.com\/theme\.css/);
+
+// ------------------------------------------ srcset separates on a bare comma
+// HTML's candidate parser treats a comma as a separator with no whitespace
+// required, so `1x,b.png` is two candidates and the browser fetches both.
+expectFailure('a srcset candidate after a comma with no space', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<body>',
+    '<body>\n  <img src="icons/icon16.png" srcset="icons/icon16.png 1x,icons/nope2x.png 2x" alt="">'), 'utf8');
+}, /icons\/nope2x\.png \(srcset\)/);
+
+// -------------------------------------- JS tokenizing: templates and regexes
+// A template literal's `${…}` holes are code, and a nested template must not end
+// the outer one. Treating the first nested backtick as the terminator re-scanned
+// the remainder as code, so a closing `</td>` looked like a regex and swallowed the
+// outer backtick — every later `export` vanished and the build named the importer.
+{
+  const nested = makeRepo();
+  fs.writeFileSync(path.join(nested, 'src', 'lib', 'row.js'),
+    'export const row = (items) => `<td>${items.map((it) => `<b>${it}</b>`).join(\'\')}</td>`;\n'
+    + 'export const after = 1;\n', 'utf8');
+  const file = path.join(nested, 'src', 'popup.js');
+  fs.writeFileSync(file, "import { after } from './lib/row.js';\nvoid after;\n" + fs.readFileSync(file, 'utf8'), 'utf8');
+  const result = runBuild(nested);
+  assert.equal(result.ok, true,
+    `a nested template literal does not desync the tokenizer (output: ${result.output.trim().split('\n').slice(0, 5).join(' | ')})`);
+}
+// A `t('key')` inside a `${…}` hole is a live call, not template text.
+expectFailure('a t() call inside a template interpolation', (repo) => {
+  const file = path.join(repo, 'src', 'options.js');
+  fs.appendFileSync(file, '\nvoid `${t(\'definitelyMissingKey\')}`;\n', 'utf8');
+}, /Missing locale keys[\s\S]*definitelyMissingKey/);
+// `if (x) /re/` — the `/` after a statement-head `)` starts a regex, not a
+// division; reading it as division let the quote inside the regex open a string.
+{
+  const regexAfterParen = makeRepo();
+  const file = path.join(regexAfterParen, 'src', 'lib', 'ext.js');
+  const source = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file,
+    "export function unquote(token) {\n  if (token) /^['\"]/.test(token) && (token = token.slice(1, -1));\n  return token;\n}\n"
+    + source, 'utf8');
+  const result = runBuild(regexAfterParen);
+  assert.equal(result.ok, true,
+    `a regex after an if-head paren does not open a string (output: ${result.output.trim().split('\n').slice(0, 5).join(' | ')})`);
+}
+// An apostrophe inside a comment must not shift the specifier pairing and silently
+// disable the export check for the whole statement.
+expectFailure('an apostrophe in a comment inside an import statement', (repo) => {
+  const file = path.join(repo, 'src', 'popup.js');
+  fs.writeFileSync(file,
+    "import {\n  noSuchExport, // it's not exported\n} from './lib/rpc.js';\n" + fs.readFileSync(file, 'utf8'), 'utf8');
+}, /no export named 'noSuchExport'/);
+// A destructured `export const { a, b } = …` declares `a` and `b`.
+{
+  const destructured = makeRepo();
+  fs.writeFileSync(path.join(destructured, 'src', 'lib', 'pair.js'),
+    'export const { alpha, beta } = { alpha: 1, beta: 2 };\n', 'utf8');
+  const file = path.join(destructured, 'src', 'popup.js');
+  fs.writeFileSync(file, "import { alpha } from './lib/pair.js';\nvoid alpha;\n" + fs.readFileSync(file, 'utf8'), 'utf8');
+  const result = runBuild(destructured);
+  assert.equal(result.ok, true,
+    `a destructured export is recognised (output: ${result.output.trim().split('\n').slice(0, 5).join(' | ')})`);
+}
+
 // ---------------------------------------------------- stray files are skipped
 // A stray note in src/ must not ship, and must not fail the build: the copy step
 // warns instead, which is the difference between noise and a broken release.
@@ -630,7 +727,7 @@ expectFailure('a protocol-relative srcset candidate', (repo) => {
   const html = fs.readFileSync(file, 'utf8');
   fs.writeFileSync(file, html.replace('<body>',
     '<body>\n  <img src="icons/icon32.png" srcset="//cdn.example.com/i.png 2x" alt="">'), 'utf8');
-}, /<srcset> \/\/cdn\.example\.com\/i\.png/);
+}, /<img srcset> \/\/cdn\.example\.com\/i\.png/);
 
 expectFailure('a protocol-relative url() in a stylesheet', (repo) => {
   const file = path.join(repo, 'src', 'theme.css');
@@ -699,4 +796,4 @@ expectFailure('a real t() call with a missing key next to a quoted one', (repo) 
     + "void DOC;\nvoid t('definitelyMissingKey');\n", 'utf8');
 }, /Missing locale keys[\s\S]*definitelyMissingKey/);
 
-console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, root-absolute HTML references both accepted and rejected, renamed/missing export bindings and missing default exports, corrupt and mis-sized PNG icons, manifest references escaping the package, MV3-rejected CSP sources, remote script references, non-MV3 manifests, cross-locale placeholder parity, protocol-relative remote references in src, srcset and CSS url(), srcset candidate splitting that keeps a data: URI whole, regex literals containing quote characters, and that the remote-subresource, CSP and export checks do not reject navigation links, data: images, inline styles, commented-out imports, quoted import/t() examples, or default/multi-declarator exports)');
+console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, root-absolute HTML references both accepted and rejected, renamed/missing export bindings and missing default exports, corrupt and mis-sized PNG icons, manifest references escaping the package, MV3-rejected CSP sources, remote script references, non-MV3 manifests, cross-locale placeholder parity, protocol-relative remote references in src, srcset and CSS url(), a `>` inside a quoted attribute or a media query not hiding a remote subresource, `<object data>` and CSS `@import` string form, srcset candidate splitting that keeps a data: URI whole and separates on a bare comma, nested template literals with `${}` holes, a t() call inside an interpolation, regex literals containing quote characters, a regex after a statement-head paren, an apostrophe inside an import comment not disabling the binding check, and destructured export names, and that the remote-subresource, CSP and export checks do not reject navigation links, data: images, inline styles, commented-out imports, quoted import/t() examples, or default/multi-declarator exports)');

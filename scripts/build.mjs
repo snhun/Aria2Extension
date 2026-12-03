@@ -242,17 +242,87 @@ function collectFiles(dir, extension, out = []) {
   return out;
 }
 
-// The lookbehind keeps `data-src=`/`data-href=` (lazy-loading and router
-// attributes) out: without it the regex matched the *tail* of any attribute name
-// ending in src/href and failed the build over a path that is never fetched by
-// the page itself. The third alternative accepts the unquoted form, which is
-// legal HTML and was previously invisible to this check.
-const LOCAL_REF_RE = /(?<![\w-])(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
 // `<!-- ... -->` comments are not markup. Scanning them made a commented-out
 // reference fail the build, so the only fix was to delete a working comment.
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
 function stripHtmlComments(html) {
   return html.replace(HTML_COMMENT_RE, '');
+}
+
+/**
+ * Every start tag in an HTML document, with its attributes parsed.
+ *
+ * The previous implementation scanned attributes with regular expressions, and
+ * that approach cannot be made correct: `[^>]*?` cannot cross a `>`, yet `>` is
+ * legal inside a quoted attribute value. One `>` earlier in the same tag —
+ * `<script data-info="1 > 0" src="//evil.example/x.js">`, or a genuine media
+ * query like `<link media="(width > 600px)" href="//cdn/x.css">` — made the whole
+ * tag invisible to the remote-subresource check, so a package whose script the
+ * CSP blocks built cleanly. Four extra characters re-opened exactly the hole the
+ * `//` fix had just closed.
+ *
+ * This is a real (if small) tag tokenizer: it walks the markup, honours quoted
+ * attribute values, and returns `{ name, attrs }` per start tag. Callers decide
+ * which attributes matter instead of relying on one regex covering every tag.
+ */
+function parseStartTags(html) {
+  const tags = [];
+  const n = html.length;
+  let i = 0;
+  while (i < n) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) break;
+    i = lt;
+    // Comments, doctypes, CDATA and closing tags are not start tags.
+    if (html.startsWith('<!--', i)) {
+      const end = html.indexOf('-->', i + 4);
+      i = end === -1 ? n : end + 3;
+      continue;
+    }
+    if (html[i + 1] === '!' || html[i + 1] === '/' || html[i + 1] === '?') {
+      const end = html.indexOf('>', i);
+      i = end === -1 ? n : end + 1;
+      continue;
+    }
+    const nameMatch = /^<([a-zA-Z][^\s/>]*)/.exec(html.slice(i, i + 64));
+    if (!nameMatch) { i++; continue; }
+    const name = nameMatch[1].toLowerCase();
+    let j = i + nameMatch[0].length;
+    const attrs = Object.create(null);
+    // Walk the attributes. A quoted value may contain `>`, `/` and newlines; the
+    // tag ends at the first `>` that is *outside* one.
+    while (j < n) {
+      while (j < n && /[\s/]/.test(html[j])) j++;
+      if (j >= n) break;
+      if (html[j] === '>') { j++; break; }
+      // Attribute name.
+      const attrName = /^[^\s=/>]+/.exec(html.slice(j, j + 256));
+      if (!attrName) { j++; continue; }
+      const attr = attrName[0].toLowerCase();
+      j += attrName[0].length;
+      while (j < n && /\s/.test(html[j])) j++;
+      let value = '';
+      if (html[j] === '=') {
+        j++;
+        while (j < n && /\s/.test(html[j])) j++;
+        const quote = html[j];
+        if (quote === '"' || quote === "'") {
+          const close = html.indexOf(quote, j + 1);
+          value = html.slice(j + 1, close === -1 ? n : close);
+          j = close === -1 ? n : close + 1;
+        } else {
+          const bare = /^[^\s>]*/.exec(html.slice(j, j + 2048));
+          value = bare[0];
+          j += bare[0].length;
+        }
+      }
+      // The first occurrence wins, matching how a browser resolves a duplicate.
+      if (!(attr in attrs)) attrs[attr] = value;
+    }
+    tags.push({ name, attrs });
+    i = j;
+  }
+  return tags;
 }
 const ABSOLUTE_REF_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i;
 // A *network* URL in an extension page is not "absolute, therefore fine": MV3
@@ -268,15 +338,41 @@ const ABSOLUTE_REF_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i;
 // deleted character (`https:` -> `//`) was enough to turn a working package into
 // a dead one, so the `//` form is rejected exactly like the scheme form.
 const REMOTE_REF_RE = /^(?:(?:https?|wss?|ftp):|\/\/)/i;
-// Only these tag/attribute pairs load a *subresource*, which is what the MV3 CSP
-// governs. `<a href>` is a navigation (there is no `navigate-to` directive) and a
-// `data:` image is perfectly legal, so neither may fail the build.
-const SUBRESOURCE_REF_RE = /<(script|img|iframe|link|source|video|audio|track|embed|object)\b[^>]*?(?<![\w-])(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
-// `srcset`/`imagesrcset` take a comma-separated candidate list, each a URL plus an
-// optional descriptor. A remote candidate is blocked by the CSP exactly like a
-// plain `src`, but the attribute name does not match `src`, so it needs its own
-// scan.
-const SRCSET_ATTR_RE = /(?<![\w-])(?:srcset|imagesrcset)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+// Which attributes of which element load a *subresource*, i.e. are governed by
+// the MV3 CSP. `<a href>` is a navigation (there is no `navigate-to` directive) and
+// a `data:` image is legal, so neither may fail the build.
+//
+// The map is keyed by element so an attribute is only enforced where it really
+// fetches: `href` on `<a>` is navigation, `href` on `<link>` is a stylesheet.
+// Elements whose subresource attributes the old regex tag list omitted
+// (`<object data>`, `<video poster>`, `<input type=image src>`) are included —
+// `<object>` in particular is dead under `object-src 'none'`, and the build is the
+// only place that can say so.
+const SUBRESOURCE_ATTRS = Object.freeze({
+  script: ['src'],
+  img: ['src', 'srcset'],
+  iframe: ['src'],
+  frame: ['src'],
+  link: ['href'],
+  source: ['src', 'srcset'],
+  video: ['src', 'poster'],
+  audio: ['src'],
+  track: ['src'],
+  embed: ['src'],
+  object: ['data'],
+  input: ['src'],
+  image: ['href', 'xlink:href'],
+  use: ['href', 'xlink:href']
+});
+// `srcset`-bearing attributes, wherever they appear.
+const SRCSET_ATTRS = new Set(['srcset', 'imagesrcset']);
+// Every attribute that may name a package file. Used for the existence check,
+// which (unlike the CSP check) applies to navigations too: a broken `<a href>`
+// inside the popup is just as dead as a broken `<img src>`.
+const LOCAL_REF_ATTRS = new Set([
+  'src', 'href', 'poster', 'data', 'xlink:href', 'action', 'formaction',
+  'manifest', 'background', 'content'
+]);
 
 /**
  * Split a `srcset` value into its candidate URLs, per the HTML candidate parser.
@@ -294,23 +390,32 @@ const SRCSET_ATTR_RE = /(?<![\w-])(?:srcset|imagesrcset)\s*=\s*(?:"([^"]*)"|'([^
  */
 function parseSrcsetCandidates(value) {
   const urls = [];
-  let expectUrl = true;
-  for (const token of value.split(/\s+/)) {
-    if (!token) continue;
-    if (expectUrl) {
-      let url = token;
-      let terminated = false;
-      while (url.endsWith(',')) {
-        url = url.slice(0, -1);
-        terminated = true;
-      }
-      if (url) urls.push(url);
-      // A URL that carried its own separator comma has no descriptor, so the next
-      // token starts the next candidate.
-      expectUrl = terminated;
-    } else if (token.endsWith(',')) {
-      expectUrl = true;
+  // Walk the value instead of splitting on whitespace: a candidate separator comma
+  // needs no surrounding whitespace (`a.png 1x,b.png 2x` is two candidates, and
+  // browsers fetch both), so `1x,b.png` arrived as a single token and `b.png` was
+  // never checked — including the remote form, which bypassed the `//` rule.
+  let i = 0;
+  const n = value.length;
+  while (i < n) {
+    // Skip separators and leading whitespace.
+    while (i < n && /[\s,]/.test(value[i])) i++;
+    if (i >= n) break;
+    const start = i;
+    // A `data:` URI carries commas of its own (`data:image/png;base64,AAAA`), and
+    // the HTML candidate parser does not treat those as separators: it reads to the
+    // next whitespace. Splitting them off produced a bogus second candidate
+    // (`iVBORw0KGgo=`) that was then reported as a missing file.
+    if (/^data:/i.test(value.slice(i, i + 5))) {
+      while (i < n && !/\s/.test(value[i])) i++;
+      urls.push(value.slice(start, i));
+    } else {
+      // Otherwise the URL runs to the next whitespace or comma.
+      while (i < n && !/[\s,]/.test(value[i])) i++;
+      if (i > start) urls.push(value.slice(start, i));
     }
+    // Skip the descriptor, up to the comma that ends this candidate.
+    while (i < n && value[i] !== ',') i++;
+    if (i < n) i++; // consume the comma
   }
   return urls;
 }
@@ -318,6 +423,10 @@ function parseSrcsetCandidates(value) {
 // attribute) is a subresource too. Relative targets must exist; remote ones are
 // dead under the shipped CSP.
 const CSS_URL_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s'"]+))\s*\)/gi;
+// `@import "x.css"` (the string form, no `url()`) loads a stylesheet exactly like
+// `@import url("x.css")`, and it was never scanned: a remote import shipped, and a
+// missing local one shipped as a silently unstyled page.
+const CSS_IMPORT_RE = /@import\s+(?:url\(\s*)?(?:"([^"]*)"|'([^']*)')/gi;
 const STYLE_BLOCK_RE = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
 const STYLE_ATTR_RE = /(?<![\w-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
 // `<base href>` retargets *every* relative reference on the page, so a remote base
@@ -366,36 +475,55 @@ function validateHtmlAssets(outDir) {
     // Comments are not markup: scanning them failed the build over a reference
     // the browser never requests.
     const html = stripHtmlComments(fs.readFileSync(page, 'utf8'));
-    for (const match of html.matchAll(LOCAL_REF_RE)) {
-      checkRef(page, (match[1] ?? match[2] ?? match[3] ?? '').trim());
-    }
-    // A remote *subresource* is silently blocked by the MV3 CSP and leaves the page
-    // broken with nothing in the console a reviewer would notice. Check only the
-    // tag/attribute pairs that load one: a plain `<a href>` is a navigation and is
-    // allowed, and `data:`/`blob:` sources are legal.
-    for (const match of html.matchAll(SUBRESOURCE_REF_RE)) {
-      checkRemote(page, (match[2] ?? match[3] ?? match[4] ?? '').trim(), `<${match[1].toLowerCase()}>`);
-    }
-    // Every srcset candidate, not just the first.
-    for (const match of html.matchAll(SRCSET_ATTR_RE)) {
-      for (const ref of parseSrcsetCandidates(match[1] ?? match[2] ?? '')) {
-        checkRemote(page, ref, '<srcset>');
-        checkRef(page, ref, ' (srcset)');
+    const tags = parseStartTags(html);
+    for (const { name, attrs } of tags) {
+      // 1. Existence: every package-relative reference must resolve, whichever
+      //    element carries it (a broken `<a href>` is as dead as a broken `src`).
+      for (const [attr, raw] of Object.entries(attrs)) {
+        if (!LOCAL_REF_ATTRS.has(attr)) continue;
+        const value = String(raw ?? '').trim();
+        if (!value) continue;
+        // `content` is only a URL for `<meta http-equiv="refresh">`; on any other
+        // element it is prose (a description, a viewport) and must not be resolved.
+        if (attr === 'content' && name !== 'meta') continue;
+        if (attr === 'content' && !/refresh/i.test(String(attrs['http-equiv'] ?? ''))) continue;
+        checkRef(page, value);
       }
-    }
-    // A remote <base href> silently repoints every relative reference.
-    for (const match of html.matchAll(BASE_HREF_RE)) {
-      const ref = (match[1] ?? match[2] ?? match[3] ?? '').trim();
-      if (ref && REMOTE_REF_RE.test(ref)) {
-        problems.push(`${path.relative(outDir, page)} -> <base> ${ref} (remote base href would repoint every relative reference)`);
+      // 2. CSP: only the attributes that actually fetch a subresource.
+      for (const attr of SUBRESOURCE_ATTRS[name] ?? []) {
+        const value = String(attrs[attr] ?? '').trim();
+        if (!value) continue;
+        if (SRCSET_ATTRS.has(attr)) {
+          for (const ref of parseSrcsetCandidates(value)) {
+            checkRemote(page, ref, `<${name} ${attr}>`);
+            checkRef(page, ref, ` (${attr})`);
+          }
+        } else {
+          checkRemote(page, value, `<${name}>`);
+        }
       }
+      // 3. Any `srcset` on any element, even one not in the map above.
+      for (const attr of SRCSET_ATTRS) {
+        if (!(attr in attrs)) continue;
+        if ((SUBRESOURCE_ATTRS[name] ?? []).includes(attr)) continue;
+        for (const ref of parseSrcsetCandidates(String(attrs[attr]))) {
+          checkRemote(page, ref, `<${name} ${attr}>`);
+          checkRef(page, ref, ` (${attr})`);
+        }
+      }
+      // 4. A remote <base href> silently repoints every relative reference.
+      if (name === 'base') {
+        const ref = String(attrs.href ?? '').trim();
+        if (ref && REMOTE_REF_RE.test(ref)) {
+          problems.push(`${path.relative(outDir, page)} -> <base> ${ref} (remote base href would repoint every relative reference)`);
+        }
+      }
+      // 5. CSS in a style="" attribute.
+      if ('style' in attrs) checkCssUrls(page, attrs.style, 'style attribute');
     }
-    // CSS references: inline <style> blocks and style="" attributes.
+    // 6. CSS in an inline <style> block (parsed separately: it is text, not tags).
     for (const match of html.matchAll(STYLE_BLOCK_RE)) {
       checkCssUrls(page, match[1], 'style block');
-    }
-    for (const match of html.matchAll(STYLE_ATTR_RE)) {
-      checkCssUrls(page, match[1] ?? match[2] ?? '', 'style attribute');
     }
   }
   // Packaged stylesheets carry `url(...)` too, and a missing font or a remote
@@ -416,6 +544,15 @@ function validateHtmlAssets(outDir) {
       if (!ref || ref.startsWith('#')) continue;
       checkRemote(owner, ref, `url() in ${label}`);
       checkRef(owner, ref, ` (${label})`);
+    }
+    // `@import "…"` — the string form carries no `url()`, so the loop above never
+    // saw it. `url(...)`-wrapped imports are already covered there and are skipped
+    // here by requiring the quote to follow the at-rule directly.
+    for (const match of css.matchAll(CSS_IMPORT_RE)) {
+      const ref = (match[1] ?? match[2] ?? '').trim();
+      if (!ref || ref.startsWith('#')) continue;
+      checkRemote(owner, ref, `@import in ${label}`);
+      checkRef(owner, ref, ` (@import, ${label})`);
     }
   }
 }
@@ -473,17 +610,69 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'throw', 'case', 'do', 'else', 'yield', 'await'
 ]);
 
-/** Index just past the string/template literal that starts at `start`. */
+/**
+ * Index just past the string/template literal that starts at `start`.
+ *
+ * A template literal is NOT a plain quoted string: its `${ … }` holes contain
+ * real code (including nested templates, strings and regexes), and only the
+ * literal segments are text. Treating the whole thing as one quoted run ended the
+ * template at the *first* nested backtick, so the rest was re-scanned as code — a
+ * closing `</td>` then looked like a regex, swallowed the outer backtick, and the
+ * module's later `export`s vanished. The result was a build that failed naming a
+ * perfectly valid file.
+ *
+ * Returns `{ end, holes }`, where `holes` are the `[start, end)` spans of the
+ * `${…}` expressions so the caller can scan them as code (a `t('key')` inside one
+ * is a real call, not text).
+ */
 function skipStringLiteral(source, start) {
   const quote = source[start];
-  let i = start + 1;
   const n = source.length;
+  let i = start + 1;
+  if (quote !== '`') {
+    while (i < n) {
+      if (source[i] === '\\') { i += 2; continue; }
+      if (source[i] === quote) return { end: i + 1, holes: [] };
+      i++;
+    }
+    return { end: n, holes: [] };
+  }
+  // Template literal: walk segments, tracking `${ … }` with brace depth so a
+  // `}` inside a nested object or template does not close the hole early.
+  const holes = [];
   while (i < n) {
-    if (source[i] === '\\') { i += 2; continue; }
-    if (source[i] === quote) return i + 1;
+    const c = source[i];
+    if (c === '\\') { i += 2; continue; }
+    if (c === '`') return { end: i + 1, holes };
+    if (c === '$' && source[i + 1] === '{') {
+      const holeStart = i + 2;
+      let depth = 1;
+      let j = holeStart;
+      while (j < n) {
+        const d = source[j];
+        if (d === '\\') { j += 2; continue; }
+        // A nested string/template/regex inside the hole is opaque to the brace
+        // count; skip it whole.
+        if (d === '"' || d === "'" || d === '`') {
+          j = skipStringLiteral(source, j).end;
+          continue;
+        }
+        if (d === '{') { depth++; j++; continue; }
+        if (d === '}') {
+          depth--;
+          if (depth === 0) break;
+          j++;
+          continue;
+        }
+        j++;
+      }
+      holes.push([holeStart, j]);
+      i = j + 1;
+      continue;
+    }
     i++;
   }
-  return n;
+  return { end: n, holes };
 }
 
 /** Index just past the regex literal that starts at `start`. */
@@ -532,6 +721,11 @@ function scanModuleSource(source) {
   // The last significant code character, used to decide `/` vs regex.
   let lastSignificant = '';
   let lastWord = '';
+  // Stack of open parens: true when the paren belongs to an `if (`/`while (`/`for (`
+  // /`with (` header, i.e. the `)` that closes it ends a statement head and a
+  // following `/` starts a regex rather than dividing.
+  const parenStack = [];
+  let prevParenIsStatementHead = false;
   const pushCode = (end) => {
     if (end > codeStart) parts.push({ kind: 'code', start: codeStart, end });
   };
@@ -559,14 +753,39 @@ function scanModuleSource(source) {
     if (c === '"' || c === "'" || c === '`') {
       pushCode(i);
       const start = i;
-      i = skipStringLiteral(source, i);
-      parts.push({ kind: 'literal', start, end: i });
-      codeStart = i;
+      const { end, holes } = skipStringLiteral(source, i);
+      if (!holes.length) {
+        parts.push({ kind: 'literal', start, end });
+        codeStart = end;
+      } else {
+        // A template with `${…}`: the literal segments are text, but the holes are
+        // real code — a `t('key')` inside one is a live call that must still be
+        // validated, and a `/` inside one must still be classified.
+        let cursor = start;
+        for (const [holeStart, holeEnd] of holes) {
+          parts.push({ kind: 'literal', start: cursor, end: holeStart });
+          // The `{` that opened the hole is code, and so is its `}`.
+          parts.push({ kind: 'code', start: holeStart, end: holeEnd });
+          cursor = holeEnd;
+        }
+        parts.push({ kind: 'literal', start: cursor, end });
+        codeStart = end;
+        // A hole ends in an expression, so a following `/` divides — but the code
+        // inside it was not walked here. Resetting to "value seen" is the safe
+        // reading for the character that closes the template.
+        lastSignificant = '"';
+        lastWord = '';
+        prevParenIsStatementHead = false;
+        i = end;
+        continue;
+      }
+      i = end;
       lastSignificant = '"';
       lastWord = '';
+      prevParenIsStatementHead = false;
       continue;
     }
-    if (c === '/' && regexMayStart(lastSignificant, lastWord)) {
+    if (c === '/' && regexMayStart(lastSignificant, lastWord, prevParenIsStatementHead)) {
       pushCode(i);
       const start = i;
       i = skipRegexLiteral(source, i);
@@ -574,6 +793,7 @@ function scanModuleSource(source) {
       codeStart = i;
       lastSignificant = '"';
       lastWord = '';
+      prevParenIsStatementHead = false;
       continue;
     }
     if (/[\w$]/.test(c)) {
@@ -581,11 +801,35 @@ function scanModuleSource(source) {
       while (i < n && /[\w$]/.test(source[i])) i++;
       lastWord = source.slice(start, i);
       lastSignificant = lastWord;
+      prevParenIsStatementHead = false;
+      continue;
+    }
+    if (c === '(') {
+      // The keyword immediately before the `(` decides what kind of paren this is.
+      parenStack.push(STATEMENT_HEAD_KEYWORDS.has(lastWord));
+      prevParenIsStatementHead = false;
+      lastSignificant = '(';
+      lastWord = '';
+      i++;
+      continue;
+    }
+    if (c === ')') {
+      prevParenIsStatementHead = parenStack.length ? parenStack.pop() : false;
+      lastSignificant = ')';
+      lastWord = '';
+      i++;
       continue;
     }
     if (!/\s/.test(c)) {
+      // A `)` only ends a *value* when it closes a call or a grouping expression.
+      // It ends a *statement head* when it closes an `if (…)` / `while (…)` /
+      // `for (…)` / `with (…)` header — and there a `/` starts a regex, not a
+      // division: `if (x) /['"]/.test(y)`. Reading that `/` as division left the
+      // quote inside the regex to open a "string" that ran to the next apostrophe,
+      // which reclassified the rest of the module (spurious "no export named").
       lastSignificant = c;
       lastWord = '';
+      if (c !== ')') prevParenIsStatementHead = false;
     }
     i++;
   }
@@ -593,13 +837,22 @@ function scanModuleSource(source) {
   return parts;
 }
 
-/** True when a `/` at this point starts a regex literal rather than dividing. */
-function regexMayStart(lastSignificant, lastWord) {
+// Keywords whose `( … )` header is followed by a *statement*, not an operand, so
+// a `/` after the closing paren starts a regex literal.
+const STATEMENT_HEAD_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
+/**
+ * True when a `/` at this point starts a regex literal rather than dividing.
+ *
+ * `prevParenIsStatementHead` is supplied by the caller, which tracks whether the
+ * most recent `)` closed one of the statement-head keywords above.
+ */
+function regexMayStart(lastSignificant, lastWord, prevParenIsStatementHead = false) {
   if (!lastSignificant) return true;
   if (/[\w$]/.test(lastSignificant)) return REGEX_PRECEDING_KEYWORDS.has(lastWord);
-  // A closing bracket ends a value, so `/` divides. An opening one starts an
-  // expression, so `/` is a regex.
-  return lastSignificant !== ')' && lastSignificant !== ']';
+  if (lastSignificant === ')') return prevParenIsStatementHead;
+  // `]` ends a value, so `/` divides. An opening bracket starts an expression.
+  return lastSignificant !== ']';
 }
 
 /** Concatenate the parts of the given kinds, in source order. */
@@ -705,6 +958,23 @@ function collectExportNames(source) {
   for (const match of code.matchAll(EXPORT_NAMES_RE)) names.add(match[1]);
   // `export const A = 1, B = 2;` — collect every top-level declarator name.
   for (const match of code.matchAll(EXPORT_DECL_RE)) {
+    // A destructuring declarator (`export const { a, b } = obj;`) declares the
+    // names *inside* the braces, which the plain `name =` form below cannot see —
+    // so importing `a` from such a module failed with "no export named 'a'".
+    const destructured = /^\s*[\[{]([\s\S]*?)[\]}]\s*=/.exec(match[1]);
+    if (destructured) {
+      for (const entry of destructured[1].split(',')) {
+        const part = entry.trim();
+        if (!part) continue;
+        // `a: b` renames; `...rest` collects. The exported binding is the local
+        // name, i.e. the one after `:` when present, or the bare identifier.
+        const renamed = /^[\w$]+\s*:\s*([\w$]+)/.exec(part);
+        const plain = /^([\w$]+)/.exec(part);
+        const local = renamed ? renamed[1] : (plain ? plain[1] : '');
+        if (local && !part.startsWith('...')) names.add(local);
+      }
+      continue;
+    }
     for (const part of match[1].split(',')) {
       const id = /^\s*([\w$]+)\s*(?:=|$)/.exec(part);
       if (id) names.add(id[1]);
@@ -736,11 +1006,27 @@ function collectImportBindings(rawSource, specifier) {
   const source = maskCommentsAndStrings(rawSource);
   const names = new Set();
   let hasDefault = false;
+  /**
+   * The module specifier of a matched statement, read from the raw source.
+   *
+   * The statement ends with the specifier's closing quote, so the specifier is
+   * found by scanning *backwards* from the last character for the matching quote.
+   * Pairing quotes forwards (`/['"]([^'"]*)['"]/g` and taking the last pair) broke
+   * on the first apostrophe inside the statement — an ordinary comment like
+   * `// it's not exported` shifted every pairing, so the "last quoted run" was
+   * prose, `realSpecifier()` no longer matched, and the whole statement silently
+   * stopped being validated in either direction.
+   */
   const realSpecifier = (match) => {
     const original = rawSource.slice(match.index, match.index + match[0].length);
-    // The last quoted run in the statement is the module specifier.
-    const quoted = [...original.matchAll(/['"]([^'"]*)['"]/g)];
-    return quoted.length ? quoted[quoted.length - 1][1] : '';
+    const last = original[original.length - 1];
+    if (last !== '"' && last !== "'") return '';
+    // Walk back to the opening quote of the specifier.
+    for (let k = original.length - 2; k >= 0; k--) {
+      if (original[k] === '\\') { k--; continue; }
+      if (original[k] === last) return original.slice(k + 1, original.length - 1);
+    }
+    return '';
   };
   for (const match of source.matchAll(IMPORT_BINDINGS_RE)) {
     if (realSpecifier(match) !== specifier) continue;

@@ -357,17 +357,22 @@ assert.deepEqual(validateProxy('http://h%41st.com:1'), { ok: true, value: 'http:
   'a percent-encoded proxy host is decoded before aria2 sees it');
 assert.deepEqual(validateProxy('http://user:pw@例え.com:8080'), { ok: true, value: 'http://user:pw@xn--r8jz45g.com:8080' },
   'userinfo survives the rebuild while the host is normalised');
-// aria2 does no percent-decoding of the proxy value, so the userinfo must come
-// back exactly as typed. `parsed.username` is the *encoded* form; rebuilding from
-// it turned `p@ss` into `p%40ss` — a different credential, and every proxied
-// download answered 407. The raw text is also unambiguous to aria2, which splits
-// userinfo on the last `@`.
-assert.deepEqual(validateProxy('http://user:p@ss@proxy.example:3128'),
-  { ok: true, value: 'http://user:p@ss@proxy.example:3128' },
-  'an @ inside the proxy password is not re-encoded into a different credential');
-assert.deepEqual(validateProxy('http://u:p:q@proxy.example:3128'),
-  { ok: true, value: 'http://u:p:q@proxy.example:3128' },
-  'a colon inside the proxy password is not re-encoded either');
+// The userinfo stays percent-ENCODED. aria2 decodes it itself (`uri::parse` runs
+// `util::percentDecode` over username and password, and `uri::construct`
+// re-encodes on store), so `p%40ss` reaches the proxy as `p@ss`. Writing the
+// decoded bytes back would be worse, not better: the URI grammar ends the
+// userinfo at the first `/ ? # [`, so a password containing one of those — only
+// expressible as `%2F` etc. — would produce "unrecognized proxy format" and fail
+// every download that carries the proxy.
+assert.deepEqual(validateProxy('http://user:p%40ss@proxy.example:3128'),
+  { ok: true, value: 'http://user:p%40ss@proxy.example:3128' },
+  'a percent-encoded @ in the proxy password stays encoded for aria2 to decode');
+assert.deepEqual(validateProxy('http://user:p%2Fss@proxy.example:3128'),
+  { ok: true, value: 'http://user:p%2Fss@proxy.example:3128' },
+  'an encoded / is never written out raw (that would end the userinfo early)');
+assert.deepEqual(validateProxy('http://user:p%23ss@proxy.example:3128'),
+  { ok: true, value: 'http://user:p%23ss@proxy.example:3128' },
+  'an encoded # is never written out raw (the authority would be truncated)');
 // `URL` drops a scheme's default port when it serialises, so `https://host:443`
 // came back portless and aria2 then used its own default instead of 443 — while
 // the same endpoint typed without a scheme kept its port.
@@ -655,4 +660,4 @@ globalThis.chrome.permissions = undefined;
 assert.equal(await browserBound.hasCookiePermission(), false, 'hasCookiePermission() returns false when the API does not exist');
 delete globalThis.chrome;
 
-console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected, password characters and explicit default ports preserved verbatim, IPv6 brackets kept), poll-interval and min-size clamping at every documented boundary (with negatives and non-numeric values rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, browser-storage/permission wrappers and the i18n key fallback)');
+console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected, percent-encoded passwords preserved for aria2 to decode, explicit default ports kept, IPv6 brackets kept), poll-interval and min-size clamping at every documented boundary (with negatives and non-numeric values rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, browser-storage/permission wrappers and the i18n key fallback)');

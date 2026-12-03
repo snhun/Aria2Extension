@@ -122,11 +122,11 @@ async function fire(id, over = {}) {
  * 3.5s deadline fires. Waiting less than that observed a half-finished
  * interception and asserted against it.
  */
-async function fireSlow(id, over = {}) {
+async function fireSlow(id, over = {}, ms = 4200) {
   let suggests = 0;
   const listener = listeners.determining[0] ?? listeners.created[0];
   listener(item(id, over), () => { suggests++; });
-  await settle(4200);
+  await settle(ms);
   return suggests;
 }
 
@@ -185,6 +185,50 @@ const scenarios = {
       return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result: [] }) };
     };
     const suggests = await fireSlow(20);
+    return { suggests, calls, requests };
+  },
+  addUriUnaskable: async () => {
+    // addUri times out AND the reconciliation cannot be answered (the daemon is
+    // unresponsive). Nothing is known. Inventing a gid here would hand a phantom
+    // handle to forceRemove and report "Task added" for an operation that may
+    // never have happened, so the conservative path must win: keep the browser
+    // download and claim nothing.
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      return new Promise((_, reject) => {
+        i.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+    };
+    const suggests = await fireSlow(21, {}, 9000);
+    return { suggests, calls, requests };
+  },
+  staleTaskNotRemoved: async () => {
+    // The user already has the same URL queued. A timed-out add must NOT be
+    // "matched" to that pre-existing task: the extension would cancel the browser
+    // copy (nothing new was queued) and could force-remove the user's own task.
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      if (b.method === 'aria2.addUri') {
+        return new Promise((_, reject) => {
+          i.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+      }
+      if (b.method === 'aria2.tellStatus') {
+        // The requested gid was never created.
+        return { ok: false, status: 500, json: async () => { throw new SyntaxError('not found'); } };
+      }
+      // A pre-existing task for the SAME uri, sitting in the stopped list.
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          jsonrpc: '2.0', id: b.id,
+          result: [{ gid: 'OLDTASK000000000', files: [{ uris: [{ uri: 'https://example.com/f.bin' }] }] }]
+        })
+      };
+    };
+    const suggests = await fireSlow(22, {}, 9000);
     return { suggests, calls, requests };
   },
   storageFailure: async () => {
@@ -447,6 +491,26 @@ const methods = (requests) => requests.map((r) => r.body.method);
   assert.equal(r.suggests, 1,
     'a timeout that aria2 confirms did not land still hands the download back to the browser');
 }
+// When the reconciliation itself cannot be answered, nothing is known. The old
+// behaviour invented a gid, handed it to the caller as the add's result, and then
+// used it as a delete handle — while the notification claimed the task was added.
+{
+  const r = runScenario('addUriUnaskable', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.suggests, 1,
+    'an unanswerable reconciliation keeps the browser download instead of claiming success');
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.forceRemove'), false,
+    'no phantom gid is force-removed from aria2');
+}
+// A pre-existing task with the SAME uri must never be mistaken for the add that
+// timed out: matching it would cancel the browser copy (nothing new was queued)
+// and could then force-remove the user's own running download.
+{
+  const r = runScenario('staleTaskNotRemoved', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.suggests, 1,
+    'a stale task with the same uri is not treated as the lost add');
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.forceRemove'), false,
+    'the pre-existing task is not force-removed');
+}
 // Firefox has no `onDeterminingFilename`, so background.js falls back to
 // downloads.onCreated and pauses the download before dispatching. This is the
 // path where `pause()` is actually called at all.
@@ -673,4 +737,4 @@ const methods = (requests) => requests.map((r) => r.body.method);
     'the browser download is handed back rather than cancelled without an aria2 copy');
 }
 
-console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), and cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working)');
+console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, an unanswerable reconciliation and a stale same-URI task neither invent nor delete a gid, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), and cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working)');

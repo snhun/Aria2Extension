@@ -338,12 +338,17 @@ async function dispatchToAria2(url, { filename = '', referer = '', incognito = f
     // aria2, once in the browser) and leaves the user with two copies.
     let found = '';
     try {
-      found = await rpc.findAddedGid(wantedGid, cleanUrl);
+      found = await rpc.findAddedGid(wantedGid);
     } catch {
-      // Could not even ask. Treat the add as landed so the browser copy is not
-      // kept alongside a task that probably exists — the duplicate risk is the
-      // worse failure, and the user can see and delete an unwanted aria2 task.
-      found = wantedGid;
+      // Could not even ask: nothing at all is known. Do NOT invent a gid here.
+      // The value would be handed back as the add's result and then used as a
+      // *delete handle* by `fallBackToBrowser()` (`aria2.forceRemove`), and the
+      // "Task added" notification would claim success for an operation that may
+      // never have happened. Throwing takes the conservative path instead: the
+      // browser keeps its download (so the file is never lost) and nothing is
+      // removed from aria2. The cost is a possible duplicate the user can see and
+      // delete, which is strictly better than losing the download.
+      throw err;
     }
     if (!found) throw err;
     gid = found;
@@ -667,6 +672,15 @@ async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecke
     }
     const canceled = await ext.downloads.cancel(item.id).then(() => true, () => false);
     if (canceled) {
+      // Re-check after the await. The watchdog can fire *during* `cancel()`, and
+      // the release it performed would then be undone by the `erase()` below: the
+      // download starts (resumed by the watchdog) and immediately vanishes. The
+      // earlier check cannot see that, because it runs before the await.
+      if (isReleased?.()) {
+        // The record is already gone, so there is nothing to hand back; just make
+        // sure the aria2 copy is not left alongside it.
+        return false;
+      }
       await ext.downloads.erase({ id: item.id }).catch(() => {});
       return true;
     }
