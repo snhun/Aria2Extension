@@ -103,17 +103,26 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     if (!ext.permissions?.request) return;
     cookieCheck.disabled = true;
+    // The permission prompt keeps `permissions.request` pending for as long as it
+    // is on screen (seconds). Save/Reset bail out while the checkbox is disabled
+    // to avoid racing the grant, so without a message a click in that window did
+    // nothing at all: no write, no feedback, not even a disabled button.
+    saveBtn.disabled = true;
+    setMsg(t('optCookiePermPending'));
     try {
       const granted = await ext.permissions.request({ permissions: ['cookies'] });
       if (!granted) {
         cookieCheck.checked = false;
         setMsg(t('optCookiePermDenied'), true);
+      } else if (msgEl.textContent === t('optCookiePermPending')) {
+        setMsg('');
       }
     } catch {
       cookieCheck.checked = false;
       setMsg(t('optCookiePermDenied'), true);
     } finally {
       cookieCheck.disabled = false;
+      saveBtn.disabled = false;
     }
   });
 

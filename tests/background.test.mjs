@@ -114,6 +114,23 @@ async function fire(id, over = {}) {
   return suggests;
 }
 
+/**
+ * Fire a download and wait for the full RPC timeout to elapse.
+ *
+ * fire()'s 40ms is enough for a stubbed fetch that answers immediately, but a
+ * scenario that *holds* the request open is only decided when the client's own
+ * 3.5s deadline fires. Waiting less than that observed a half-finished
+ * interception and asserted against it.
+ */
+async function fireSlow(id, over = {}) {
+  let suggests = 0;
+  const listener = listeners.determining[0] ?? listeners.created[0];
+  listener(item(id, over), () => { suggests++; });
+  await settle(4200);
+  return suggests;
+}
+
+
 const scenarios = {
   basic: async () => ({ suggests: await fire(1), calls, requests }),
   firefoxBasic: async () => ({ suggests: await fire(1), calls, requests }),
@@ -128,6 +145,47 @@ const scenarios = {
     const a = await fire(9);
     const b = await fire(9);
     return { suggests: [a, b], calls, requests };
+  },
+  addUriTimeoutLanded: async () => {
+    // addUri times out, but aria2 actually created the task. The client sends a
+    // chosen gid, so the reconciliation can find it: the browser copy must then be
+    // cancelled (not kept), otherwise the file downloads twice.
+    const chosen = [];
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      if (b.method === 'aria2.addUri') {
+        chosen.push(b.params[1]?.gid ?? '');
+        return new Promise((_, reject) => {
+          i.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+      }
+      if (b.method === 'aria2.tellStatus') {
+        return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result: { gid: b.params[0], status: 'active' } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result: 'OK' }) };
+    };
+    const suggests = await fireSlow(19);
+    return { suggests, calls, requests, chosen };
+  },
+  addUriTimeoutLost: async () => {
+    // addUri times out and aria2 has no such task: the add genuinely failed, so
+    // the browser must keep the download.
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      if (b.method === 'aria2.addUri') {
+        return new Promise((_, reject) => {
+          i.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+      }
+      if (b.method === 'aria2.tellStatus') {
+        return { ok: false, status: 500, json: async () => { throw new SyntaxError('no'); } };
+      }
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result: [] }) };
+    };
+    const suggests = await fireSlow(20);
+    return { suggests, calls, requests };
   },
   storageFailure: async () => {
     // First read (module init) fails; the download-time read must retry instead
@@ -368,6 +426,27 @@ const methods = (requests) => requests.map((r) => r.body.method);
   const r = runScenario('addUriFails', { addUriThrows: true, storage: { interceptEnabled: true, minSizeMB: 10 } });
   assert.equal(r.suggests, 1, 'an aria2 error response hands the download back to the browser');
 }
+// A *timeout* on addUri is not a refusal: the request was already on the wire, so
+// aria2 may have created the task and only the reply was lost. Falling back to the
+// browser then downloads the file twice. The client supplies a gid it can look for
+// afterwards, which is what makes "did my add land?" answerable.
+{
+  const r = runScenario('addUriTimeoutLanded', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  const add = addUriOf(r.requests);
+  assert.match(String(add.body.params[1].gid), /^[0-9a-f]{16}$/,
+    'the add carries a client-chosen 16-hex gid so a lost reply can be reconciled');
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.tellStatus'), true,
+    'the lost reply is reconciled by asking aria2 about that gid');
+  assert.equal(r.suggests, 0,
+    'a download aria2 did receive is not also kept in the browser (that would be two copies)');
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.forceRemove'), false,
+    'the landed task is kept, not rolled back');
+}
+{
+  const r = runScenario('addUriTimeoutLost', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.suggests, 1,
+    'a timeout that aria2 confirms did not land still hands the download back to the browser');
+}
 // Firefox has no `onDeterminingFilename`, so background.js falls back to
 // downloads.onCreated and pauses the download before dispatching. This is the
 // path where `pause()` is actually called at all.
@@ -544,10 +623,24 @@ const methods = (requests) => requests.map((r) => r.body.method);
 
 {
   const r = runScenario('proxyChangeOptionSlow', { storage: { interceptEnabled: true, minSizeMB: 10 } });
-  assert.equal(r.resp.ok, false, 'a changeOption that misses its deadline fails');
+  // `changeOption` took 2.6s while the handler's own deadline is 1.2s, but the RPC
+  // timeout is 3.5s — so the request was on the wire and aria2 applied the option;
+  // only the reply was cut off. Reporting that as a failure skipped the resume
+  // repair on exactly the path that needs it (aria2 pauses the group while it
+  // swaps `all-proxy`) and left a running task parked while the popup said "save
+  // failed". A timeout must therefore be "unknown", not "refused": the option is
+  // treated as applied, the repair still runs, and the result is flagged
+  // `unconfirmed` so nothing claims more certainty than we have.
+  assert.equal(r.resp.ok, true, 'a changeOption timeout is not reported as a refusal');
+  assert.equal(r.resp.unconfirmed, true, 'the reply marks the outcome as unconfirmed rather than certain');
   assert.notEqual(r.resp.error, 'Aborted',
     'the raw DOMException text never reaches the UI (it must be a translated timeout)');
-  assert.match(String(r.resp.error), /errTimeout/, 'the failure is reported as a timeout');
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.changeOption'), true,
+    'the option was still sent before the deadline fired');
+  assert.equal(r.calls.some(([name]) => name === 'unpause'), false,
+    'a task already reading "active" needs no unpause');
+  assert.equal(r.resp.resumed, true,
+    'the resume state is still confirmed after the timeout instead of being skipped');
 }
 {
   const r = runScenario('proxySlowButHealthy', { storage: { interceptEnabled: true, minSizeMB: 10 } });
@@ -580,4 +673,4 @@ const methods = (requests) => requests.map((r) => r.body.method);
     'the browser download is handed back rather than cancelled without an aria2 copy');
 }
 
-console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), and cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working)');
+console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), and cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working)');

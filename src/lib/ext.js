@@ -242,12 +242,55 @@ export function validateProxy(raw) {
   // The scheme must be lower-cased because aria2 matches it with a byte-wise,
   // case-sensitive prefix test (`util::startsWith(optarg, "http://")`), so
   // "HTTP://host" would be stored verbatim and then read back as host "HTTP".
-  // Userinfo and path keep their case.
+  // Userinfo keeps its case.
+  //
+  // The port must be taken from the *parsed* URL only when it survived
+  // serialisation: `URL` drops a port that is the scheme's default, so
+  // `https://proxy.example:443` parsed back as `https://proxy.example` and the
+  // explicit 443 was silently replaced by aria2's own default. The same endpoint
+  // spelled without a scheme kept its port, so the function was not even
+  // self-consistent. When the input named a port, it is carried over verbatim.
   const scheme = normalized.includes('://') ? normalized.slice(0, normalized.indexOf('://')).toLowerCase() : '';
-  const userinfo = parsed.username || parsed.password
-    ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
-    : '';
-  return { ok: true, value: `${scheme ? `${scheme}://` : ''}${userinfo}${parsed.host}` };
+  const explicitPort = explicitPortOf(normalized);
+  const port = parsed.port ? `:${parsed.port}` : (explicitPort ? `:${explicitPort}` : '');
+  // Decode the userinfo before rebuilding it. `parsed.username`/`password` are the
+  // *percent-encoded* forms, and aria2 does no percent-decoding, so a password
+  // containing `@`, `:` or `%` was silently rewritten into a different credential
+  // (`user:p@ss` -> `user:p%40ss`) and every proxied download answered 407. The
+  // raw text is what aria2 expects, so it is restored here. A value that is not
+  // valid percent-encoding is kept as-is rather than dropped.
+  const decode = (value) => {
+    if (!value) return '';
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  };
+  const user = decode(parsed.username);
+  const pass = decode(parsed.password);
+  const userinfo = user || pass ? `${user}${pass ? `:${pass}` : ''}@` : '';
+  return { ok: true, value: `${scheme ? `${scheme}://` : ''}${userinfo}${parsed.hostname}${port}` };
+}
+
+/**
+ * The port an authority names explicitly, or '' when it names none.
+ *
+ * `URL` normalises a scheme's default port away, so the only way to keep
+ * `https://host:443` intact is to read it from the original text. IPv6 literals
+ * are bracketed (`[::1]:8080`), so the port is the run of digits after the last
+ * `:` *outside* the brackets.
+ */
+function explicitPortOf(value) {
+  // Everything after the scheme and before any path/query/fragment.
+  const afterScheme = value.includes('://') ? value.slice(value.indexOf('://') + 3) : value;
+  const authority = afterScheme.split(/[/?#]/)[0];
+  // Drop the userinfo: aria2 splits it on the last `@`.
+  const hostPort = authority.slice(authority.lastIndexOf('@') + 1);
+  const match = /:(\d{1,5})$/.exec(hostPort);
+  if (!match) return '';
+  const port = Number(match[1]);
+  return port > 0 && port <= 65535 ? String(port) : '';
 }
 
 export function getSafeProxy(raw) {
@@ -266,6 +309,14 @@ export function clampMinSizeMB(val) {
   // Fall back to the default so clearing the field cannot silently start
   // intercepting every tiny file; "intercept everything" must be typed as 0.
   if (val === '' || val === null || val === undefined) return DEFAULT_CONFIG.minSizeMB;
+  // `Number()` maps more than numbers to 0: `false`, `' '` and `[]` all become 0,
+  // and 0 is the one value that means the *opposite* of "not filled in" — it
+  // intercepts every download. Only a real number or a numeric string may reach
+  // the zero branch, so anything else falls back to the default instead of
+  // flipping the setting.
+  if (typeof val === 'boolean' || Array.isArray(val) || (typeof val === 'string' && !val.trim())) {
+    return DEFAULT_CONFIG.minSizeMB;
+  }
   const n = Number(val);
   if (!Number.isFinite(n)) return DEFAULT_CONFIG.minSizeMB;
   // A negative size is nonsense and must not silently become "intercept

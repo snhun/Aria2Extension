@@ -165,9 +165,13 @@ assert.deepEqual(secureBatch[2].params.slice(1, 3), [-1, 20], 'the token is prep
 // resources "may fail or be corrupted without aria2 complaining"), so adding
 // several independent downloads must be one addUri per link.
 installFetch(() => resultResponse([['g1'], ['g2'], { code: 2, message: 'bad' }]));
-const batchGids = await new Aria2RPC(RPC_URL).addUriList(['https://a/1', 'https://a/2', 'https://a/3']);
-assert.deepEqual(batchGids, ['g1', 'g2'],
+const batchAdd = await new Aria2RPC(RPC_URL).addUriList(['https://a/1', 'https://a/2', 'https://a/3']);
+assert.deepEqual(batchAdd.gids, ['g1', 'g2'],
   'each accepted link yields its own gid, and a rejected sub-call is skipped');
+// The refusal must not vanish: the popup needs it to tell the user *which* link
+// failed and why, instead of reporting "Added 2 links" and clearing the box.
+assert.deepEqual(batchAdd.failures, [{ uri: 'https://a/3', error: 'bad' }],
+  'a rejected link keeps its aria2 error message so the UI can name it');
 const addBatch = batchOf(captured[0]);
 assert.equal(captured[0].body.method, 'system.multicall', 'the batch is one HTTP request');
 assert.equal(addBatch.length, 3, 'one sub-call per link');
@@ -181,13 +185,13 @@ assert.deepEqual(addBatch.map((c) => c.params[0][0]), ['https://a/1', 'https://a
 // A single link short-circuits to a plain call (no multicall overhead).
 installFetch(() => resultResponse('only-gid'));
 const single = await new Aria2RPC(RPC_URL).addUriList(['https://a/only']);
-assert.deepEqual(single, ['only-gid'], 'a single link returns its gid');
+assert.deepEqual(single, { gids: ['only-gid'], failures: [] }, 'a single link returns its gid');
 assert.equal(captured[0].body.method, 'aria2.addUri', 'a single link does not use a multicall');
 assert.deepEqual(captured[0].body.params[0], ['https://a/only'], 'and still passes a one-element array');
 // Nothing to add means no request at all.
 installFetch(() => resultResponse([]));
-assert.deepEqual(await new Aria2RPC(RPC_URL).addUriList([]), [], 'an empty list issues no request');
-assert.deepEqual(await new Aria2RPC(RPC_URL).addUriList(['', null, 5]), [], 'junk links issue no request');
+assert.deepEqual(await new Aria2RPC(RPC_URL).addUriList([]), { gids: [], failures: [] }, 'an empty list issues no request');
+assert.deepEqual(await new Aria2RPC(RPC_URL).addUriList(['', null, 5]), { gids: [], failures: [] }, 'junk links issue no request');
 assert.equal(captured.length, 0, 'no request is made when there is nothing to add');
 
 // ------------------------------------------------- batched file-detail lookup
@@ -530,4 +534,4 @@ assert.deepEqual(captured[0].body.params, ['BASE64', ['https://example.com/a.tor
 uninstallFetch();
 assert.equal(globalThis.fetch, realFetch, 'the global fetch is restored when the suite finishes');
 
-console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, four-call multicall payload with shared task field list, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, independent multi-link add as one addUri per link, batched on-demand file-detail lookup with per-call fault tolerance, single-request bulk removal with per-call failure tolerance, stopped-record listing and the remaining task-level method parameter shapes)');
+console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, four-call multicall payload with shared task field list, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, independent multi-link add as one addUri per link with each refused link reason preserved, batched on-demand file-detail lookup with per-call fault tolerance, single-request bulk removal with per-call failure tolerance, stopped-record listing and the remaining task-level method parameter shapes)');

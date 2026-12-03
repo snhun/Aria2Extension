@@ -258,7 +258,16 @@ const ABSOLUTE_REF_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i;
 // A *network* URL in an extension page is not "absolute, therefore fine": MV3
 // blocks remote script, and a remote stylesheet/image silently breaks the page
 // (or leaks a request) instead of failing the build.
-const REMOTE_REF_RE = /^(?:https?|wss?|ftp):/i;
+//
+// `//` (protocol-relative) belongs here. It is a *network* reference — the page
+// resolves it against the extension's own scheme and fetches it from another
+// host — but `ABSOLUTE_REF_RE` treats it as "absolute, therefore local", so the
+// two checks used to cancel each other out: `src="//cdn.example/x.js"` was
+// skipped by checkRef() and not recognised by checkRemote(), and the build
+// shipped a popup whose only script was blocked by `script-src 'self'`. One
+// deleted character (`https:` -> `//`) was enough to turn a working package into
+// a dead one, so the `//` form is rejected exactly like the scheme form.
+const REMOTE_REF_RE = /^(?:(?:https?|wss?|ftp):|\/\/)/i;
 // Only these tag/attribute pairs load a *subresource*, which is what the MV3 CSP
 // governs. `<a href>` is a navigation (there is no `navigate-to` directive) and a
 // `data:` image is perfectly legal, so neither may fail the build.
@@ -268,6 +277,43 @@ const SUBRESOURCE_REF_RE = /<(script|img|iframe|link|source|video|audio|track|em
 // plain `src`, but the attribute name does not match `src`, so it needs its own
 // scan.
 const SRCSET_ATTR_RE = /(?<![\w-])(?:srcset|imagesrcset)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+
+/**
+ * Split a `srcset` value into its candidate URLs, per the HTML candidate parser.
+ *
+ * The candidates are separated by commas, but a URL may itself contain one — a
+ * `data:` URI always does (`data:image/png;base64,iVBORw0…`). Splitting on commas
+ * therefore cut every inline image in half and then reported the tail
+ * (`iVBORw0KGgo=`) as a missing relative asset, so a perfectly legal 1x/2x inline
+ * icon failed the build. The spec's own algorithm collects *whitespace*-delimited
+ * runs and only treats a trailing comma as the separator, which is what this does:
+ *
+ *   `a.png 1x, b.png 2x`        -> a.png, b.png
+ *   `a.png, b.png`              -> a.png, b.png
+ *   `data:image/png;base64,AA= 2x` -> data:image/png;base64,AA=   (comma kept)
+ */
+function parseSrcsetCandidates(value) {
+  const urls = [];
+  let expectUrl = true;
+  for (const token of value.split(/\s+/)) {
+    if (!token) continue;
+    if (expectUrl) {
+      let url = token;
+      let terminated = false;
+      while (url.endsWith(',')) {
+        url = url.slice(0, -1);
+        terminated = true;
+      }
+      if (url) urls.push(url);
+      // A URL that carried its own separator comma has no descriptor, so the next
+      // token starts the next candidate.
+      expectUrl = terminated;
+    } else if (token.endsWith(',')) {
+      expectUrl = true;
+    }
+  }
+  return urls;
+}
 // `url(...)` inside CSS (a packaged .css file, an inline <style>, or a style=""
 // attribute) is a subresource too. Relative targets must exist; remote ones are
 // dead under the shipped CSP.
@@ -288,6 +334,12 @@ function validateHtmlAssets(outDir) {
   /** Resolve one reference the way the *page* would, then require it to exist. */
   const checkRef = (page, ref, label = '') => {
     if (!ref || ABSOLUTE_REF_RE.test(ref)) return;
+    // A `data:` URI is self-contained: it is not a package path, and it is legal
+    // under the MV3 CSP for images. `ABSOLUTE_REF_RE` already skips it on the
+    // `src` path, but the srcset candidate parser hands the raw URL over directly,
+    // so it must be excluded here too or an inline icon is reported as a missing
+    // asset.
+    if (/^data:/i.test(ref)) return;
     // A leading "/" in an extension page means the *package* root (the page is
     // served from the extension origin), so it must not be resolved against
     // the filesystem root — doing that reported a perfectly valid
@@ -326,8 +378,7 @@ function validateHtmlAssets(outDir) {
     }
     // Every srcset candidate, not just the first.
     for (const match of html.matchAll(SRCSET_ATTR_RE)) {
-      for (const candidate of (match[1] ?? match[2] ?? '').split(',')) {
-        const ref = candidate.trim().split(/\s+/)[0];
+      for (const ref of parseSrcsetCandidates(match[1] ?? match[2] ?? '')) {
         checkRemote(page, ref, '<srcset>');
         checkRef(page, ref, ' (srcset)');
       }
@@ -409,80 +460,180 @@ const EXPORT_LIST_RE = /\bexport\s*\{([^}]*)\}/g;
  * (`// import { old } from './lib/ext.js'`) is treated as a real binding and
  * fails the build for a file that is perfectly fine.
  */
-// Remove line and block comments, leaving string literals intact.
-function stripComments(source) {
-  let out = '';
-  let i = 0;
+/**
+ * Where a `/` may start a regex literal rather than a division.
+ *
+ * JavaScript's own lexer decides this from the previous *token*: after a value
+ * (identifier, literal, `)`, `]`) a `/` divides, and after an operator, a keyword
+ * or an opening bracket it starts a regex. These are the keywords after which a
+ * regex may begin; every other identifier counts as a value.
+ */
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void',
+  'throw', 'case', 'do', 'else', 'yield', 'await'
+]);
+
+/** Index just past the string/template literal that starts at `start`. */
+function skipStringLiteral(source, start) {
+  const quote = source[start];
+  let i = start + 1;
   const n = source.length;
+  while (i < n) {
+    if (source[i] === '\\') { i += 2; continue; }
+    if (source[i] === quote) return i + 1;
+    i++;
+  }
+  return n;
+}
+
+/** Index just past the regex literal that starts at `start`. */
+function skipRegexLiteral(source, start) {
+  let i = start + 1;
+  const n = source.length;
+  let inClass = false;
+  while (i < n) {
+    const c = source[i];
+    if (c === '\\') { i += 2; continue; }
+    if (c === '\n') return i; // unterminated: a regex cannot span lines
+    if (inClass) {
+      if (c === ']') inClass = false;
+    } else if (c === '[') {
+      inClass = true;
+    } else if (c === '/') {
+      i++;
+      while (i < n && /[a-z]/i.test(source[i])) i++;
+      return i;
+    }
+    i++;
+  }
+  return n;
+}
+
+/**
+ * Split a module source into the parts the validators must treat differently.
+ *
+ * The three scanners below (`stripComments`, `stripCommentsAndStrings`,
+ * `maskCommentsAndStrings`) used to each walk the text with their own quote
+ * handling and no notion of a regex literal. That made `/['"]/` look like the
+ * start of a string: everything after it was swallowed as literal content, every
+ * later `export` disappeared from `collectExportNames()`, and the build failed
+ * naming four innocent importers ("no export named 'ext'"). A quote character
+ * inside a regex is ordinary in any text-handling module, so the walk is shared
+ * and regex-aware.
+ *
+ * `kind` is `code` for real code, `comment` for `//` and block comments, and
+ * `literal` for string/template/regex contents.
+ */
+function scanModuleSource(source) {
+  const parts = [];
+  const n = source.length;
+  let i = 0;
+  let codeStart = 0;
+  // The last significant code character, used to decide `/` vs regex.
+  let lastSignificant = '';
+  let lastWord = '';
+  const pushCode = (end) => {
+    if (end > codeStart) parts.push({ kind: 'code', start: codeStart, end });
+  };
   while (i < n) {
     const c = source[i];
     const next = source[i + 1];
     if (c === '/' && next === '/') {
+      pushCode(i);
+      const start = i;
       while (i < n && source[i] !== '\n') i++;
+      parts.push({ kind: 'comment', start, end: i });
+      codeStart = i;
       continue;
     }
     if (c === '/' && next === '*') {
+      pushCode(i);
+      const start = i;
       i += 2;
       while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
-      i += 2;
+      i = Math.min(n, i + 2);
+      parts.push({ kind: 'comment', start, end: i });
+      codeStart = i;
       continue;
     }
     if (c === '"' || c === "'" || c === '`') {
-      const quote = c;
-      out += c;
-      i++;
-      while (i < n) {
-        if (source[i] === '\\') { out += source.slice(i, i + 2); i += 2; continue; }
-        out += source[i];
-        if (source[i] === quote) { i++; break; }
-        i++;
-      }
+      pushCode(i);
+      const start = i;
+      i = skipStringLiteral(source, i);
+      parts.push({ kind: 'literal', start, end: i });
+      codeStart = i;
+      lastSignificant = '"';
+      lastWord = '';
       continue;
     }
-    out += c;
+    if (c === '/' && regexMayStart(lastSignificant, lastWord)) {
+      pushCode(i);
+      const start = i;
+      i = skipRegexLiteral(source, i);
+      parts.push({ kind: 'literal', start, end: i });
+      codeStart = i;
+      lastSignificant = '"';
+      lastWord = '';
+      continue;
+    }
+    if (/[\w$]/.test(c)) {
+      const start = i;
+      while (i < n && /[\w$]/.test(source[i])) i++;
+      lastWord = source.slice(start, i);
+      lastSignificant = lastWord;
+      continue;
+    }
+    if (!/\s/.test(c)) {
+      lastSignificant = c;
+      lastWord = '';
+    }
     i++;
+  }
+  pushCode(n);
+  return parts;
+}
+
+/** True when a `/` at this point starts a regex literal rather than dividing. */
+function regexMayStart(lastSignificant, lastWord) {
+  if (!lastSignificant) return true;
+  if (/[\w$]/.test(lastSignificant)) return REGEX_PRECEDING_KEYWORDS.has(lastWord);
+  // A closing bracket ends a value, so `/` divides. An opening one starts an
+  // expression, so `/` is a regex.
+  return lastSignificant !== ')' && lastSignificant !== ']';
+}
+
+/** Concatenate the parts of the given kinds, in source order. */
+function joinParts(source, parts, kinds, { mask = false } = {}) {
+  let out = '';
+  for (const part of parts) {
+    const text = source.slice(part.start, part.end);
+    if (kinds.has(part.kind)) {
+      out += mask ? text.replace(/[^\n]/g, ' ') : text;
+    } else if (mask && part.kind === 'literal') {
+      // Keep the delimiters so the result stays shape-parseable, blank the rest.
+      out += text[0] + text.slice(1, -1).replace(/[^\n]/g, ' ') + (text.length > 1 ? text[text.length - 1] : '');
+    }
   }
   return out;
 }
 
+/** Comments removed, string and regex literals kept. */
+function stripComments(source) {
+  return joinParts(source, scanModuleSource(source), new Set(['code', 'literal']));
+}
+
+/** Comments removed and string/regex contents replaced by an empty literal. */
 function stripCommentsAndStrings(source) {
   let out = '';
-  let i = 0;
-  const n = source.length;
-  while (i < n) {
-    const c = source[i];
-    const next = source[i + 1];
-    if (c === '/' && next === '/') {
-      while (i < n && source[i] !== '\n') i++;
-      continue;
-    }
-    if (c === '/' && next === '*') {
-      i += 2;
-      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
-      i += 2;
-      continue;
-    }
-    if (c === '"' || c === "'" || c === '`') {
-      const quote = c;
-      i++;
-      while (i < n) {
-        if (source[i] === '\\') { i += 2; continue; }
-        if (source[i] === quote) { i++; break; }
-        i++;
-      }
-      // Keep the delimiter pair as a placeholder so surrounding syntax stays
-      // parseable in shape, but drop the contents (which may look like code).
-      out += `${quote}${quote}`;
-      continue;
-    }
-    out += c;
-    i++;
+  for (const part of scanModuleSource(source)) {
+    if (part.kind === 'code') out += source.slice(part.start, part.end);
+    else if (part.kind === 'literal') out += `${source[part.start]}${source[part.start]}`;
   }
   return out;
 }
 
 /**
- * Blank out comments *and* string-literal contents while preserving every offset.
+ * Blank out comments *and* literal contents while preserving every offset.
  *
  * `validateModuleImports` needs this rather than `stripComments`: it scans for
  * `import … from '<spec>'`, so the specifier must be read back out of the original
@@ -496,47 +647,49 @@ function stripCommentsAndStrings(source) {
  */
 function maskCommentsAndStrings(source) {
   const chars = source.split('');
-  const blank = (from, to) => {
+  for (const part of scanModuleSource(source)) {
+    if (part.kind === 'code') continue;
+    // Keep a literal's delimiters (they are syntactic), blank everything inside;
+    // a comment is blanked whole.
+    const from = part.kind === 'literal' ? part.start + 1 : part.start;
+    const to = part.kind === 'literal' ? part.end - 1 : part.end;
     for (let k = from; k < to && k < chars.length; k++) {
       if (chars[k] !== '\n') chars[k] = ' ';
     }
-  };
-  let i = 0;
-  const n = source.length;
-  while (i < n) {
-    const c = source[i];
-    const next = source[i + 1];
-    if (c === '/' && next === '/') {
-      const start = i;
-      while (i < n && source[i] !== '\n') i++;
-      blank(start, i);
-      continue;
-    }
-    if (c === '/' && next === '*') {
-      const start = i;
-      i += 2;
-      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
-      i = Math.min(n, i + 2);
-      blank(start, i);
-      continue;
-    }
-    if (c === '"' || c === "'" || c === '`') {
-      const quote = c;
-      i++;
-      const start = i;
-      while (i < n) {
-        if (source[i] === '\\') { i += 2; continue; }
-        if (source[i] === quote) break;
-        i++;
-      }
-      // Keep the delimiters; blank only the contents.
-      blank(start, i);
-      i++;
-      continue;
-    }
-    i++;
   }
   return chars.join('');
+}
+
+/**
+ * The offsets covered by comments and by string/regex *contents*.
+ *
+ * `maskCommentsAndStrings` answers "is this text code?" by blanking, which is
+ * right for the import/export scanners (their syntax lives in code and the
+ * specifier is read back out of the raw source). It is wrong for the i18n scan:
+ * a `t('key')` call's argument *is* a string literal, so blanking literal
+ * contents erases the very key being checked. There the question is only "does
+ * this match start outside a comment or another literal?", which needs ranges
+ * rather than a rewritten string.
+ */
+function ignoredRanges(source) {
+  const ranges = [];
+  for (const part of scanModuleSource(source)) {
+    if (part.kind === 'comment') ranges.push([part.start, part.end]);
+    else if (part.kind === 'literal') ranges.push([part.start + 1, part.end - 1]);
+  }
+  return ranges;
+}
+
+/** True when `index` falls inside one of the `[start, end)` ranges. */
+function inRanges(ranges, index) {
+  // The ranges are produced in source order, so a linear scan from the end is
+  // cheap and correct for the handful a module contains.
+  for (let i = ranges.length - 1; i >= 0; i--) {
+    const [start, end] = ranges[i];
+    if (index >= start && index < end) return true;
+    if (index >= end) break;
+  }
+  return false;
 }
 
 /**
@@ -572,13 +725,25 @@ function collectExportNames(source) {
 
 /** The named bindings one module imports from `specifier`. */
 function collectImportBindings(rawSource, specifier) {
-  // Strip only *comments* here: the module specifier is itself a string literal,
-  // so blanking string contents would erase the very thing being matched.
-  const source = stripComments(rawSource);
+  // Only *real* import statements count. Matching against the raw text (comments
+  // stripped) treated a string that merely quotes an example as a dependency —
+  // `const HELP = "import { oldHelper } from './lib/ext.js';"` failed the build
+  // naming an export nobody imports. The masked copy blanks comments and literal
+  // contents while preserving offsets, so an `import` keyword inside a string is
+  // gone but every real statement stays at the same index. The specifier itself
+  // is read back from `rawSource` at the matched position, because the mask has
+  // blanked it out.
+  const source = maskCommentsAndStrings(rawSource);
   const names = new Set();
   let hasDefault = false;
+  const realSpecifier = (match) => {
+    const original = rawSource.slice(match.index, match.index + match[0].length);
+    // The last quoted run in the statement is the module specifier.
+    const quoted = [...original.matchAll(/['"]([^'"]*)['"]/g)];
+    return quoted.length ? quoted[quoted.length - 1][1] : '';
+  };
   for (const match of source.matchAll(IMPORT_BINDINGS_RE)) {
-    if (match[3] !== specifier) continue;
+    if (realSpecifier(match) !== specifier) continue;
     if (match[1]) hasDefault = true;
     for (const entry of (match[2] ?? '').split(',')) {
       const part = entry.trim();
@@ -589,7 +754,7 @@ function collectImportBindings(rawSource, specifier) {
     }
   }
   for (const match of source.matchAll(REEXPORT_BINDINGS_RE)) {
-    if (match[2] !== specifier) continue;
+    if (realSpecifier(match) !== specifier) continue;
     for (const entry of match[1].split(',')) {
       const part = entry.trim();
       if (!part) continue;
@@ -693,12 +858,21 @@ function validateI18nKeys(outDir, localesDir, defaultLocale) {
     // Comments are not code. A `// TODO: replace t('oldKey')` note used to fail
     // the build naming a key nobody calls, and the only fix was to delete the
     // comment — the same class of false positive `validateModuleImports` already
-    // guards against with stripComments().
-    const source = file.endsWith('.html')
-      ? stripHtmlComments(raw)
-      : stripComments(raw);
+    // guards against.
+    //
+    // A *string* that documents a call (`"call t('someKey') to render"`) is not
+    // a lookup either, but its contents cannot simply be blanked the way the
+    // import scanner blanks them: the key in a real `t('key')` call is itself a
+    // string literal. So the match is kept and only its *start* is tested — a
+    // real call begins in code, a documented one begins inside another literal.
+    const source = file.endsWith('.html') ? stripHtmlComments(raw) : raw;
+    const ranges = file.endsWith('.html') ? [] : ignoredRanges(raw);
     for (const re of [LITERAL_T_CALL_RE, I18N_ATTR_RE]) {
       for (const match of source.matchAll(re)) {
+        // `#define`-style lookbehind is not available on the match object, so
+        // check the character before the match: `t` must not itself be inside a
+        // string. The regex anchors on `\bt(`, so testing its index is enough.
+        if (ranges.length && inRanges(ranges, match.index)) continue;
         if (!Object.hasOwn(messages, match[1])) {
           missing.add(`${match[1]} (${path.relative(outDir, file)})`);
         }

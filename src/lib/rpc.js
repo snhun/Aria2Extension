@@ -39,10 +39,15 @@ const FILE_KEYS = Object.freeze(['files', 'bittorrent']);
 const TASK_STATUS_KEYS = Object.freeze(['status']);
 
 class RpcError extends Error {
-  constructor(message) {
+  constructor(message, { isTimeout = false } = {}) {
     super(message);
     this.name = 'RpcError';
     this.isFormatted = true;
+    // A timeout means the request was already on the wire, so the daemon may have
+    // acted on it. Callers must not treat it as a refusal: `background.js` uses
+    // this to reconcile an `addUri` whose reply was lost instead of falling back
+    // to the browser and downloading the file twice.
+    this.isTimeout = isTimeout;
   }
 }
 
@@ -100,9 +105,17 @@ function splitEndpointCredentials(rawUrl) {
   return { valid: true, endpoint: parsed.href, authHeader };
 }
 
-function toRpcError(err) {
+/**
+ * Translate anything `call()` caught into a formatted RpcError.
+ *
+ * `timedOut` distinguishes the two ways a request can end without an answer: our
+ * own deadline fired (the request was already sent, so the daemon may have acted
+ * on it) versus the caller aborted (a page teardown — nothing should be retried).
+ * Only the former is reported as `isTimeout`.
+ */
+function toRpcError(err, { timedOut = false } = {}) {
   if (err?.isFormatted) return err;
-  if (err?.name === 'AbortError') return new RpcError(t('errTimeout'));
+  if (err?.name === 'AbortError') return new RpcError(t('errTimeout'), { isTimeout: timedOut });
   if (err instanceof SyntaxError) return new RpcError(t('errBadRpcResponse'));
   const msg = typeof err === 'string' ? err : (err?.message || t('errUnknown'));
   if (/failed to fetch|networkerror|load failed/i.test(msg)) return new RpcError(t('errNetwork'));
@@ -194,7 +207,7 @@ export class Aria2RPC {
       if (err?.name === 'AbortError' && !timedOut && signal?.aborted) {
         throw err;
       }
-      throw toRpcError(err);
+      throw toRpcError(err, { timedOut });
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onExternalAbort);
@@ -283,15 +296,20 @@ export class Aria2RPC {
    * resource — aria2 would download a single file (and may silently corrupt or
    * fail it). Each link therefore gets its own sub-call.
    *
-   * Returns the gids that were accepted, in input order; a rejected link is
-   * simply absent (its sub-call carries an error struct).
+   * Returns `{ gids, failures }`: the accepted gids in input order, plus one
+   * `{ uri, error }` per link aria2 refused.
+   *
+   * The failure detail matters: a sub-call that was rejected (a duplicate
+   * download, an unsupported scheme the daemon refuses) used to be dropped on the
+   * floor, so the popup reported "Added 1 link" with no way to tell which link
+   * failed or why.
    */
   async addUriList(uris, options = {}) {
     const list = Array.isArray(uris) ? uris.filter((uri) => typeof uri === 'string' && uri) : [];
-    if (!list.length) return [];
+    if (!list.length) return { gids: [], failures: [] };
     if (list.length === 1) {
       const gid = await this.addUri(list[0], options);
-      return [gid];
+      return { gids: [gid], failures: [] };
     }
     const calls = list.map((uri) => ({
       methodName: 'aria2.addUri',
@@ -299,14 +317,18 @@ export class Aria2RPC {
     }));
     const results = await this.call('system.multicall', [calls]);
     const gids = [];
-    if (Array.isArray(results)) {
-      for (const row of results) {
-        // `[result]` on success; a bare error struct (or anything else) on
-        // failure, which must not be mistaken for a gid.
-        if (Array.isArray(row) && typeof row[0] === 'string' && row[0]) gids.push(row[0]);
+    const failures = [];
+    for (let i = 0; i < list.length; i++) {
+      const row = Array.isArray(results) ? results[i] : undefined;
+      // `[result]` on success; a bare error struct (or anything else) on failure,
+      // which must not be mistaken for a gid.
+      if (Array.isArray(row) && typeof row[0] === 'string' && row[0]) {
+        gids.push(row[0]);
+        continue;
       }
+      failures.push({ uri: list[i], error: formatRpcErrorDetail(row?.[0] ?? row) });
     }
-    return gids;
+    return { gids, failures };
   }
 
   /** `torrent` is the raw .torrent file, base64-encoded. */
@@ -379,5 +401,52 @@ export class Aria2RPC {
     }));
     const results = await this.call('system.multicall', [calls]);
     return Array.isArray(results) ? results : [];
+  }
+
+  /**
+   * Did an `addUri` whose reply we never saw actually land?
+   *
+   * A timeout on `addUri` is not a refusal: the request was already on the wire,
+   * so aria2 may have created the task and only the response was lost. Falling
+   * back to the browser then downloads the file twice. aria2 accepts a
+   * client-chosen `gid`, so the caller supplies one it can look for afterwards;
+   * this answers with the matching gid, or `''` when no such task exists.
+   *
+   * `tellStatus` on the candidate gid is the cheap first probe and covers the
+   * overwhelmingly common case. The list scans are the fallback for a daemon that
+   * ignored the requested gid: the task can be active, waiting (either end) or
+   * already stopped, because the timeout may outlast its time in the queue.
+   */
+  async findAddedGid(gid, uri = '', signal = null) {
+    if (typeof gid !== 'string' || !gid) return '';
+    const status = await this.call('aria2.tellStatus', [gid, ['gid', 'status']], signal).catch((err) => {
+      // "GID ... is not found" is the answer we are looking for. A timeout means
+      // the question is still unanswered, so it must propagate rather than be
+      // mistaken for "the task does not exist".
+      if (err?.isTimeout) throw err;
+      return null;
+    });
+    if (status && typeof status.gid === 'string' && status.gid) return status.gid;
+    if (!uri) return '';
+    // The requested gid was not honoured; match on the URI, which is what the
+    // download actually is.
+    const keys = ['gid', 'files'];
+    const lists = await Promise.all([
+      this.call('aria2.tellActive', [keys], signal).catch(() => []),
+      this.call('aria2.tellWaiting', [-1, 100, keys], signal).catch(() => []),
+      this.call('aria2.tellStopped', [-1, 100, keys], signal).catch(() => [])
+    ]);
+    for (const rows of lists) {
+      if (!Array.isArray(rows)) continue;
+      for (const row of rows) {
+        if (typeof row?.gid !== 'string' || !row.gid) continue;
+        for (const file of Array.isArray(row.files) ? row.files : []) {
+          for (const entry of Array.isArray(file?.uris) ? file.uris : []) {
+            if (entry?.uri === uri) return row.gid;
+          }
+        }
+      }
+    }
+    return '';
   }
 }

@@ -450,9 +450,9 @@ async function openProxyModal(ref) {
   dom.proxyErr.textContent = '';
   dom.proxySaveBtn.textContent = mode === 'retry' ? t('proxyDlgRetry') : t('proxyDlgSave');
   dom.proxyHint.textContent = t(mode === 'retry' ? 'proxyDlgHintRetry' : 'proxyDlgHint');
-  if (!dom.proxyDlg.open) dom.proxyDlg.showModal();
 
   if (mode === 'retry') {
+    if (!dom.proxyDlg.open) dom.proxyDlg.showModal();
     // A stopped task has no options to read, so start from the global proxy
     // and let the user override it before re-downloading.
     dom.proxyInput.value = getSafeProxy(currentCfg?.globalProxy);
@@ -468,10 +468,18 @@ async function openProxyModal(ref) {
   const controller = new AbortController();
   modalAbort = controller;
 
+  // Disable the field *before* `showModal()`. `showModal()` focuses the first
+  // focusable element, which is this input; disabling it afterwards pushed focus
+  // to `<body>` — outside the dialog subtree — for the whole `getOption` round
+  // trip (up to the RPC timeout), so a keyboard or screen-reader user landed on
+  // nothing. Disabling first makes the browser focus the Cancel button instead,
+  // which is a real, labelled control that stays usable while the read is in
+  // flight.
   dom.proxyInput.value = '';
   dom.proxyInput.placeholder = t('proxyDlgLoading');
   dom.proxyInput.disabled = true;
   dom.proxySaveBtn.disabled = true;
+  if (!dom.proxyDlg.open) dom.proxyDlg.showModal();
 
   let loaded = false;
   try {
@@ -560,7 +568,7 @@ function createTaskNode(gid) {
     // `false` for the retry button that starts hidden), so the first render does
     // not "write" a default over an identical default.
     sizeText: '', sizeTitle: '', speedText: '', scaleStr: '0.0000', errorMessage: '', seeding: false,
-    retryBlocked: false,
+    retryBlocked: false, description: '',
     uris: [], retryOut: '', retryDir: '', canRetry: false, proxyMode: 'none',
     // The gid the last retry queued, or '' when nothing is pending. The guard
     // must lift once that re-queued download is gone, otherwise the card stays
@@ -640,7 +648,7 @@ function describeFailure(task) {
   return t('errCode', String(code));
 }
 
-function updateTaskNode(ref, task, seenGids = null) {
+function updateTaskNode(ref, task) {
   const nameSig = taskNameSignature(task);
   const name = nameSig === ref.nameSig ? ref.name : getTaskName(task);
   ref.nameSig = nameSig;
@@ -689,25 +697,18 @@ function updateTaskNode(ref, task, seenGids = null) {
     ref.retryOut = '';
     ref.retryDir = '';
   }
-  // Lift the retry guard once the re-queued download is no longer around. The
-  // counter is a plain "how many polls since I last saw it": it covers a gid that
-  // appears then finishes, and it also releases a gid that never appears at all
-  // (already completed, or pushed off the end of the page), so a card can never
-  // be stuck non-retryable.
-  if (ref.retriedGid && seenGids) {
-    if (seenGids.has(ref.retriedGid)) {
-      ref.retriedSeen = 0;
-    } else if (++ref.retriedSeen > RETRY_GRACE_POLLS) {
-      ref.retriedGid = '';
-      ref.retriedSeen = 0;
-    }
-  }
+  // The retry-guard release is deliberately NOT counted here. `updateTaskNode` is
+  // called twice per poll whenever a detail request returns (the list is painted
+  // once from the cache and again after the fetch), so a counter incremented here
+  // advanced two steps per poll and released the guard in half the documented
+  // grace period. `advanceRetryGuard()` runs exactly once per poll, from
+  // `refreshOnce`.
   const showRetry = canRetry && !ref.retriedGid;
   if (ref.canRetry !== showRetry) {
     ref.canRetry = showRetry;
     ref.retryBtn.style.display = showRetry ? '' : 'none';
   }
-  if (ref.retryBlocked !== retryBlocked) ref.retryBlocked = retryBlocked;
+  ref.retryBlocked = retryBlocked;
 
   const isEditable = proxyMode !== 'none';
   const nameChanged = ref.name !== name;
@@ -833,6 +834,16 @@ function updateTaskNode(ref, task, seenGids = null) {
   if (ref.sizeTitle !== sizeTitle) {
     ref.sizeTitle = sizeTitle;
     ref.sizeEl.title = sizeTitle;
+  }
+  // `title` alone is hover-only, so a keyboard or screen-reader user never learned
+  // why a failed multi-file torrent has no Retry button. The explanation is also
+  // exposed as the card's accessible description, which every assistive technology
+  // announces with the group it belongs to.
+  const description = ref.retryBlocked ? t('retryUnavailableMultiFile') : '';
+  if (ref.description !== description) {
+    ref.description = description;
+    if (description) ref.card.setAttribute('aria-description', description);
+    else ref.card.removeAttribute('aria-description');
   }
 
   // A seeding task's interesting number is its upload rate, not its (zero)
@@ -1013,9 +1024,13 @@ function scheduleNext() {
  * aria2 rejects ("Active Download not found for GID#…") and the popup then
  * reported as a failure *after* the action had succeeded.
  */
-function triggerRefresh(resetBackoff = true) {
+function triggerRefresh() {
   if (isClosing || !rpc || !dom) return Promise.resolve();
-  if (resetBackoff) consecutiveFails = 0;
+  // Every caller is a user action or a deliberate endpoint swap, i.e. a fresh
+  // reason to try: the backoff restarts from the configured interval. (The
+  // `resetBackoff` parameter that used to gate this was always `true` at every
+  // call site, so it was removed rather than left as dead configuration.)
+  consecutiveFails = 0;
   clearTimeout(pollTimer);
   if (isPolling) {
     needImmediateRefresh = true;
@@ -1187,7 +1202,7 @@ async function refreshOnce() {
           const taskForRender = cachedFiles
             ? { ...item, files: cachedFiles, bittorrent: item.bittorrent ?? cachedDetail.bittorrent }
             : item;
-          updateTaskNode(ref, taskForRender, seenGids);
+          updateTaskNode(ref, taskForRender);
         } catch {
           // One malformed task must not take down the whole list.
           ref.name = ref.gid;
@@ -1202,12 +1217,44 @@ async function refreshOnce() {
       setListFooter(hidden);
     };
 
+    /**
+     * Advance the retry guard by exactly ONE poll.
+     *
+     * The guard lifts once the re-queued gid has been missing for
+     * `RETRY_GRACE_POLLS` polls. It covers a gid that appears then finishes and
+     * also releases one that never appears at all (already complete, or pushed off
+     * the end of the page), so a card can never stay stuck non-retryable.
+     *
+     * This must run from the poll, not from `updateTaskNode`: that function is
+     * called twice per poll whenever a detail request returns, which made the
+     * counter advance two steps at a time and released the guard in half the
+     * documented grace period.
+     */
+    const advanceRetryGuard = () => {
+      for (const ref of taskNodes.values()) {
+        if (!ref.retriedGid) continue;
+        // Only the *re-queued* gid counts: the card's own gid is in `seenGids` by
+        // definition, so testing it would pin the counter at zero for ever.
+        if (seenGids.has(ref.retriedGid)) {
+          ref.retriedSeen = 0;
+          continue;
+        }
+        if (++ref.retriedSeen > RETRY_GRACE_POLLS) {
+          ref.retriedGid = '';
+          ref.retriedSeen = 0;
+          // The button's visibility is derived from the guard by
+          // `updateTaskNode()`, which runs right after this in the same poll.
+        }
+      }
+    };
+
     // Paint what we already have BEFORE asking for detail. The detail round trip
     // used to sit ahead of this loop, so the first card waited for it: measured
     // 5.9ms with an instant answer versus 65.8ms at a 60ms RTT, i.e. exactly 1:1
     // with the extra request. Nothing in this pass depends on the new detail, and
     // a card whose name is still unknown simply shows its host/gid for one round
     // trip — which is what it showed before the fetch too.
+    advanceRetryGuard();
     renderList();
 
     if (needDetail.length) {
@@ -1259,7 +1306,7 @@ async function refreshOnce() {
     // box when there is nothing to preserve (first load, or a genuinely empty
     // list). `busyGids` deliberately survives a failed poll.
     if (!showConnBanner(msg)) {
-      showMessageState(msg, true, () => triggerRefresh(true));
+      showMessageState(msg, true, () => triggerRefresh());
     }
   } finally {
     if (pollAbort === controller) pollAbort = null;
@@ -1282,7 +1329,13 @@ async function removeResultWithRetry(client, gid) {
   try {
     await client.removeResult(gid);
   } catch {
+    // The one delay in this file that is not owned by a module-level timer: it
+    // exists because aria2 can refuse `removeDownloadResult` for a gid it has just
+    // removed, and a single retry after the record settles is enough. It is
+    // bounded and short, but the page can close during it, so the retry is skipped
+    // rather than issued against a torn-down popup.
     await new Promise(r => setTimeout(r, 150));
+    if (isClosing) return;
     await client.removeResult(gid).catch(() => {});
   }
 }
@@ -1302,7 +1355,7 @@ function onStorageChanged(changes, area) {
     abortModalFetch();
     if (dom?.proxyDlg?.open) dom.proxyDlg.close();
     rpc = new Aria2RPC(currentCfg.rpcUrl, currentCfg.rpcSecret);
-    triggerRefresh(true);
+    triggerRefresh();
   } else if (changes.pollIntervalMs && !isPolling) {
     scheduleNext();
   }
@@ -1429,7 +1482,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       // finished card on screen with live buttons, and a double-click in that
       // window issued a second delete/pause that aria2 rejected — surfacing a
       // failure toast after a successful action.
-      await triggerRefresh(true);
+      await triggerRefresh();
     } catch (err) {
       const key = act === 'delete' ? 'toastDeleteFailed' : (act === 'retry' ? 'toastRetryFailed' : 'toastActionFailed');
       showToast(t(key, getErrorMessage(err, t('errUnknown'))), true);
@@ -1440,7 +1493,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       // popup kept showing "Downloading · Pause" for a finished task until the
       // next scheduled poll — 1.5s normally, up to 60s at the documented maximum
       // interval, with no way to force it.
-      triggerRefresh(true);
+      triggerRefresh();
     } finally {
       setCardBusy(ref.gid, false);
     }
@@ -1455,7 +1508,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (mode === 'pause') await activeRpc.pauseAll();
       else await activeRpc.unpauseAll();
       showToast(t(mode === 'pause' ? 'toastPausedAll' : 'toastResumedAll'));
-      triggerRefresh(true);
+      triggerRefresh();
     } catch (err) {
       showToast(t('toastActionFailed', getErrorMessage(err, t('errUnknown'))), true);
     } finally {
@@ -1488,7 +1541,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       await activeRpc.removeResults(gids);
       showToast(t('toastPurged', String(gids.length)));
-      triggerRefresh(true);
+      triggerRefresh();
     } catch (err) {
       showToast(t('toastPurgeFailed', getErrorMessage(err, t('errUnknown'))), true);
     } finally {
@@ -1508,7 +1561,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
       await rpc.addUri(clean, buildAddOptions());
       showToast(t('toastAdded'));
-      triggerRefresh(true);
+      triggerRefresh();
       return true;
     } catch (err) {
       showToast(t('toastAddFailed', getErrorMessage(err, t('errUnknown'))), true);
@@ -1542,6 +1595,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         .filter(Boolean);
       if (candidates.length > 1) {
         const accepted = candidates.filter((c) => isSupportedDownloadUrl(c));
+        // Links this extension cannot hand to aria2 (a `file:///` line, a stray
+        // word) are kept in the box instead of being silently dropped: clearing
+        // the input on a partial success destroyed the user's only copy of a link
+        // that never made it.
+        const rejected = candidates.filter((c) => !isSupportedDownloadUrl(c));
         if (!accepted.length) {
           showToast(t('errUnsupportedUrl'), true);
           return;
@@ -1550,11 +1608,22 @@ document.addEventListener('DOMContentLoaded', async () => {
           // One addUri per link: a single multi-element `uris` array would tell
           // aria2 these are MIRRORS of one resource, so it would download one
           // file (and may corrupt or fail it silently).
-          const gids = await rpc.addUriList(accepted, buildAddOptions());
-          if (!gids.length) throw new Error(t('errUnknown'));
-          showToast(t('toastAddedMany', String(gids.length)));
-          dom.uriInput.value = '';
-          triggerRefresh(true);
+          const { gids, failures } = await rpc.addUriList(accepted, buildAddOptions());
+          if (!gids.length) {
+            // aria2 refused every link; say why and keep the text untouched.
+            throw new Error(failures[0]?.error || t('errUnknown'));
+          }
+          // Whatever did not make it stays in the input so it can be fixed or
+          // retried, and the toast names the first reason instead of hiding it.
+          const leftover = [...rejected, ...failures.map((f) => f.uri)];
+          dom.uriInput.value = leftover.join('\n');
+          if (leftover.length) {
+            showToast(t('toastAddedManyPartial',
+              [String(gids.length), String(leftover.length), failures[0]?.error || t('errUnsupportedUrl')]), true);
+          } else {
+            showToast(t('toastAddedMany', String(gids.length)));
+          }
+          triggerRefresh();
         } catch (err) {
           showToast(t('toastAddFailed', getErrorMessage(err, t('errUnknown'))), true);
         }
@@ -1584,14 +1653,22 @@ document.addEventListener('DOMContentLoaded', async () => {
       const bytes = new Uint8Array(await file.arrayBuffer());
       await rpc.addTorrent(toBase64(bytes), [], buildAddOptions());
       showToast(t('toastTorrentAdded'));
-      triggerRefresh(true);
+      triggerRefresh();
     } catch (err) {
       showToast(t('toastAddFailed', getErrorMessage(err, t('errUnknown'))), true);
     }
   }
 
   const dragHasFiles = (e) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
-  const dragHasLink = (e) => Array.from(e.dataTransfer?.types ?? []).includes('text/uri-list');
+  // `text/plain` is claimed too: dragging a URL out of a text editor or a plain
+  // text page offers only that type, so the `text/plain` fallback in
+  // `getDroppedLink()` could never run — `dragover` returned without cancelling,
+  // `drop` never fired, and the browser handled the drop by navigating the popup
+  // away. The overlay already promises "a .torrent file or a download link".
+  const dragHasLink = (e) => {
+    const types = Array.from(e.dataTransfer?.types ?? []);
+    return types.includes('text/uri-list') || types.includes('text/plain');
+  };
   const showDrop = (on) => dom.dropOverlay.classList.toggle('show', on);
 
   /**
@@ -1650,11 +1727,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.addEventListener('dragend', () => showDrop(false));
 
   // A dead RPC backs off (up to 15s); a click is a much faster way to retry.
-  dom.connBanner.addEventListener('click', () => triggerRefresh(true));
+  dom.connBanner.addEventListener('click', () => triggerRefresh());
   dom.connBanner.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     e.preventDefault();
-    triggerRefresh(true);
+    triggerRefresh();
   });
 
   dom.proxyDlg.addEventListener('close', () => {
@@ -1693,6 +1770,18 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
+    // The "retry through a proxy" branch below re-queues the task, so it must
+    // honour the same one-shot guard as the Retry button. The card's name stays
+    // clickable after a retry (`proxyMode` is derived from status + uris, not from
+    // `retriedGid`), so without this a second re-queue went straight past the
+    // guard and downloaded the file again — the exact duplicate the guard exists
+    // to prevent.
+    if (mode === 'retry' && liveRef.retriedGid) {
+      dom.proxyDlg.close();
+      showToast(t('toastAlreadyRetried'), true);
+      return;
+    }
+
     const proxyVal = check.value;
     dom.proxyDlg.close();
     setCardBusy(gid, true);
@@ -1714,7 +1803,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         liveRef.canRetry = false;
         liveRef.retryBtn.style.display = 'none';
         showToast(proxyVal ? t('toastProxyRetried', proxyVal) : t('toastRetried'));
-        triggerRefresh(true);
+        triggerRefresh();
       } catch (err) {
         showToast(t('toastProxySaveFailed', getErrorMessage(err, t('errUnknown'))), true);
       } finally {
@@ -1737,7 +1826,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       } else {
         showToast(proxyVal ? t('toastProxyApplied', proxyVal) : t('toastProxyCleared'));
       }
-      triggerRefresh(true);
+      triggerRefresh();
     } catch (err) {
       showToast(t('toastProxySaveFailed', getErrorMessage(err, t('errUnknown'))), true);
     } finally {
@@ -1761,7 +1850,7 @@ document.addEventListener('visibilitychange', () => {
     // follow-up while the page is hidden, so release anyone waiting on it now.
     flushRefreshWaiters();
   } else {
-    triggerRefresh(true);
+    triggerRefresh();
   }
 });
 

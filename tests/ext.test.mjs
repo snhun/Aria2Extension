@@ -357,6 +357,29 @@ assert.deepEqual(validateProxy('http://h%41st.com:1'), { ok: true, value: 'http:
   'a percent-encoded proxy host is decoded before aria2 sees it');
 assert.deepEqual(validateProxy('http://user:pw@例え.com:8080'), { ok: true, value: 'http://user:pw@xn--r8jz45g.com:8080' },
   'userinfo survives the rebuild while the host is normalised');
+// aria2 does no percent-decoding of the proxy value, so the userinfo must come
+// back exactly as typed. `parsed.username` is the *encoded* form; rebuilding from
+// it turned `p@ss` into `p%40ss` — a different credential, and every proxied
+// download answered 407. The raw text is also unambiguous to aria2, which splits
+// userinfo on the last `@`.
+assert.deepEqual(validateProxy('http://user:p@ss@proxy.example:3128'),
+  { ok: true, value: 'http://user:p@ss@proxy.example:3128' },
+  'an @ inside the proxy password is not re-encoded into a different credential');
+assert.deepEqual(validateProxy('http://u:p:q@proxy.example:3128'),
+  { ok: true, value: 'http://u:p:q@proxy.example:3128' },
+  'a colon inside the proxy password is not re-encoded either');
+// `URL` drops a scheme's default port when it serialises, so `https://host:443`
+// came back portless and aria2 then used its own default instead of 443 — while
+// the same endpoint typed without a scheme kept its port.
+assert.deepEqual(validateProxy('https://proxy.example:443'),
+  { ok: true, value: 'https://proxy.example:443' },
+  'an explicit default port survives the rebuild');
+assert.deepEqual(validateProxy('HTTP://Proxy.Example:443'),
+  { ok: true, value: 'http://proxy.example:443' },
+  'the scheme is lower-cased while an explicit default port is kept');
+assert.deepEqual(validateProxy('http://[2001:db8::1]:3128'),
+  { ok: true, value: 'http://[2001:db8::1]:3128' },
+  'a bracketed IPv6 proxy keeps its brackets and port');
 // A scheme typed in capitals is the same scheme; rejecting it would fail a user
 // for a cosmetic difference. aria2 compares the prefix byte-wise on its side, so
 // whatever this returns must still name the http scheme in a form aria2 accepts.
@@ -450,6 +473,17 @@ assert.equal(clampMinSizeMB(0.5), 0.5, 'a fractional size is kept (0.5 MB is a r
 assert.equal(clampMinSizeMB(1048576), 1048576, 'the ceiling itself is kept');
 assert.equal(clampMinSizeMB(999999999), 1048576, 'a huge size is clamped to 1 TiB in MB');
 assert.equal(clampMinSizeMB(Infinity), DEFAULT_CONFIG.minSizeMB, 'Infinity is not clamped to the ceiling but treated as unparsable');
+// `Number()` maps several non-numbers to 0, and 0 is the one value that means the
+// *opposite* of "not filled in": it intercepts every download. A stored `false`
+// (from a hand-edited or foreign storage area) must not turn into "intercept
+// everything" while the user believes the threshold is the default.
+assert.equal(clampMinSizeMB(false), DEFAULT_CONFIG.minSizeMB, 'a stored boolean false is "not a size", not "intercept everything"');
+assert.equal(clampMinSizeMB(true), DEFAULT_CONFIG.minSizeMB, 'a stored boolean true is not a size either');
+assert.equal(clampMinSizeMB(' '), DEFAULT_CONFIG.minSizeMB, 'a whitespace-only size field is empty, not zero');
+assert.equal(clampMinSizeMB([]), DEFAULT_CONFIG.minSizeMB, 'an array is not a size');
+assert.equal(clampMinSizeMB({}), DEFAULT_CONFIG.minSizeMB, 'an object is not a size');
+assert.equal(normalizeConfig({ minSizeMB: false }).minSizeMB, DEFAULT_CONFIG.minSizeMB,
+  'a corrupted stored config cannot flip the threshold to "intercept all"');
 
 // ------------------------------------------------------------ normalizeConfig
 // Every consumer is allowed to assume `cfg.interceptEnabled` is a boolean and
@@ -621,4 +655,4 @@ globalThis.chrome.permissions = undefined;
 assert.equal(await browserBound.hasCookiePermission(), false, 'hasCookiePermission() returns false when the API does not exist');
 delete globalThis.chrome;
 
-console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected), poll-interval and min-size clamping at every documented boundary (with negatives rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, browser-storage/permission wrappers and the i18n key fallback)');
+console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected, password characters and explicit default ports preserved verbatim, IPv6 brackets kept), poll-interval and min-size clamping at every documented boundary (with negatives and non-numeric values rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, browser-storage/permission wrappers and the i18n key fallback)');

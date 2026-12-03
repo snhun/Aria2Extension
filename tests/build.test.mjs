@@ -612,4 +612,91 @@ assert.equal(strayBuild.status, 0, 'a stray markdown file in src/ does not fail 
 assert.match(strayBuild.output, /Skipping stray file: notes\.md/, 'the build warns about the stray file it skipped');
 assert.equal(fs.existsSync(path.join(strayRepo, 'dist', 'Aria2-Download-Chromium', 'notes.md')), false, 'the stray file is not packaged');
 
-console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, root-absolute HTML references both accepted and rejected, renamed/missing export bindings and missing default exports, corrupt and mis-sized PNG icons, manifest references escaping the package, MV3-rejected CSP sources, remote script references, non-MV3 manifests, cross-locale placeholder parity, and that the remote-subresource, CSP and export checks do not reject navigation links, data: images, inline styles, commented-out imports or default/multi-declarator exports)');
+// ------------------------------------- protocol-relative refs are remote refs
+// A protocol-relative URL (`//cdn.example/x.js`) is a *network* reference: the
+// page resolves it against the extension's own scheme and fetches another host.
+// `checkRef()` treated the leading `//` as "absolute, therefore local" and
+// `checkRemote()` only knew the scheme form, so the two checks cancelled out and
+// one deleted character (`https:` -> `//`) shipped a popup whose only script the
+// CSP blocks. Every subresource position must reject it.
+expectFailure('a protocol-relative remote script', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('src="popup.js"', 'src="//cdn.example.com/popup.js"'), 'utf8');
+}, /<script> \/\/cdn\.example\.com\/popup\.js/);
+
+expectFailure('a protocol-relative srcset candidate', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<body>',
+    '<body>\n  <img src="icons/icon32.png" srcset="//cdn.example.com/i.png 2x" alt="">'), 'utf8');
+}, /<srcset> \/\/cdn\.example\.com\/i\.png/);
+
+expectFailure('a protocol-relative url() in a stylesheet', (repo) => {
+  const file = path.join(repo, 'src', 'theme.css');
+  fs.appendFileSync(file, '\nbody { background: url("//cdn.example.com/bg.png"); }\n', 'utf8');
+}, /theme\.css -> url\(\) in css \/\/cdn\.example\.com\/bg\.png/);
+
+// ------------------------------------------------- srcset is parsed like HTML
+// `srcset` candidates are comma-separated, but a `data:` URI contains commas of
+// its own. Splitting on every comma cut an inline image in half and reported the
+// tail as a missing relative asset, so a legal 1x/2x inline icon failed the
+// build. The candidate list must follow the HTML parser instead.
+{
+  const inline = makeRepo();
+  const file = path.join(inline, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<body>',
+    '<body>\n  <img src="icons/icon16.png" imagesrcset="data:image/png;base64,iVBORw0KGgo= 2x" alt="">'), 'utf8');
+  const result = runBuild(inline);
+  assert.equal(result.ok, true,
+    `a data: URI in srcset is self-contained, not a package path (output: ${result.output.trim().split('\n').slice(0, 5).join(' | ')})`);
+}
+// ...while a genuine relative srcset candidate is still resolved.
+expectFailure('a relative srcset candidate pointing at a missing file', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<body>',
+    '<body>\n  <img src="icons/icon16.png" srcset="icons/nope.png 2x" alt="">'), 'utf8');
+}, /icons\/nope\.png \(srcset\)/);
+
+// ---------------------------------- regex literals are not string delimiters
+// `/['"]/` is ordinary in a text-handling module, but the old scanners had no
+// notion of regex literals: the quote inside one opened a "string" that never
+// closed, every later `export` vanished, and the build failed naming four
+// innocent importers instead of the file that contains the regex.
+{
+  const regexRepo = makeRepo();
+  const file = path.join(regexRepo, 'src', 'lib', 'ext.js');
+  const source = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, `const QUOTE_RE = /['"]/g;\nvoid QUOTE_RE;\n${source}`, 'utf8');
+  const result = runBuild(regexRepo);
+  assert.equal(result.ok, true,
+    `a quote inside a regex literal does not open a string (output: ${result.output.trim().split('\n').slice(0, 5).join(' | ')})`);
+}
+
+// ------------------------------ a quoted example is not a real dependency
+// The mask that protects the import scanner from string contents is not enough
+// for the i18n scan: a real `t('key')` argument *is* a string literal. Both must
+// keep working — the documented call is ignored, the real one is still checked.
+{
+  const quoted = makeRepo();
+  const file = path.join(quoted, 'src', 'options.js');
+  const source = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file,
+    'const HELP = "import { oldHelper } from \'./lib/ext.js\';";\n'
+    + 'const HINT = "call t(\'definitelyMissingKey\') to render";\n'
+    + 'void HELP; void HINT;\n' + source, 'utf8');
+  const result = runBuild(quoted);
+  assert.equal(result.ok, true,
+    `a string that quotes an import or a t() call is not code (output: ${result.output.trim().split('\n').slice(0, 5).join(' | ')})`);
+}
+// The same scan must still catch a real call in that same file.
+expectFailure('a real t() call with a missing key next to a quoted one', (repo) => {
+  const file = path.join(repo, 'src', 'options.js');
+  fs.appendFileSync(file,
+    '\nconst DOC = "call t(\'alsoMissing\') to render";\n'
+    + "void DOC;\nvoid t('definitelyMissingKey');\n", 'utf8');
+}, /Missing locale keys[\s\S]*definitelyMissingKey/);
+
+console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, root-absolute HTML references both accepted and rejected, renamed/missing export bindings and missing default exports, corrupt and mis-sized PNG icons, manifest references escaping the package, MV3-rejected CSP sources, remote script references, non-MV3 manifests, cross-locale placeholder parity, protocol-relative remote references in src, srcset and CSS url(), srcset candidate splitting that keeps a data: URI whole, regex literals containing quote characters, and that the remote-subresource, CSP and export checks do not reject navigation links, data: images, inline styles, commented-out imports, quoted import/t() examples, or default/multi-declarator exports)');

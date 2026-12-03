@@ -483,6 +483,52 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// The card's *name* is a second way to re-queue a failed task ("retry through a
+// proxy"), and it must honour the same one-shot guard as the Retry button.
+// `proxyMode` is derived from status + uris, so the name stays clickable after a
+// retry; without an explicit guard the dialog queued the same file a second time —
+// the exact duplicate the button's guard exists to prevent.
+{
+  const failed = {
+    gid: 'f4', status: 'error', errorCode: '1', totalLength: '0', completedLength: '0',
+    files: [{ path: '/dl/movie.mkv', uris: [{ uri: 'http://mirror/movie.mkv' }] }]
+  };
+  const env = await loadPopup({
+    messages: { toastAlreadyRetried: { message: 'already re-queued' } },
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, { f4: failed.files });
+      if (body.method === 'system.multicall') return dashboard({ stopped: [failed] });
+      return 'OK';
+    }
+  });
+  const nameOf = () => cardFor(env.dom.list, 'f4').children
+    .find((c) => c.classList.contains('task-head')).children
+    .find((c) => c.classList.contains('name'));
+
+  env.requests.length = 0;
+  // 1. The Retry button queues the download and arms the guard.
+  cardFor(env.dom.list, 'f4').children
+    .find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'retry').click();
+  await tick(10);
+  assert.equal(env.requests.filter((r) => r.body.method === 'aria2.addUri').length, 1,
+    'the first retry queues the download');
+
+  // 2. The name is still an active proxy affordance — that is what made the
+  //    bypass possible — and using it must not queue a second copy.
+  assert.equal(nameOf().dataset.act, 'proxy', 'the name remains clickable for a retryable task');
+  nameOf().click();
+  await tick(10);
+  const save = env.dom.proxySaveBtn;
+  assert.equal(save.disabled, false, 'the retry dialog opens armed');
+  save.click();
+  await tick(10);
+  assert.equal(env.requests.filter((r) => r.body.method === 'aria2.addUri').length, 1,
+    'retrying through the proxy dialog after a retry does not queue the file twice');
+  assert.equal(env.dom.toast.className, 'err', 'the refused second retry is reported, not silent');
+  env.close();
+}
+
 // A failed task whose only file entry is the download *directory* must not be
 // retried with out="downloads": that was a real bug that renamed the download.
 {
@@ -737,6 +783,67 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// A *partial* batch must not destroy the links that did not make it, and it must
+// say why. Clearing the box on a partial success destroyed the user's only copy of
+// a link aria2 had refused (or of a `file:///` line the extension never sent), and
+// the toast reported a flat "Added N links" with no hint that anything failed.
+{
+  const env = await loadPopup({
+    // The toast must carry aria2's own reason, so the real message text (with its
+    // placeholder mapping) is installed rather than the default empty catalogue.
+    messages: {
+      toastAddedManyPartial: {
+        message: 'Added $1 link(s); $2 kept in the box — $3',
+        placeholders: { 1: { content: '$1' }, 2: { content: '$2' }, 3: { content: '$3' } }
+      },
+      errUnsupportedUrl: { message: 'Unsupported link protocol' }
+    },
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall'
+        && body.params[0].every((c) => c.methodName === 'aria2.addUri')) {
+        // First link accepted, second refused by aria2 with a real message.
+        return [[`gid0`], { code: 1, message: 'Duplicate download' }];
+      }
+      return dashboard({});
+    }
+  });
+  env.requests.length = 0;
+  env.dom.uriInput.value = 'https://a.example/1.bin\nhttps://a.example/2.bin\nfile:///etc/passwd';
+  env.dom.addBtn.click();
+  await tick(10);
+  // Only the two supported links are sent; the local path is never handed over.
+  const batch = env.requests.find((r) => r.body.method === 'system.multicall'
+    && r.body.params[0].every((c) => c.methodName === 'aria2.addUri'));
+  assert.equal(batch.body.params[0].length, 2, 'the unsupported local path is not sent to aria2');
+  // Both leftovers stay editable in the box, in the order the user pasted them.
+  assert.equal(env.dom.uriInput.value, 'file:///etc/passwd\nhttps://a.example/2.bin',
+    'a rejected and an unsupported link are both kept in the input instead of being discarded');
+  assert.equal(env.dom.toast.className, 'err', 'a partial add is reported as a problem, not a plain success');
+  assert.match(env.dom.toast.textContent, /Duplicate download/,
+    'the toast carries aria2\'s own reason for the refused link');
+  env.close();
+}
+
+// When every supported link is accepted the box is cleared, as before.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall'
+        && body.params[0].every((c) => c.methodName === 'aria2.addUri')) {
+        return body.params[0].map((_, i) => [`gid${i}`]);
+      }
+      return dashboard({});
+    }
+  });
+  env.requests.length = 0;
+  env.dom.uriInput.value = 'https://a.example/1.bin\nhttps://a.example/2.bin';
+  env.dom.addBtn.click();
+  await tick(10);
+  assert.equal(env.dom.uriInput.value, '', 'a fully successful batch still clears the input');
+  assert.notEqual(env.dom.toast.className, 'err', 'a fully successful batch is not reported as an error');
+  env.close();
+}
+
 // A paste with nothing usable still reports the protocol error.
 {
   const env = await loadPopup({ rpcHandler: (body) => dashboard({}) });
@@ -747,6 +854,38 @@ async function tick(ms = 5) {
   assert.equal(env.requests.filter((r) => r.body.method === 'aria2.addUri').length, 0,
     'a paste of only unsupported schemes never reaches aria2');
   assert.equal(env.dom.toast.className, 'err', 'and it is reported as an error');
+  env.close();
+}
+
+// ------------------------------------------------------- dragging a plain link
+// `getDroppedLink()` documents a `text/plain` fallback, but `dragover` only
+// cancelled for `text/uri-list`/`Files`. A URL dragged out of a text editor (which
+// offers only `text/plain`) therefore never got its `drop` event: the browser
+// handled the drop and navigated the popup away. The overlay already promises a
+// download link, so both types must be claimed.
+{
+  const env = await loadPopup({ rpcHandler: (body) => dashboard({}) });
+  const dragEvent = (types) => ({
+    type: 'dragover',
+    dataTransfer: { types, getData: () => '' }
+  });
+  let prevented = 0;
+  const prevent = () => { prevented++; };
+  const fireDrag = (types) => {
+    const evt = { ...dragEvent(types), preventDefault: prevent };
+    env.document.dispatchEvent(evt);
+    return evt;
+  };
+  fireDrag(['text/plain']);
+  assert.equal(prevented, 1, 'a text/plain link drag is claimed, so a drop handler can run');
+  fireDrag(['text/uri-list']);
+  assert.equal(prevented, 2, 'a text/uri-list drag is still claimed');
+  fireDrag(['Files']);
+  assert.equal(prevented, 3, 'a file drag is still claimed');
+  // An unrelated payload is left to the browser: claiming it would swallow a drag
+  // the popup cannot do anything with.
+  fireDrag(['application/x-something']);
+  assert.equal(prevented, 3, 'an unrelated drag payload is not claimed');
   env.close();
 }
 
@@ -980,6 +1119,12 @@ async function tick(ms = 5) {
     'once the multi-file detail lands the card explains why Retry is unavailable');
   assert.equal(sizeElOf('multi').textContent, 'errCode',
     'the visible text stays the failure reason; only the title carries the explanation');
+  // `title` is hover-only, so the reason a multi-file torrent cannot be retried
+  // was invisible to keyboard and screen-reader users: there is no Retry button
+  // and no other element carrying the sentence. The card group exposes it as its
+  // accessible description instead.
+  assert.equal(cardFor(env.dom.list, 'multi').getAttribute('aria-description'), 'retryUnavailableMultiFile',
+    'the explanation for the missing Retry button is announced, not just hovered');
   env.close();
 }
 
@@ -1015,6 +1160,45 @@ async function tick(ms = 5) {
   for (let i = 0; i < 6; i++) await env.refresh();
   assert.equal(retryOf().display, '',
     'a non-string addUri result still lets the guard lift after RETRY_GRACE_POLLS');
+  env.close();
+}
+
+// The grace period is measured in POLLS, not render passes. `renderList()` runs
+// twice on any poll whose detail request returns something, so a counter
+// incremented inside `updateTaskNode()` advanced two steps per poll and released
+// the guard after ~2 polls instead of the documented 4 — re-enabling Retry while
+// the re-queued copy still existed.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        // Every detail request succeeds, so EVERY poll renders twice.
+        return detailResponse(body, { 'err-g': [{ path: '/d/g.bin', uris: [{ uri: 'http://h/g.bin' }] }] });
+      }
+      if (body.method === 'aria2.addUri') return 'new-gid-not-in-any-poll';
+      if (body.method === 'system.multicall') {
+        return dashboard({ stopped: [task('err-g', { status: 'error', errorCode: '1' })] });
+      }
+      return 'ok';
+    }
+  });
+  await tick();
+  const retryOf = () => readCard(cardFor(env.dom.list, 'err-g')).buttons.find((b) => b.act === 'retry');
+  const retryBtn = cardFor(env.dom.list, 'err-g').children
+    .find((c) => c.classList.contains('actions')).children.find((b) => b.dataset.act === 'retry');
+  retryBtn.dispatchEvent({ type: 'click', target: retryBtn });
+  await tick(20);
+  assert.equal(retryOf().display, 'none', 'the guard hides Retry right after queuing');
+
+  // Two polls is exactly the count at which a twice-per-poll counter would lift.
+  await env.refresh();
+  await env.refresh();
+  assert.equal(retryOf().display, 'none',
+    'the guard is still armed after two polls, even though each poll rendered twice');
+  // ...and it does lift, so the counter is not simply frozen.
+  for (let i = 0; i < 4; i++) await env.refresh();
+  assert.equal(retryOf().display, '',
+    'the guard still lifts once the full poll grace period has passed');
   env.close();
 }
 
@@ -1230,4 +1414,4 @@ async function tick(ms = 5) {
   env.close();
 }
 
-console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, and malformed RPC payload tolerance)');
+console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, and malformed RPC payload tolerance)');

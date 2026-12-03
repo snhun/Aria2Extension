@@ -345,6 +345,9 @@
   "toastRetried": {
     "message": "已重新加入下载队列"
   },
+  "toastAlreadyRetried": {
+    "message": "该任务已重新入队，如需再次重试请先删除新的下载任务。"
+  },
   "toastRetryFailed": {
     "message": "重试失败：$1",
     "placeholders": {
@@ -465,6 +468,9 @@
   "optCookiePermDenied": {
     "message": "未授予 Cookie 权限，已保持关闭状态"
   },
+  "optCookiePermPending": {
+    "message": "正在等待 Cookie 权限授权…"
+  },
   "optSaveBtn": {
     "message": "保存设置"
   },
@@ -533,6 +539,20 @@
     "placeholders": {
       "1": {
         "content": "$1"
+      }
+    }
+  },
+  "toastAddedManyPartial": {
+    "message": "已添加 $1 个链接，另有 $2 个保留在输入框 — $3",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      },
+      "2": {
+        "content": "$2"
+      },
+      "3": {
+        "content": "$3"
       }
     }
   },

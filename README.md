@@ -14,8 +14,8 @@
 - **智能下载拦截与降级保护**：Chromium 内核下通过 `onDeterminingFilename` 精准保留服务器返回的文件名；若 Aria2 RPC 不可达则自动恢复浏览器原生下载，支持最小拦截体积与排除域名配置。
 - **右键快捷发送**：网页任意链接右键即可发送至 Aria2 下载队列。
 - **灵活代理控制**：支持配置全局 HTTP/HTTPS 代理，或点击弹窗中“下载中 / 等待中 / 已暂停”的任务名称实时修改单任务代理。
-- **轻量任务管理**：支持一次粘贴多个链接批量入队；支持新建 HTTP / HTTPS / FTP / 磁力链接任务，也可把 `.torrent` 文件或下载链接直接拖进弹窗；暂停/继续、删除、一键清理**全部**已完成/已移除记录（出错记录会保留以便重试），出错任务直接显示 aria2 的失败原因，以及 RPC 连接测试与鉴权错误提示。
-- **批量操作与失败重试**：一键暂停 / 恢复全部任务；出错任务可一键重试（重试按钮在一次重试后隐藏，避免双击重复入队），也可点击任务名指定代理后重试，均沿用原链接与文件名重新入队。
+- **轻量任务管理**：支持一次粘贴多个链接批量入队（每个链接单独入队，不会被当成同一文件的镜像；部分失败时未入队的链接会留在输入框并显示 aria2 给出的原因）；支持新建 HTTP / HTTPS / FTP / 磁力链接任务，也可把 `.torrent` 文件或下载链接（含纯文本链接）直接拖进弹窗；暂停/继续、删除、一键清理**全部**已完成/已移除记录（出错记录会保留以便重试），出错任务直接显示 aria2 的失败原因，以及 RPC 连接测试与鉴权错误提示。
+- **批量操作与失败重试**：一键暂停 / 恢复全部任务；出错任务可一键重试（重试按钮在一次重试后隐藏，避免双击重复入队；经任务名指定代理重试同样受此保护），也可点击任务名指定代理后重试，均沿用原链接、文件名与下载目录重新入队。
 - **最小权限与隐私保护**：主机权限仅限 `http` / `https`（RPC 与 Cookie 是扩展唯一会主动发起的网络访问）；Cookie 转发默认关闭并采用 `optional_permissions` 按需动态申请，关闭时自动释放；无广告、无遥测。
 
 ### 使用前提
@@ -24,7 +24,7 @@
 ### 构建与发布
 - **GitHub Actions（纯手动触发）**：在仓库 `Actions -> Build Aria2Extension -> Run workflow` 手动运行，输出商店直传格式的 `Aria2-Download-Chromium.zip` 与 `Aria2-Download-Firefox.zip`（`manifest.json` 位于 ZIP 根目录）及 `SHA256SUMS.txt`。
 - **本地构建**：需 Node.js >= 18（无需 `npm install`），执行 `node scripts/build.mjs`。
-- **本地测试**：`npm test`（同样零依赖，8 个套件全部通过才退出 0）。构建脚本会在打包时校验：模块导出绑定是否与引用方一致、图标是否为声明尺寸的**完整** PNG（含结尾 IEND 块）、CSP 是否为 MV3 允许的取值、清单引用是否越出包根、`web_accessible_resources` 是否指向真实文件、页面/样式表中的每个相对引用（含未加引号属性、`srcset`、`url()`）是否存在且不含远程子资源、`<base href>` 是否被指向外部域、以及各语言占位符的**映射**是否一一对应（不只是键集合）。注释与字符串字面量不算引用，因此注释掉一段标记或写一句 `t('...')` 备忘不会误报构建失败。
+- **本地测试**：`npm test`（同样零依赖，8 个套件全部通过才退出 0）。构建脚本会在打包时校验：模块导出绑定是否与引用方一致、图标是否为声明尺寸的**完整** PNG（含结尾 IEND 块）、CSP 是否为 MV3 允许的取值、清单引用是否越出包根、`web_accessible_resources` 是否指向真实文件、页面/样式表中的每个相对引用（含未加引号属性、`srcset`、`url()`）是否存在且不含远程子资源（协议相对的 `//主机/…` 也算远程，会被拒绝；`srcset` 按 HTML 规范切分候选，因此内联 `data:` 图标不会被误判）、`<base href>` 是否被指向外部域、以及各语言占位符的**映射**是否一一对应（不只是键集合）。注释、字符串字面量与正则字面量都不算引用，因此注释掉一段标记、写一句 `t('...')` 备忘或写一个 `/['"]/` 正则都不会误报构建失败。
 
 ### 许可证
 本项目基于 MIT 许可证开源，详见 [LICENSE](LICENSE)。
@@ -41,8 +41,8 @@ A pure event-driven Manifest V3 background, no content scripts and no third-part
 - **Smart Download Interception with Fallback**: Uses `onDeterminingFilename` on Chromium browsers to preserve accurate server-provided filenames; automatically resumes native browser downloads if Aria2 RPC is unreachable. Supports minimum file size thresholds and domain exclusions.
 - **Context Menu Integration**: Right-click any link on a webpage to send it directly to Aria2.
 - **Flexible Proxy Control**: Supports global HTTP/HTTPS proxy settings and real-time per-task proxy editing by clicking any active, waiting, or paused task name in the popup.
-- **Streamlined Task Management**: Paste several links at once to queue them together; add HTTP, HTTPS, FTP, or Magnet links, or drop a `.torrent` file / download link onto the popup; pause/resume, delete, one-click cleanup of **all** completed/removed records (failed ones are kept so they can be retried), aria2's failure reason shown inline for errored tasks, plus built-in RPC connection testing and authentication diagnostics.
-- **Bulk Actions & Retry**: Pause or resume every task in one click; failed tasks can be re-queued from the popup (the retry button hides after one retry so a double-click cannot queue the file twice) — optionally through a proxy chosen on the spot — keeping their original URI and filename.
+- **Streamlined Task Management**: Paste several links at once to queue them together (each link is queued separately, never as a mirror of one file; when only some are accepted, the rest stay in the box with aria2's own reason); add HTTP, HTTPS, FTP, or Magnet links, or drop a `.torrent` file / download link (including a plain-text link) onto the popup; pause/resume, delete, one-click cleanup of **all** completed/removed records (failed ones are kept so they can be retried), aria2's failure reason shown inline for errored tasks, plus built-in RPC connection testing and authentication diagnostics.
+- **Bulk Actions & Retry**: Pause or resume every task in one click; failed tasks can be re-queued from the popup (the retry button hides after one retry so a double-click cannot queue the file twice — the proxy retry reached through the task name honours the same guard) — optionally through a proxy chosen on the spot — keeping their original URI, filename and download directory.
 - **Privacy-First Minimal Permissions**: Host access is limited to `http` / `https`, the only protocols the extension ever fetches (the RPC endpoint and cookies). Domain cookie forwarding is disabled by default and dynamically requests the optional `cookies` permission only when enabled, revoking it when disabled. Zero ads and zero telemetry.
 
 ### Prerequisite
@@ -51,7 +51,7 @@ This extension functions strictly as a browser controller and requires a running
 ### Build & Release
 - **GitHub Actions (Manual Trigger Only)**: Trigger via `Actions -> Build Aria2Extension -> Run workflow` to generate store-ready `Aria2-Download-Chromium.zip`, `Aria2-Download-Firefox.zip` (`manifest.json` at ZIP root), and `SHA256SUMS.txt`.
 - **Local Build**: Requires Node.js >= 18 (zero `npm install` needed); run `node scripts/build.mjs`.
-- **Local Test**: `npm test` (also dependency-free; it exits 0 only when all 8 suites pass). The build also validates, at packaging time: that every module export its importers bind actually exists, that each icon is a **complete** PNG of its declared size (terminating IEND included), that the CSP only uses values MV3 accepts, that no manifest reference escapes the package root, that every `web_accessible_resources` entry points at a real file, that every relative reference in a page or stylesheet (unquoted attributes, `srcset` and `url()` included) resolves and no remote subresource is pulled in, that `<base href>` does not point off-origin, and that each locale's placeholder **mapping** matches — not merely its key set. Comments and string literals are not references, so commenting out markup or leaving a `t('...')` reminder can no longer fail the build.
+- **Local Test**: `npm test` (also dependency-free; it exits 0 only when all 8 suites pass). The build also validates, at packaging time: that every module export its importers bind actually exists, that each icon is a **complete** PNG of its declared size (terminating IEND included), that the CSP only uses values MV3 accepts, that no manifest reference escapes the package root, that every `web_accessible_resources` entry points at a real file, that every relative reference in a page or stylesheet (unquoted attributes, `srcset` and `url()` included) resolves and no remote subresource is pulled in (a protocol-relative `//host/...` counts as remote and is rejected, and `srcset` is split per the HTML candidate algorithm so an inline `data:` icon is not mistaken for a missing file), that `<base href>` does not point off-origin, and that each locale's placeholder **mapping** matches — not merely its key set. Comments, string literals and regex literals are not references, so commenting out markup, leaving a `t('...')` reminder or writing a `/['"]/` regex can no longer fail the build.
 
 ### License
 Released under the [MIT License](LICENSE).

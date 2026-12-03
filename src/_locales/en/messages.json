@@ -345,6 +345,9 @@
   "toastRetried": {
     "message": "Task re-queued in Aria2."
   },
+  "toastAlreadyRetried": {
+    "message": "This task was already re-queued; delete the new download before retrying again."
+  },
   "toastRetryFailed": {
     "message": "Retry failed: $1",
     "placeholders": {
@@ -465,6 +468,9 @@
   "optCookiePermDenied": {
     "message": "Cookie permission was not granted; cookie forwarding remains off."
   },
+  "optCookiePermPending": {
+    "message": "Waiting for the cookie permission prompt…"
+  },
   "optSaveBtn": {
     "message": "Save Settings"
   },
@@ -533,6 +539,20 @@
     "placeholders": {
       "1": {
         "content": "$1"
+      }
+    }
+  },
+  "toastAddedManyPartial": {
+    "message": "Added $1 link(s); $2 kept in the box — $3",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      },
+      "2": {
+        "content": "$2"
+      },
+      "3": {
+        "content": "$3"
       }
     }
   },

@@ -274,6 +274,32 @@ function notify(title, message) {
   } catch {}
 }
 
+/**
+ * A 16-hex-digit gid, the form aria2 uses (GID is a 64-bit value printed as 16
+ * lowercase hex characters).
+ *
+ * A caller-chosen gid is what makes `addUri` answerable after a lost reply: if the
+ * request timed out, asking aria2 about this exact gid tells us whether the task
+ * exists. `crypto.getRandomValues` is available in both workers and pages.
+ */
+function makeClientGid() {
+  const bytes = new Uint8Array(8);
+  if (globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  let out = '';
+  for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
+  return out;
+}
+
+/**
+ * Queue one download and return the gid aria2 assigned.
+ *
+ * Throws when the task was definitively not created. A lost reply is reconciled
+ * before that decision, so a timeout never becomes a silent second copy.
+ */
 async function dispatchToAria2(url, { filename = '', referer = '', incognito = false, cookieStoreId = '' } = {}) {
   const cleanUrl = typeof url === 'string' ? url.trim() : '';
   if (!isSupportedDownloadUrl(cleanUrl)) throw new Error(t('errUnsupportedUrl'));
@@ -294,10 +320,37 @@ async function dispatchToAria2(url, { filename = '', referer = '', incognito = f
   const headers = await buildHeaders(cleanUrl, referer, cfg.forwardCookies, { incognito, cookieStoreId });
   if (headers.length) options.header = headers;
 
-  const gid = await rpc.addUri(cleanUrl, options);
+  // A client-chosen gid makes the add idempotent from our side: if the reply is
+  // lost, we can ask whether *this* task exists instead of guessing.
+  const wantedGid = makeClientGid();
+  options.gid = wantedGid;
+
+  let gid = '';
+  try {
+    const result = await rpc.addUri(cleanUrl, options);
+    gid = typeof result === 'string' ? result : '';
+  } catch (err) {
+    // Only a timeout is ambiguous. A refusal (bad option, unsupported URI, HTTP
+    // error) means the task was never created, so the caller must fall back.
+    if (!err?.isTimeout) throw err;
+    // The request was on the wire when our deadline fired. Ask aria2 whether it
+    // landed before deciding: a blind fallback downloads the file twice (once in
+    // aria2, once in the browser) and leaves the user with two copies.
+    let found = '';
+    try {
+      found = await rpc.findAddedGid(wantedGid, cleanUrl);
+    } catch {
+      // Could not even ask. Treat the add as landed so the browser copy is not
+      // kept alongside a task that probably exists — the duplicate risk is the
+      // worse failure, and the user can see and delete an unwanted aria2 task.
+      found = wantedGid;
+    }
+    if (!found) throw err;
+    gid = found;
+  }
   const label = filename || (cleanUrl.length > 60 ? `${cleanUrl.slice(0, 59)}…` : cleanUrl);
   notify(t('extName'), t('notifyAdded', label));
-  return typeof gid === 'string' ? gid : '';
+  return gid;
 }
 
 /**
@@ -452,17 +505,26 @@ async function handleApplyTaskProxy({ gid, proxy }) {
     // exactly the timeout path that motivates it.
     const apply = new AbortController();
     const applyTimer = setTimeout(() => apply.abort(), Math.max(REPAIR_MIN_MS, RESUME_BUDGET_MS));
+    // Whether the option was actually applied. A timeout here is *not* a refusal:
+    // `applyTimer` (1.2s) is shorter than the RPC's own timeout (3.5s), so any
+    // daemon that takes between the two has already received and applied
+    // `changeOption` — only the reply was cut off. aria2 pauses the group while it
+    // swaps `all-proxy`, so rejecting here skipped the resume repair on exactly
+    // the path that needs it and left a running task parked while the popup said
+    // "save failed". The timeout therefore falls through to the same
+    // "applied, but not confirmed" result the unreadable-status path returns.
+    let optionApplied = true;
     try {
       await rpc.changeOption(gid, { 'all-proxy': check.value }, apply.signal);
     } catch (err) {
-      // `rpc.call` deliberately rethrows the raw AbortError when *its own* signal
-      // was aborted (that is right for a page teardown, where the caller wants to
-      // know it was cancelled). Here the abort is our own deadline, so letting it
-      // through surfaced the untranslated internal string "Aborted" in the popup
-      // toast — and skipped the resume repair entirely, because the handler
-      // rejected before reaching it. Report a real timeout instead.
-      if (err?.name === 'AbortError') throw new Error(t('errTimeout'));
-      throw err;
+      // A timeout means "unknown", not "failed": keep going so the resume repair
+      // still runs. Any other error (an aria2 refusal, a transport failure before
+      // the request was sent) is a real failure and must surface.
+      if (err?.isTimeout || err?.name === 'AbortError') {
+        optionApplied = false;
+      } else {
+        throw err;
+      }
     } finally {
       clearTimeout(applyTimer);
     }
@@ -478,6 +540,13 @@ async function handleApplyTaskProxy({ gid, proxy }) {
     // `resumed === false`. Reporting `true` there told the user everything was
     // fine while the task could be sitting parked.
     if (!before) return { proxy: check.value, resumed: false };
+    // The option may or may not have landed, and the task may be parked: run the
+    // repair when we were confident it was active, and report the uncertainty
+    // rather than claiming success.
+    if (!optionApplied) {
+      const repaired = wasActive ? await ensureResumed(rpc, gid, Math.max(deadline, Date.now() + RESUME_BUDGET_MS)) : false;
+      return { proxy: check.value, resumed: repaired, unconfirmed: true };
+    }
     // `ensureResumed` gets a floor of its own, exactly like the repair does. The
     // shared deadline is taken *before* `getStatus`, so on a slow-but-healthy
     // daemon (600ms per call is ordinary for the remote setup the README
@@ -541,7 +610,31 @@ function shouldInterceptSync(item, parsedUrl, cfg) {
   return !(known && fileSize < minBytes);
 }
 
-async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecked = false) {
+/**
+ * Hand a download back to the browser and drop the aria2 copy, if any.
+ *
+ * Used by every path that decides the browser should keep the file. `holdSuggest`
+ * is true on the Chromium path, where the download was never paused and the
+ * listener releases it through `suggest()`; on the Firefox path it was paused and
+ * has to be resumed explicitly.
+ */
+async function fallBackToBrowser(item, gid, holdSuggest) {
+  // Drop the aria2 duplicate first: if this fails the user keeps both copies,
+  // which is recoverable; leaving the browser copy cancelled is not.
+  if (gid) {
+    // Never aim the cleanup at a *guessed* endpoint. `ensureConfig()` substitutes
+    // the factory defaults when storage is unreadable, and removing a gid from
+    // whatever daemon happens to answer there is the same fail-open the rest of
+    // this file refuses.
+    const cfg = await ensureConfig();
+    if (configKnown) await getRpcClient(cfg).remove(gid).catch(() => {});
+  }
+  if (!holdSuggest) {
+    await ext.downloads.resume(item.id).catch(() => {});
+  }
+}
+
+async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecked = false, isReleased = null) {
   if (!prechecked) {
     const cfg = await ensureConfig();
     if (!configKnown) return false;
@@ -565,6 +658,13 @@ async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecke
       incognito: Boolean(item.incognito),
       cookieStoreId: item.cookieStoreId || ''
     });
+    // The suggest() watchdog may have released the download to the browser while
+    // this was in flight. Cancelling it now would destroy a download the user can
+    // already see running, and the notification would still claim it was added.
+    if (isReleased?.()) {
+      await fallBackToBrowser(item, gid, holdSuggest);
+      return false;
+    }
     const canceled = await ext.downloads.cancel(item.id).then(() => true, () => false);
     if (canceled) {
       await ext.downloads.erase({ id: item.id }).catch(() => {});
@@ -572,21 +672,10 @@ async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecke
     }
     // The browser download survived the cancel: hand it back to the user and
     // drop the aria2 duplicate so the file is not downloaded twice.
-    if (gid) {
-      const cfg = await ensureConfig();
-      await getRpcClient(cfg).remove(gid).catch(() => {});
-    }
-    // Firefox paused it above, and a failed cancel is not a reason to keep it
-    // parked: with the aria2 copy gone, nobody would download the file. Chrome
-    // never paused it and hands it back through suggest() instead.
-    if (!holdSuggest) {
-      await ext.downloads.resume(item.id).catch(() => {});
-    }
+    await fallBackToBrowser(item, gid, holdSuggest);
     return false;
   } catch (err) {
-    if (!holdSuggest) {
-      await ext.downloads.resume(item.id).catch(() => {});
-    }
+    await fallBackToBrowser(item, '', holdSuggest);
     notify(t('notifyFallbackTitle'), t('notifyFallbackBody', getErrorMessage(err, t('errUnknown'))));
     return false;
   }
@@ -636,7 +725,13 @@ if (ext.downloads.onDeterminingFilename) {
       fn();
     };
     const watchdog = setTimeout(() => finish(safeSuggest), SUGGEST_WATCHDOG_MS);
-    interceptDownload(item, parsedUrl, true, warmChecked)
+    // `settled` means the download was already released to the browser (by the
+    // watchdog or by a previous outcome), so the interception must stop touching
+    // it. Without this, a watchdog release followed by a late `cancel()` left the
+    // user with a download that started and then vanished — while the
+    // "Task added" notification still claimed it was in aria2.
+    const isReleased = () => settled;
+    interceptDownload(item, parsedUrl, true, warmChecked, isReleased)
       .then((canceled) => finish(() => { if (!canceled) safeSuggest(); }), () => finish(safeSuggest));
     return true;
   });
@@ -647,6 +742,29 @@ if (ext.downloads.onDeterminingFilename) {
     if (!parsedUrl) return;
     const warmChecked = Boolean(cachedCfg);
     if (warmChecked && !shouldInterceptSync(item, parsedUrl, cachedCfg)) return;
-    interceptDownload(item, parsedUrl, false, warmChecked).catch(() => {});
+    // This path has no `suggest()` contract to hold open, but it *pauses* the
+    // download first, and between that pause and the `resume()`/`cancel()` that
+    // settles it sit unbounded awaits: the config read, the cookie permission
+    // check, `cookies.getAll()` and the RPC call. Only the RPC has its own
+    // timeout. Without a watchdog a hung cookie store or a service worker torn
+    // down mid-flight leaves the download paused for ever, with no aria2 task and
+    // no notification — the user just sees a download that never starts.
+    //
+    // The watchdog cannot simply cancel: the file may already be queued. Resuming
+    // is always safe (resuming an unpaused download is a no-op) and it restores
+    // the browser's own behaviour, which is the whole fallback promise.
+    let settled = false;
+    const watchdog = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      ext.downloads.resume(item.id).catch(() => {});
+    }, SUGGEST_WATCHDOG_MS);
+    const isReleased = () => settled;
+    interceptDownload(item, parsedUrl, false, warmChecked, isReleased)
+      .catch(() => {})
+      .finally(() => {
+        settled = true;
+        clearTimeout(watchdog);
+      });
   });
 }
