@@ -148,7 +148,16 @@ jobs:
           # $GITHUB_SHA — exactly the mismatch --target exists to prevent). A tag
           # pushed by hand, or left over after a deleted release, would silently
           # publish assets that do not match the commit they are tagged with.
-          if existing="$(git ls-remote --tags origin "refs/tags/v${VER}")"; then
+          # Capture the status instead of relying on `if cmd; then`. A transient
+          # DNS/network failure makes `ls-remote` non-zero, which would silently
+          # skip the whole tag check — disabling the guard exactly by the
+          # condition it exists to defend against — and then `gh release create
+          # --target` is ignored because the tag already exists.
+          if ! existing="$(git ls-remote --tags origin "refs/tags/v${VER}")"; then
+            echo "::error::Could not query the remote tags; refusing to release blind."
+            exit 1
+          fi
+          if [ -n "$existing" ]; then
             # Peel an annotated tag to its commit. For an annotated tag, `ls-remote`
             # on the plain ref prints the *tag object* id, never the commit, so
             # comparing it to $GITHUB_SHA rejected a correctly-placed tag with a SHA

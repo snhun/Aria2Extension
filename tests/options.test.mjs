@@ -150,4 +150,39 @@ async function loadOptions({ cfg = {}, storageGet = null } = {}) {
   page.close();
 }
 
-console.log('ALL TESTS PASSED: options (healthy load fills the form from stored settings and reports the manifest version, an unreadable config is surfaced and disables Save/Reset/fields instead of presenting the factory defaults as the stored values — the failure that would otherwise let a Save overwrite a real endpoint and secret, a transient read failure is retried and recovers the real configuration, Save rejects an invalid endpoint without writing, and Reset only repopulates the form without persisting)');
+// ------------------------- Save writes only what this page actually changed
+// A settings tab that has been open for a while used to write its whole load-time
+// snapshot, so it reverted an endpoint/secret changed in another tab and revoked a
+// cookie permission that tab had just obtained — while reporting "Settings saved".
+{
+  const page = await loadOptions({
+    cfg: { rpcUrl: 'http://a:6800/jsonrpc', rpcSecret: 'fromA', minSizeMB: 5, forwardCookies: false }
+  });
+  // Another tab changes the endpoint and secret behind this page's back.
+  Object.assign(page.env.chrome.store, { rpcUrl: 'http://b:2/jsonrpc', rpcSecret: 'rotatedByB' });
+  // This page only touches the minimum size.
+  page.byId('minSizeMB').value = '20';
+  page.click('saveBtn');
+  await settle(20);
+  assert.equal(page.env.chrome.store.minSizeMB, 20, 'the edited field is written');
+  assert.equal(page.env.chrome.store.rpcUrl, 'http://b:2/jsonrpc',
+    'the endpoint changed in another tab is not reverted');
+  assert.equal(page.env.chrome.store.rpcSecret, 'rotatedByB',
+    'the secret changed in another tab is not reverted');
+  page.close();
+}
+
+// ------------------------- an untouched page writes nothing at all
+{
+  const page = await loadOptions({ cfg: { rpcUrl: 'http://a:1/jsonrpc', minSizeMB: 5 } });
+  const writes = [];
+  const realSet = page.env.chrome.api.storage.local.set;
+  page.env.chrome.api.storage.local.set = async (patch) => { writes.push(patch); return realSet(patch); };
+  page.click('saveBtn');
+  await settle(20);
+  assert.deepEqual(writes, [], 'a Save with no edits writes nothing');
+  assert.equal(page.byId('msg').textContent, 'Settings saved', 'and still reports success');
+  page.close();
+}
+
+console.log('ALL TESTS PASSED: options (healthy load fills the form from stored settings and reports the manifest version, an unreadable config is surfaced and disables Save/Reset/fields instead of presenting the factory defaults as the stored values — the failure that would otherwise let a Save overwrite a real endpoint and secret, a transient read failure is retried and recovers the real configuration, Save rejects an invalid endpoint without writing, Reset only repopulates the form without persisting, a Save writes only the keys this page actually changed so a stale tab cannot revert the endpoint or secret set by another tab, and a Save with no edits writes nothing)');

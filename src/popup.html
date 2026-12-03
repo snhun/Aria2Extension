@@ -276,7 +276,7 @@
   </header>
 
   <div class="toolbar">
-    <input id="uriInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="popupUriPlaceholder" />
+    <input id="uriInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="popupUriPlaceholder" aria-label="URL" />
     <button id="pauseAllBtn" type="button" data-i18n="popupPauseAll" disabled>Pause all</button>
     <button id="addBtn" type="button" class="primary" data-i18n="popupAddBtn">Download</button>
   </div>
@@ -290,7 +290,8 @@
     <div class="dlg-title" id="proxyDlgTitle" data-i18n="proxyDlgTitle">Task Proxy Settings</div>
     <div class="dlg-sub" id="proxyTaskName"></div>
     <input id="taskProxyInput" type="text" autocomplete="off" spellcheck="false"
-           aria-describedby="proxyDlgHint proxyDlgErr" data-i18n-placeholder="proxyDlgPlaceholder" />
+           aria-describedby="proxyDlgHint proxyDlgErr" aria-labelledby="proxyDlgTitle"
+           data-i18n-placeholder="proxyDlgPlaceholder" />
     <!-- role=alert so a validation failure is announced, not just shown. -->
     <div class="dlg-err" id="proxyDlgErr" role="alert"></div>
     <div class="dlg-hint" id="proxyDlgHint" data-i18n="proxyDlgHint"></div>

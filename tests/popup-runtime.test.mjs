@@ -306,6 +306,70 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// -------------------------- a huge file list is not kept in the detail cache
+// `tellStatus` returns the whole `files` array, and a multi-file torrent can carry
+// thousands of entries (~450 KB for 5,000 — the very payload the poll stopped
+// requesting). Caching it verbatim put that back into a cache that lives as long
+// as the popup. Only the first entry, the count and the torrent name are read.
+{
+  const many = Array.from({ length: 500 }, (_, i) => ({
+    path: `/dl/big/part${i}.bin`,
+    uris: [{ uri: `https://seed/${i}.bin` }]
+  }));
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        return body.params[0].map(() => [{ files: many, bittorrent: { info: { name: 'big' } } }]);
+      }
+      if (body.method === 'system.multicall') {
+        return dashboard({ stopped: [task('big', { status: 'error', errorCode: '1', files: undefined })] });
+      }
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+  // The card is titled from `bittorrent.info.name`, so the detail still landed.
+  assert.equal(readCard(cardFor(env.dom.list, 'big')).name, 'big',
+    'the torrent name still comes from the detail');
+  // A 500-entry torrent is multi-file, so Retry stays hidden AND the reason is
+  // exposed — which needs the real count, not the compacted one-element array.
+  const card = cardFor(env.dom.list, 'big');
+  assert.equal(card.getAttribute('aria-description'), 'retryUnavailableMultiFile',
+    'the multi-file decision still uses the real file count after compaction');
+  const retry = readCard(card).buttons.find((b) => b.act === 'retry');
+  assert.equal(retry.display, 'none', 'a multi-file torrent still shows no Retry button');
+  env.close();
+}
+
+// A magnet anywhere in a multi-file set keeps the task retryable, and compaction
+// must still find it without keeping every entry.
+{
+  const files = [
+    { path: '/dl/a.bin', uris: [{ uri: 'https://seed/a.bin' }] },
+    { path: '/dl/b.bin', uris: [{ uri: 'magnet:?xt=urn:btih:deadbeef' }] }
+  ];
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return body.params[0].map(() => [{ files }]);
+      if (body.method === 'system.multicall') {
+        return dashboard({ stopped: [task('mag', { status: 'error', errorCode: '1', files: undefined })] });
+      }
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+  env.requests.length = 0;
+  cardFor(env.dom.list, 'mag').children
+    .find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'retry').click();
+  await tick(10);
+  const add = env.requests.find((r) => r.body.method === 'aria2.addUri');
+  assert.ok(add, 'a magnet found anywhere in the set makes the task retryable');
+  assert.deepEqual(add.body.params[0], ['magnet:?xt=urn:btih:deadbeef'],
+    'retry replays the magnet, which describes the whole torrent');
+  env.close();
+}
+
 // ------------------------------------------------------------ busy bookkeeping
 // While an action is in flight its card must not accept a second click, and a
 // card that is rebuilt by a poll in the meantime must come back disabled.
@@ -559,7 +623,59 @@ async function tick(ms = 5) {
   env.close();
 }
 
-// --------------------------------------------------------------- purge all
+// ------------------------ a retry whose reply is lost is not a failure
+// `rpc.js` documents that a timeout means the request was already on the wire
+// (`RpcError.isTimeout`). The popup ignored it and armed its duplicate guard only
+// on a successful reply, so a timed-out retry showed "Retry failed" with the
+// button still live — and the user's second click queued the file again.
+{
+  let addCalls = 0;
+  let wantedGid = '';
+  const failed = {
+    gid: 't1', status: 'error', errorCode: '1', totalLength: '0', completedLength: '0',
+    files: [{ path: '/dl/movie.mkv', uris: [{ uri: 'http://mirror/movie.mkv' }] }]
+  };
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, { t1: failed.files });
+      if (body.method === 'aria2.addUri') {
+        addCalls++;
+        wantedGid = body.params[1].gid;
+        // aria2 accepted the task but the reply never arrives.
+        return new Promise(() => {});
+      }
+      if (body.method === 'aria2.tellStatus') {
+        // The reconciliation finds the task the client-chosen gid named.
+        return { gid: body.params[0], status: 'active' };
+      }
+      // The re-queued task shows up in the next poll, so the guard stays armed
+      // (it only lifts once that gid has been missing for several polls).
+      return dashboard({
+        active: [task(wantedGid, { status: 'waiting' })],
+        stopped: [failed]
+      });
+    }
+  });
+  await tick(); await tick();
+  const retryBtn = () => cardFor(env.dom.list, 't1').children
+    .find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'retry');
+  retryBtn().click();
+  // Wait out the 3.5s RPC timeout plus the reconciliation.
+  await tick(4200);
+  assert.equal(addCalls, 1, 'the retry was sent once');
+  assert.equal(env.dom.toast.className, '',
+    'a reconciled retry is not reported as a failure (the request was on the wire)');
+  assert.match(String(wantedGid), /^[0-9a-f]{16}$/,
+    'the add carries a client-chosen gid, which is what makes the reply reconcilable');
+  // The guard is armed, so a second click is a no-op.
+  retryBtn().click();
+  await tick(50);
+  assert.equal(addCalls, 1, 'the second click does not queue the file again');
+  env.close();
+}
+
+// --------------------------------------------------------------- purge all// --------------------------------------------------------------- purge all
 {
   const env = await loadPopup({
     rpcHandler: (body) => {
@@ -1235,6 +1351,24 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// ------------------- an unreadable config never talks to a guessed daemon
+// Three failed reads used to fall back to DEFAULT_CONFIG and then *act* on it:
+// polling, adding and deleting against 127.0.0.1:6800 with no secret — the
+// documented default setup, so a local aria2 would have its queue shown and
+// mutated as if it were the user's. The background refuses to act on a guessed
+// config; the popup must agree.
+{
+  // Fail every read the page makes (it retries three times).
+  const env = await loadPopup({ rpcHandler: (body) => dashboard({}), storageFails: 99 });
+  env.dom.uriInput.value = 'https://example.com/big.iso';
+  env.dom.addBtn.click();
+  await tick(30);
+  assert.equal(env.requests.length, 0,
+    'no request is made to the factory endpoint when the config could not be read');
+  assert.equal(env.dom.toast.className, 'err', 'the refusal is reported to the user');
+  env.close();
+}
+
 // ------------------- a transient storage failure must not pin the defaults
 // `getConfig()` substitutes DEFAULT_CONFIG when storage is unreadable, which is
 // fine for a one-shot use but fatal for a value the popup then caches for its whole
@@ -1447,4 +1581,4 @@ async function tick(ms = 5) {
   env.close();
 }
 
-console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, an unconfirmed proxy change being reported as such instead of claimed as applied, and malformed RPC payload tolerance)');
+console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, an unconfirmed proxy change being reported as such instead of claimed as applied, a retry whose reply was lost being reconciled rather than reported as failed (so the duplicate guard still arms), a huge file list not being retained in the detail cache while the multi-file and magnet decisions keep working, an unreadable config never talking to a guessed daemon, and malformed RPC payload tolerance)');

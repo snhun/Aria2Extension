@@ -102,13 +102,37 @@ function buildDom(document) {
  * the client uses. `rpcHandler(entry)` receives the parsed JSON-RPC request and
  * returns the `result` payload.
  */
-export async function loadPopup({ messages = {}, manifest = { version: '1.0.0' }, rpcHandler, cfg = {} } = {}) {
+export async function loadPopup({
+  messages = {},
+  manifest = { version: '1.0.0' },
+  rpcHandler,
+  cfg = {},
+  /**
+   * Make `storage.local.get` reject this many times before working again.
+   *
+   * The popup retries the config read and must fail closed when it never
+   * succeeds; driving that needs the failure in place *before* the page loads,
+   * which is why it is an option here rather than a post-load patch.
+   */
+  storageFails = 0
+} = {}) {
   // The popup keeps running after this function returns: its polling loop and
   // async handlers resolve `document` at call time, so the fake globals stay
   // installed until the caller's close().
   const env = installBrowserEnv({ messages, manifest });
   const { document, chrome } = env;
   Object.assign(chrome.store, cfg);
+  if (storageFails > 0) {
+    let remaining = storageFails;
+    const realGet = chrome.api.storage.local.get;
+    chrome.api.storage.local.get = async (defaults) => {
+      if (remaining > 0) {
+        remaining--;
+        throw new Error('storage unavailable');
+      }
+      return realGet(defaults);
+    };
+  }
   const dom = buildDom(document);
 
   // Track the popup's timers so teardown can be asserted rather than assumed: a

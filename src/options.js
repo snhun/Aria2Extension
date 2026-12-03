@@ -75,12 +75,37 @@ document.addEventListener('DOMContentLoaded', async () => {
   fields.forEach(k => { els[k].value = cfg[k] ?? ''; });
   checks.forEach(k => { els[k].checked = Boolean(cfg[k]); });
 
+  // The values this page started from. Save writes only the keys whose *current*
+  // form value differs from this snapshot, so a settings tab that has been open
+  // for a while cannot revert a change made in another tab (or revoke a cookie
+  // permission that tab just obtained) while reporting "Settings saved".
+  const loaded = { ...cfg };
+
+  const saveBtn = document.getElementById('saveBtn');
+  const testBtn = document.getElementById('testBtn');
+  const resetBtn = document.getElementById('resetBtn');
+
+  // Two independent reasons to keep Save disabled, plus one function that folds
+  // them into the button's state. A single flag was written by both the save
+  // handler and the cookie-permission handler, so whichever `finally` ran last
+  // re-enabled the button — and a Save issued in that window wrote a snapshot
+  // that a still-in-flight earlier Save then overwrote.
+  let saving = false;
+  let cookiePromptOpen = false;
+  const syncSaveEnabled = () => {
+    saveBtn.disabled = saving || cookiePromptOpen;
+  };
+
   const cookieCheck = els.forwardCookies;
   // Drop a stored `true` that the browser will not honour: the permission was
   // revoked outside this page. The stored value is left alone so a later Save
   // does not silently rewrite the user's choice.
   if (cookieCheck.checked && !(await hasCookiePermission())) {
+    // Say so: the box is about to show "off" for a setting the user turned on,
+    // and the next Save (of anything) will store `forwardCookies:false`. Leaving
+    // this silent made that write look like the user's own choice.
     cookieCheck.checked = false;
+    setMsg(t('optCookiePermDenied'), true);
   }
   // NOTE: a granted-but-unused permission is deliberately NOT revoked here.
   // `permissions.remove` is extension-wide, so revoking on load would race a
@@ -107,7 +132,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // is on screen (seconds). Save/Reset bail out while the checkbox is disabled
     // to avoid racing the grant, so without a message a click in that window did
     // nothing at all: no write, no feedback, not even a disabled button.
-    saveBtn.disabled = true;
+    cookiePromptOpen = true;
+    syncSaveEnabled();
     setMsg(t('optCookiePermPending'));
     try {
       const granted = await ext.permissions.request({ permissions: ['cookies'] });
@@ -122,13 +148,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       setMsg(t('optCookiePermDenied'), true);
     } finally {
       cookieCheck.disabled = false;
-      saveBtn.disabled = false;
+      cookiePromptOpen = false;
+      syncSaveEnabled();
     }
   });
-
-  const saveBtn = document.getElementById('saveBtn');
-  const testBtn = document.getElementById('testBtn');
-  const resetBtn = document.getElementById('resetBtn');
 
   const versionEl = document.getElementById('version');
   try {
@@ -170,7 +193,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       return setMsg(t('optSaveInvalidMinSize'), true);
     }
 
-    saveBtn.disabled = true;
+    saving = true;
+    syncSaveEnabled();
     try {
       next.globalProxy = proxyCheck.value;
       els.rpcUrl.value = next.rpcUrl;
@@ -185,8 +209,6 @@ document.addEventListener('DOMContentLoaded', async () => {
           els.forwardCookies.checked = false;
           cookiePermMissing = true;
         }
-      } else {
-        await revokeCookiePermission();
       }
 
       next.minSizeMB = clampMinSizeMB(next.minSizeMB);
@@ -194,12 +216,27 @@ document.addEventListener('DOMContentLoaded', async () => {
       els.minSizeMB.value = next.minSizeMB;
       els.pollIntervalMs.value = next.pollIntervalMs;
 
-      await saveConfig(next);
+      // Write only what actually differs from what this page loaded. Writing the
+      // whole snapshot made a stale tab authoritative over keys it never touched.
+      const patch = {};
+      for (const k of [...fields, ...checks]) {
+        if (next[k] !== loaded[k]) patch[k] = next[k];
+      }
+      if (Object.keys(patch).length) await saveConfig(patch);
+
+      // Release the permission only when the user really turned forwarding off
+      // in *this* page (i.e. the change is part of what is being written). Doing
+      // it whenever the box is merely unchecked revoked a grant made in another
+      // tab, and did so before the write was known to succeed.
+      if (!next.forwardCookies && Object.hasOwn(patch, 'forwardCookies')) {
+        await revokeCookiePermission();
+      }
       setMsg(cookiePermMissing ? t('optCookiePermDenied') : t('optSaved'), cookiePermMissing);
     } catch (err) {
       setMsg(getErrorMessage(err, t('errUnknown')), true);
     } finally {
-      saveBtn.disabled = false;
+      saving = false;
+      syncSaveEnabled();
     }
   });
 

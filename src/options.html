@@ -27,14 +27,18 @@
       font-weight: 600;
     }
     .title img { width: 28px; height: 28px; border-radius: 7px; }
-    label { display: block; margin-top: 14px; font-weight: 600; font-size: 13px; }
+    /* Each field is a block so the spacing that used to come from a wrapping
+       <label> survives; the label itself is now a separate element associated by
+       `for`, which keeps the hint out of the field's accessible name. */
+    .field { margin-top: 14px; }
+    label { display: block; font-weight: 600; font-size: 13px; }
     .hint { font-size: 12px; color: var(--muted); font-weight: 400; margin-top: 3px; }
     input[type="text"], input[type="password"], input[type="number"], textarea {
       padding: 8px 10px;
       margin-top: 5px;
       font-size: 13px;
     }
-    .row { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 13px; cursor: pointer; }
+    .row { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 13px; cursor: pointer; font-weight: 400; }
     .btns { display: flex; align-items: center; gap: 10px; margin-top: 22px; }
     button {
       padding: 8px 16px;
@@ -71,31 +75,39 @@
       <span data-i18n="optionsHeading">Aria2 Download Settings</span>
     </div>
 
-    <label><span data-i18n="optRpcUrl">RPC Endpoint URL</span>
-      <input id="rpcUrl" type="text" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:6800/jsonrpc" />
-      <div class="hint" data-i18n="optRpcUrlHint"></div>
-    </label>
+    <div class="field">
+      <label for="rpcUrl" data-i18n="optRpcUrl">RPC Endpoint URL</label>
+      <input id="rpcUrl" type="text" autocomplete="off" spellcheck="false"
+             placeholder="http://127.0.0.1:6800/jsonrpc" aria-describedby="rpcUrlHint" />
+      <div class="hint" id="rpcUrlHint" data-i18n="optRpcUrlHint"></div>
+    </div>
 
-    <label><span data-i18n="optRpcSecret">RPC Secret Token</span>
+    <div class="field">
+      <label for="rpcSecret" data-i18n="optRpcSecret">RPC Secret Token</label>
       <input id="rpcSecret" type="password" autocomplete="new-password" spellcheck="false" data-i18n-placeholder="optRpcSecretPlaceholder" />
-    </label>
+    </div>
 
-    <label><span data-i18n="optGlobalProxy">Global Proxy URL (HTTP / HTTPS)</span>
-      <input id="globalProxy" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="optGlobalProxyPlaceholder" />
-      <div class="hint" data-i18n="optGlobalProxyHint"></div>
-    </label>
+    <div class="field">
+      <label for="globalProxy" data-i18n="optGlobalProxy">Global Proxy URL (HTTP / HTTPS)</label>
+      <input id="globalProxy" type="text" autocomplete="off" spellcheck="false"
+             data-i18n-placeholder="optGlobalProxyPlaceholder" aria-describedby="globalProxyHint" />
+      <div class="hint" id="globalProxyHint" data-i18n="optGlobalProxyHint"></div>
+    </div>
 
-    <label><span data-i18n="optMinSize">Minimum Intercept File Size (MB)</span>
+    <div class="field">
+      <label for="minSizeMB" data-i18n="optMinSize">Minimum Intercept File Size (MB)</label>
       <input id="minSizeMB" type="number" min="0" max="1048576" step="any" />
-    </label>
+    </div>
 
-    <label><span data-i18n="optPollInterval">Popup Refresh Interval (ms)</span>
+    <div class="field">
+      <label for="pollIntervalMs" data-i18n="optPollInterval">Popup Refresh Interval (ms)</label>
       <input id="pollIntervalMs" type="number" min="500" max="60000" step="100" />
-    </label>
+    </div>
 
-    <label><span data-i18n="optExcludedDomains">Excluded Domains (one per line)</span>
+    <div class="field">
+      <label for="excludedDomains" data-i18n="optExcludedDomains">Excluded Domains (one per line)</label>
       <textarea id="excludedDomains" rows="4" spellcheck="false"></textarea>
-    </label>
+    </div>
 
     <label class="row"><input id="interceptEnabled" type="checkbox" /><span data-i18n="optInterceptEnabled"></span></label>
     <label class="row"><input id="forwardCookies" type="checkbox" /><span data-i18n="optForwardCookies"></span></label>

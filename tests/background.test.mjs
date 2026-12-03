@@ -324,6 +324,21 @@ const scenarios = {
     const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
     return { resp, calls, requests };
   },
+  proxyBothHang: async () => {
+    // Both the status read and changeOption miss their deadlines. Nothing is
+    // known: the option may or may not have landed. The reply must say so —
+    // reporting a plain "not resumed" made the popup tell the user to press
+    // Resume, which aria2 rejects for an active task.
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      return new Promise((_, reject) => {
+        i.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+    };
+    const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
+    return { resp, calls, requests };
+  },
   proxyChangeOptionSlow: async () => {
     // changeOption is slower than its own deadline but well under the RPC timeout.
     // The abort is OUR deadline, so the reply must be a translated timeout, never
@@ -705,6 +720,13 @@ const methods = (requests) => requests.map((r) => r.body.method);
     'a task already reading "active" needs no unpause');
   assert.equal(r.resp.resumed, true,
     'the resume state is still confirmed after the timeout instead of being skipped');
+}
+{
+  const r = runScenario('proxyBothHang', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.resp.ok, true, 'an unreadable status plus a lost changeOption reply is not a hard failure');
+  assert.equal(r.resp.unconfirmed, true,
+    'the reply marks the outcome unknown even when the status read failed first');
+  assert.equal(r.resp.resumed, false, 'and it does not claim the task was resumed');
 }
 {
   const r = runScenario('proxySlowButHealthy', { storage: { interceptEnabled: true, minSizeMB: 10 } });

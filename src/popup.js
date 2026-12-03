@@ -100,6 +100,8 @@ let lastMessageKey = '';
 let lastStatKey = '';
 let lastStatOffline = null;
 let storageChangedDuringInit = false;
+// False while `currentCfg` is a substitute for a config that could not be read.
+let configKnown = true;
 let pauseAllMode = '';
 let dom = null;
 /**
@@ -319,10 +321,52 @@ function getTaskName(task) {
 // staying well above the 60 rows the popup can render.
 const DETAIL_BATCH_SIZE = 50;
 
-/** A detail answer that can actually name a task / build a retry. */
-function isUsableDetail(detail) {
+/**
+ * Reduce a `files` answer to the parts the card actually reads.
+ *
+ * `tellStatus` returns the *whole* file list, and a multi-file torrent can carry
+ * thousands of entries (the project's own figure: ~450 KB for 5,000 files). The
+ * poll deliberately stopped requesting it; keeping the full answer here would
+ * put the same payload back into a cache that lives as long as the popup, which
+ * for a few failed torrents reached several MB.
+ *
+ * The card needs only: the first entry (name, path, uris — for the title and for
+ * Retry), the total file count (to decide whether a multi-file torrent can be
+ * retried at all), and `bittorrent.info.name`. Every entry's `uris` is kept only
+ * when it could be a magnet, because a magnet URI describes the whole torrent and
+ * is the one case where a multi-file task is retryable.
+ *
+ * Returns `null` when the answer cannot name a task or build a retry.
+ */
+function compactDetail(detail) {
   const files = detail?.files;
-  return Array.isArray(files) && files.length > 0 && files[0] && typeof files[0] === 'object';
+  if (!Array.isArray(files) || !files.length || !files[0] || typeof files[0] !== 'object') return null;
+  const first = files[0];
+  const firstUris = Array.isArray(first.uris)
+    ? first.uris.map((entry) => ({ uri: text(entry?.uri) })).filter((entry) => entry.uri)
+    : [];
+  // A magnet anywhere in the set makes the whole task retryable, so the search
+  // happens once here rather than on every render pass.
+  let magnet = firstUris.find((entry) => /^magnet:/i.test(entry.uri))?.uri ?? '';
+  if (!magnet) {
+    for (let i = 1; i < files.length && !magnet; i++) {
+      const uris = Array.isArray(files[i]?.uris) ? files[i].uris : [];
+      magnet = uris.map((entry) => text(entry?.uri)).find((uri) => /^magnet:/i.test(uri)) ?? '';
+    }
+  }
+  return {
+    // A one-element array keeps every existing `task.files[0]` read working while
+    // `fileCount` carries the real total for the multi-file retry decision.
+    files: [{ path: text(first.path), uris: firstUris }],
+    fileCount: files.length,
+    magnet,
+    bittorrent: detail?.bittorrent
+  };
+}
+
+/** A cached detail that can actually name a task / build a retry. */
+function isUsableDetail(detail) {
+  return Boolean(detail && Array.isArray(detail.files) && detail.files.length);
 }
 
 /**
@@ -412,12 +456,79 @@ function toBase64(bytes) {
 
 const MAX_TORRENT_BYTES = 8 * 1024 * 1024;
 
+// The worker's proxy handler budgets itself at ~1.2s per request with a 3.5s
+// RPC timeout, so a reply that takes longer than this is not coming.
+const SEND_MESSAGE_TIMEOUT_MS = 8000;
+
+/**
+ * Reject if `promise` has not settled within `ms`.
+ *
+ * Used for `runtime.sendMessage`, which has no timeout: a worker that never
+ * answers leaves the caller awaiting for ever.
+ */
+function withTimeout(promise, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(t('errTimeout'))), ms);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (err) => { clearTimeout(timer); reject(err); }
+    );
+  });
+}
+
 /** Options for a manual add: the global proxy, when one is configured. */
 function buildAddOptions(proxyRaw = currentCfg?.globalProxy) {
   const options = {};
   const proxy = getSafeProxy(proxyRaw);
   if (proxy) options['all-proxy'] = proxy;
   return options;
+}
+
+/** A 16-hex gid, the shape aria2 uses for `--gid`. */
+function makeClientGid() {
+  const bytes = new Uint8Array(8);
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  let out = '';
+  for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
+  return out;
+}
+
+/**
+ * Queue one download, treating a lost reply as "unknown" rather than "failed".
+ *
+ * `rpc.js` documents that a timeout means the request was already on the wire, so
+ * the daemon may have created the task (`RpcError.isTimeout`). The popup ignored
+ * that and used a bare `addUri` on both of its dispatch paths, arming the
+ * duplicate guard only after a *successful* reply. So a retry whose reply was lost
+ * showed "Retry failed", left the Retry button live, and the user's second click
+ * queued the file a second time — the duplicate the guard exists to prevent.
+ *
+ * The fix is the same one the background already uses: choose the gid up front so
+ * a lost reply can be reconciled, and only report failure when aria2 confirms the
+ * task does not exist.
+ *
+ * Returns the gid, or '' when aria2 definitively has no such task.
+ */
+async function addDownload(client, uris, options = {}) {
+  const wantedGid = makeClientGid();
+  try {
+    const gid = await client.addUri(uris, { ...options, gid: wantedGid });
+    return typeof gid === 'string' ? gid : '';
+  } catch (err) {
+    if (!err?.isTimeout) throw err;
+    // Ambiguous: ask aria2 whether the task landed. A failed probe keeps the
+    // conservative reading — the add is *not* reported as failed, because the
+    // request was on the wire and a second attempt is what creates the duplicate.
+    let found = '';
+    try {
+      found = await client.findAddedGid(wantedGid);
+    } catch {
+      throw err;
+    }
+    if (!found) throw err;
+    return found;
+  }
 }
 
 /**
@@ -662,9 +773,17 @@ function updateTaskNode(ref, task) {
   // re-queuing it restores everything. Everything else stays non-retryable, and
   // the button explains why instead of simply not existing.
   const files = Array.isArray(task.files) ? task.files : [];
-  const allUris = files.flatMap((f) => (Array.isArray(f?.uris) ? f.uris.map((e) => text(e?.uri)) : []));
-  const magnetUri = allUris.find((uri) => /^magnet:/i.test(uri)) ?? '';
-  const singleFile = files.length === 1;
+  // `fileCount` is the real total when the task carries a compacted detail (which
+  // keeps only `files[0]`); a raw poll answer has no such key, so fall back to the
+  // array it actually provided.
+  const fileCount = Number.isInteger(task.fileCount) ? task.fileCount : files.length;
+  // The magnet is precomputed by `compactDetail()` so a 5,000-entry list is not
+  // re-scanned on every render pass; a raw answer still has to be searched.
+  const magnetUri = typeof task.magnet === 'string'
+    ? task.magnet
+    : files.flatMap((f) => (Array.isArray(f?.uris) ? f.uris.map((e) => text(e?.uri)) : []))
+      .find((uri) => /^magnet:/i.test(uri)) ?? '';
+  const singleFile = fileCount === 1;
   const uris = status !== 'error'
     ? []
     : (magnetUri
@@ -676,7 +795,7 @@ function updateTaskNode(ref, task) {
   const canRetry = uris.length > 0;
   // Tell the user why a failed multi-file torrent cannot be retried, rather than
   // leaving them with a missing button and no explanation.
-  const retryBlocked = status === 'error' && !canRetry && files.length > 1;
+  const retryBlocked = status === 'error' && !canRetry && fileCount > 1;
   // live = edit the running task through aria2.changeOption;
   // retry = re-queue the failed task through the chosen proxy.
   const proxyMode = EDITABLE_STATUSES.has(status) ? 'live' : (canRetry ? 'retry' : 'none');
@@ -1050,6 +1169,14 @@ async function refreshOnce() {
     flushRefreshWaiters();
     return;
   }
+  // Never poll a guessed endpoint: it would render another daemon's queue (the
+  // default setup is a local aria2 on 127.0.0.1:6800) as if it were the user's,
+  // and the cards' buttons act on it.
+  if (!configKnown) {
+    showMessageState(t('errConfigUnavailable'), true, () => triggerRefresh());
+    flushRefreshWaiters();
+    return;
+  }
   isPolling = true;
   needImmediateRefresh = false;
   clearTimeout(pollTimer);
@@ -1200,7 +1327,13 @@ async function refreshOnce() {
           // not overwrite whatever the poll already provided.
           const cachedFiles = Array.isArray(cachedDetail?.files) ? cachedDetail.files : null;
           const taskForRender = cachedFiles
-            ? { ...item, files: cachedFiles, bittorrent: item.bittorrent ?? cachedDetail.bittorrent }
+            ? {
+              ...item,
+              files: cachedFiles,
+              fileCount: cachedDetail.fileCount,
+              magnet: cachedDetail.magnet,
+              bittorrent: item.bittorrent ?? cachedDetail.bittorrent
+            }
             : item;
           updateTaskNode(ref, taskForRender);
         } catch {
@@ -1275,7 +1408,7 @@ async function refreshOnce() {
             // Only a *usable* answer ends the retrying. An empty `files` array is
             // a legitimate "not ready yet" answer and must be asked again, but it
             // must not be re-asked forever either — it is charged as a miss below.
-            fileDetails.set(gid, detail);
+            fileDetails.set(gid, compactDetail(detail));
             detailAttempts.delete(gid);
             gained = true;
           } else {
@@ -1406,6 +1539,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
   storageChangedDuringInit = false;
+  // Whether the config below is the user's real settings or a substitute for a
+  // read that never succeeded. The popup used to fall back to DEFAULT_CONFIG and
+  // then *act* on it — polling, adding, deleting and purging against
+  // `127.0.0.1:6800` with no secret, i.e. whatever daemon happens to listen there
+  // (the documented default setup). The background refuses to act on a guessed
+  // config (`configKnown`); this makes the popup agree with it instead of showing
+  // and mutating the wrong daemon's queue.
+  configKnown = Boolean(loadedCfg);
   if (!loadedCfg) loadedCfg = { ...DEFAULT_CONFIG };
   if (isClosing) return;
   currentCfg = loadedCfg;
@@ -1437,6 +1578,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     if (!rpc || busyGids.has(ref.gid)) return;
+    // A guessed endpoint must never receive a mutation. `refreshOnce` already
+    // stops polling when the config is unknown; this covers the click paths.
+    if (!configKnown) {
+      showToast(t('errConfigUnavailable'), true);
+      return;
+    }
     const activeRpc = rpc;
     setCardBusy(ref.gid, true);
     try {
@@ -1445,12 +1592,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         const options = buildAddOptions();
         if (ref.retryOut) options.out = ref.retryOut;
         if (ref.retryDir) options.dir = ref.retryDir;
-        const newGid = await activeRpc.addUri(ref.uris, options);
+        // `addDownload` reconciles a lost reply instead of reporting failure, so
+        // a timeout cannot leave the guard unarmed while the task actually exists.
+        const newGid = await addDownload(activeRpc, ref.uris, options);
         // The failed record stays in aria2's stopped list until the user deletes
         // it, so without this the card looks untouched and a normal double-click
         // queues the same file twice. Remember *which* gid was queued so the
         // guard lifts as soon as that download is gone.
-        ref.retriedGid = typeof newGid === 'string' && newGid ? newGid : `?${ref.gid}`;
+        ref.retriedGid = newGid || `?${ref.gid}`;
         ref.retriedSeen = 0;
         ref.canRetry = false;
         ref.retryBtn.style.display = 'none';
@@ -1501,6 +1650,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   dom.pauseAllBtn.addEventListener('click', async () => {
     if (isClosing || !rpc || dom.pauseAllBtn.disabled || pauseAllMode === 'idle') return;
+    if (!configKnown) {
+      showToast(t('errConfigUnavailable'), true);
+      return;
+    }
     const mode = pauseAllMode;
     const activeRpc = rpc;
     dom.pauseAllBtn.disabled = true;
@@ -1524,6 +1677,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   dom.purgeBtn.addEventListener('click', async () => {
     if (isClosing || !rpc || dom.purgeBtn.disabled) return;
+    if (!configKnown) {
+      showToast(t('errConfigUnavailable'), true);
+      return;
+    }
     const activeRpc = rpc;
     dom.purgeBtn.disabled = true;
     try {
@@ -1552,6 +1709,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   /** Queue one link in aria2; shared by the input box and dropped links. */
   async function addLink(url) {
     if (isClosing || !rpc) return false;
+    if (!configKnown) {
+      showToast(t('errConfigUnavailable'), true);
+      return false;
+    }
     const clean = typeof url === 'string' ? url.trim() : '';
     if (!clean) return false;
     if (!isSupportedDownloadUrl(clean)) {
@@ -1559,7 +1720,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       return false;
     }
     try {
-      await rpc.addUri(clean, buildAddOptions());
+      // Same reconciliation as the retry path: a lost reply must not invite a
+      // second press that queues the file twice.
+      await addDownload(rpc, clean, buildAddOptions());
       showToast(t('toastAdded'));
       triggerRefresh();
       return true;
@@ -1795,10 +1958,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         const options = buildAddOptions(proxyVal);
         if (liveRef.retryOut) options.out = liveRef.retryOut;
         if (liveRef.retryDir) options.dir = liveRef.retryDir;
-        const newGid = await rpc.addUri(uris, options);
+        const newGid = await addDownload(rpc, uris, options);
         // Same duplicate guard as the plain retry: this branch re-queues too, so
         // it has to arm the flag or a double-click here still queues twice.
-        liveRef.retriedGid = typeof newGid === 'string' && newGid ? newGid : `?${gid}`;
+        liveRef.retriedGid = newGid || `?${gid}`;
         liveRef.retriedSeen = 0;
         liveRef.canRetry = false;
         liveRef.retryBtn.style.display = 'none';
@@ -1813,11 +1976,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     try {
-      const resp = await ext.runtime.sendMessage({
-        type: 'applyTaskProxy',
-        gid,
-        proxy: proxyVal
-      });
+      // `sendMessage` has no timeout of its own: if the worker never answers (a
+      // hung storage read inside it), the await never settles, the `finally`
+      // below never runs, and that card's buttons stay disabled for the life of
+      // the popup with no explanation. Bound it.
+      const resp = await withTimeout(
+        ext.runtime.sendMessage({ type: 'applyTaskProxy', gid, proxy: proxyVal }),
+        SEND_MESSAGE_TIMEOUT_MS
+      );
       if (!resp?.ok) {
         throw new Error(resp?.error || t('errUnknown'));
       }

@@ -544,14 +544,24 @@ async function handleApplyTaskProxy({ gid, proxy }) {
     // `changeOption` and restarts it itself, and the popup only warns on
     // `resumed === false`. Reporting `true` there told the user everything was
     // fine while the task could be sitting parked.
-    if (!before) return { proxy: check.value, resumed: false };
     // The option may or may not have landed, and the task may be parked: run the
     // repair when we were confident it was active, and report the uncertainty
     // rather than claiming success.
+    //
+    // This must be checked BEFORE the unreadable-status branch. That branch used
+    // to return first, so a run where `getStatus` failed *and* `changeOption`'s
+    // reply was lost came back as a plain `{resumed:false}` with no `unconfirmed`
+    // — and the popup then said "applied, but the task could not be resumed,
+    // please resume it manually" for an operation the worker itself logs as
+    // unknown. Pressing Resume on an active task is an aria2 error, so that
+    // advice can be actively wrong.
     if (!optionApplied) {
-      const repaired = wasActive ? await ensureResumed(rpc, gid, Math.max(deadline, Date.now() + RESUME_BUDGET_MS)) : false;
+      const repaired = wasActive && before
+        ? await ensureResumed(rpc, gid, Math.max(deadline, Date.now() + RESUME_BUDGET_MS))
+        : false;
       return { proxy: check.value, resumed: repaired, unconfirmed: true };
     }
+    if (!before) return { proxy: check.value, resumed: false };
     // `ensureResumed` gets a floor of its own, exactly like the repair does. The
     // shared deadline is taken *before* `getStatus`, so on a slow-but-healthy
     // daemon (600ms per call is ordinary for the remote setup the README
