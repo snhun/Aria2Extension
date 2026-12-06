@@ -10,7 +10,7 @@
  * The module is imported with no browser globals installed, so `ext` is
  * `undefined`. That is deliberate: every helper tested here is pure and must
  * stay usable (and testable) outside a browser. The three wrappers that *do*
- * touch `ext` (getConfig / saveConfig / hasCookiePermission) are covered at the
+ * touch `ext` (readConfig / saveConfig / hasCookiePermission) are covered at the
  * bottom against a second module instance with a fake `chrome` global.
  */
 import assert from 'node:assert/strict';
@@ -34,7 +34,7 @@ import {
   sanitizeHeaderValue,
   getErrorMessage,
   hasConfigChanges,
-  getConfig
+  readConfig
 } from '../src/lib/ext.js';
 import { t } from '../src/lib/i18n.js';
 
@@ -285,6 +285,16 @@ assert.deepEqual([...parseExcludedDomains('localhost\n127.0.0.1\n# internal: nas
   'a trailing comment line does not add the hosts it mentions');
 assert.deepEqual([...parseExcludedDomains('# note\nreal.com, # tail note')].sort(), ['real.com'],
   'a real rule on its own line still splits, and its trailing comment is stripped');
+// A *trailing* comment is stripped BEFORE the comma/semicolon split, not after.
+// Stripping afterwards turned the tail of the comment into a live rule: the line
+// reads as one host plus a note, yet `b.com` was added and silently stopped being
+// intercepted.
+assert.deepEqual([...parseExcludedDomains('example.com # work, b.com')], ['example.com'],
+  'a comma inside a trailing comment creates no rule');
+assert.deepEqual([...parseExcludedDomains('example.com // note; other.com')], ['example.com'],
+  'a semicolon inside a "//" trailing comment creates no rule either');
+assert.deepEqual([...parseExcludedDomains('a.com ; # tail, c.com')], ['a.com'],
+  'the rule before the comment survives, and nothing inside the comment becomes a rule');
 
 // ------------------------------------------------------ excluded host matching
 const excl = parseExcludedDomains('example.com\nsub.test.com\n127.0.0.1');
@@ -609,10 +619,11 @@ assert.equal(hasConfigChanges({ rpcUrl: {}, other: {} }), true, 'one known key a
 assert.equal(t('extName'), 'extName', 't() falls back to the key when chrome.i18n is unavailable');
 assert.equal(t('errTimeout', 'x'), 'errTimeout', 't() falls back to the key even with substitutions');
 
-// getConfig() must never reject: a broken storage area would otherwise take the
-// whole background worker down before it can report anything.
-const noStorage = await getConfig();
-assert.deepEqual(noStorage, { ...DEFAULT_CONFIG }, 'getConfig() falls back to the defaults when storage is unavailable');
+// There is exactly one config reader, and it must *propagate* a storage failure:
+// substituting the defaults here is what made a transient read failure pin the
+// factory endpoint (or overwrite real settings on the next Save). Every caller
+// decides for itself what "unknown" means.
+await assert.rejects(readConfig(), 'readConfig() propagates a storage failure instead of inventing defaults');
 
 // The remaining wrappers need a browser API surface, so they get their own module
 // instance imported while a fake `chrome` is installed. The instance imported at
@@ -634,15 +645,15 @@ assert.ok(browserBound.ext, 'the second module instance sees the installed brows
 // Whatever storage returns is passed through normalizeConfig, so a stale or
 // hand-edited entry cannot hand the worker an un-clamped number.
 globalThis.chrome.storage.local.get = async (defaults) => ({ ...defaults, interceptEnabled: 'yes', minSizeMB: '999999999', pollIntervalMs: 1, rpcUrl: 42, bogus: true });
-const fromStorage = await browserBound.getConfig();
-assert.equal(fromStorage.interceptEnabled, true, 'getConfig() normalises a stored boolean-like value');
-assert.equal(fromStorage.minSizeMB, 1048576, 'getConfig() clamps a stored minSizeMB');
-assert.equal(fromStorage.pollIntervalMs, 500, 'getConfig() clamps a stored pollIntervalMs');
-assert.equal(fromStorage.rpcUrl, '42', 'getConfig() stringifies a stored rpcUrl');
-assert.equal(Object.hasOwn(fromStorage, 'bogus'), false, 'getConfig() drops stored keys it does not know');
-// A storage read that rejects must not reject getConfig().
+const fromStorage = await browserBound.readConfig();
+assert.equal(fromStorage.interceptEnabled, true, 'readConfig() normalises a stored boolean-like value');
+assert.equal(fromStorage.minSizeMB, 1048576, 'readConfig() clamps a stored minSizeMB');
+assert.equal(fromStorage.pollIntervalMs, 500, 'readConfig() clamps a stored pollIntervalMs');
+assert.equal(fromStorage.rpcUrl, '42', 'readConfig() stringifies a stored rpcUrl');
+assert.equal(Object.hasOwn(fromStorage, 'bogus'), false, 'readConfig() drops stored keys it does not know');
+// A storage read that rejects must reject readConfig() so the caller can fail closed.
 globalThis.chrome.storage.local.get = async () => { throw new Error('storage unavailable'); };
-assert.deepEqual(await browserBound.getConfig(), { ...DEFAULT_CONFIG }, 'getConfig() falls back to the defaults when storage throws');
+await assert.rejects(browserBound.readConfig(), 'readConfig() propagates a storage failure');
 // saveConfig() writes the patch it was given, unchanged.
 let saved = null;
 globalThis.chrome.storage.local.set = async (patch) => { saved = patch; };
@@ -660,4 +671,4 @@ globalThis.chrome.permissions = undefined;
 assert.equal(await browserBound.hasCookiePermission(), false, 'hasCookiePermission() returns false when the API does not exist');
 delete globalThis.chrome;
 
-console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected, percent-encoded passwords preserved for aria2 to decode, explicit default ports kept, IPv6 brackets kept), poll-interval and min-size clamping at every documented boundary (with negatives and non-numeric values rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, browser-storage/permission wrappers and the i18n key fallback)');
+console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected, percent-encoded passwords preserved for aria2 to decode, explicit default ports kept, IPv6 brackets kept), poll-interval and min-size clamping at every documented boundary (with negatives and non-numeric values rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, a comma inside a trailing comment never becoming a live rule, the single config reader propagating a storage failure instead of substituting defaults, browser-storage/permission wrappers and the i18n key fallback)');

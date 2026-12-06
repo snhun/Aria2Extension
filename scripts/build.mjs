@@ -132,14 +132,32 @@ function validateManifestAssets(outDir, manifest) {
   const add = (value) => {
     if (typeof value === 'string' && value && !value.startsWith('__MSG_')) refs.add(value);
   };
+  /**
+   * Register one icon reference.
+   *
+   * `declared` is the size from the dictionary key, or `null` for the
+   * single-path form (`"default_icon": "icons/icon32.png"`), which Chrome
+   * documents as legal. Iterating that form with `Object.entries()` walks the
+   * *characters* of the string, so `default_icon: "icons/icon32.png"` was
+   * checked as the paths `i`, `c`, `o`, … and the build failed with
+   * "Manifest references missing file: i" on a perfectly valid package.
+   */
   const addIcon = (declared, value) => {
     if (typeof value === 'string' && value && !value.startsWith('__MSG_')) {
       refs.add(value);
       iconRefs.push({ declared, value });
     }
   };
-  for (const [size, value] of Object.entries(manifest.icons ?? {})) addIcon(size, value);
-  for (const [size, value] of Object.entries(manifest.action?.default_icon ?? {})) addIcon(size, value);
+  const addIconMap = (icons) => {
+    if (typeof icons === 'string') {
+      addIcon(null, icons);
+      return;
+    }
+    if (!icons || typeof icons !== 'object') return;
+    for (const [size, value] of Object.entries(icons)) addIcon(size, value);
+  };
+  addIconMap(manifest.icons);
+  addIconMap(manifest.action?.default_icon);
   add(manifest.action?.default_popup);
   add(manifest.options_ui?.page);
   add(manifest.background?.service_worker);
@@ -152,6 +170,18 @@ function validateManifestAssets(outDir, manifest) {
       if (typeof resource === 'string' && !/[*?]/.test(resource)) add(resource);
     }
   }
+  // The remaining manifest keys whose value is a package path. Each one is a
+  // dead reference that only surfaces in the browser — a content script that
+  // silently never runs, a sandbox page that cannot load — so a typo has to
+  // fail here instead.
+  for (const script of manifest.content_scripts ?? []) {
+    for (const file of script?.js ?? []) add(file);
+    for (const file of script?.css ?? []) add(file);
+  }
+  for (const page of manifest.sandbox?.pages ?? []) add(page);
+  add(manifest.side_panel?.default_path);
+  add(manifest.devtools_page);
+  for (const resource of manifest.declarative_net_request?.rule_resources ?? []) add(resource?.path);
 
   for (const ref of refs) {
     // A manifest path is package-relative. `../../x.png` happens to exist on the
@@ -184,6 +214,10 @@ const PNG_IEND = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0x
  * `existsSync()` alone accepts a truncated or ASCII-corrupted file, and Chrome
  * refuses to load the whole extension with "Could not load icon" — a failure
  * that only surfaces on a user's machine, after the store accepted the upload.
+ *
+ * `declaredSize` is `null` for the single-path `default_icon` form, where the
+ * manifest names no size: the file still has to be a complete PNG, there is
+ * simply nothing to compare its dimensions against.
  */
 function validatePngIcon(file, declaredSize, ref) {
   const data = fs.readFileSync(file);
@@ -197,9 +231,11 @@ function validatePngIcon(file, declaredSize, ref) {
   }
   const width = head.readUInt32BE(16);
   const height = head.readUInt32BE(20);
-  const expected = Number(declaredSize);
-  if (!Number.isFinite(expected) || width !== expected || height !== expected) {
-    throw new Error(`Icon ${ref} is ${width}x${height}, but the manifest declares ${declaredSize}x${declaredSize}`);
+  if (declaredSize !== null) {
+    const expected = Number(declaredSize);
+    if (!Number.isFinite(expected) || width !== expected || height !== expected) {
+      throw new Error(`Icon ${ref} is ${width}x${height}, but the manifest declares ${declaredSize}x${declaredSize}`);
+    }
   }
   // Reading only the header accepts a *truncated* file — signature and IHDR intact,
   // IDAT/CRC/IEND gone — which Chrome refuses with "Could not load icon" and which
@@ -262,9 +298,15 @@ function stripHtmlComments(html) {
  * `//` fix had just closed.
  *
  * This is a real (if small) tag tokenizer: it walks the markup, honours quoted
- * attribute values, and returns `{ name, attrs }` per start tag. Callers decide
- * which attributes matter instead of relying on one regex covering every tag.
+ * attribute values, skips comments and raw-text element bodies, and returns
+ * `{ name, attrs }` per start tag. Callers decide which attributes matter instead
+ * of relying on one regex covering every tag.
  */
+const RAW_TEXT_ELEMENTS = new Set([
+  'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed',
+  'noframes', 'plaintext'
+]);
+
 function parseStartTags(html) {
   const tags = [];
   const n = html.length;
@@ -321,6 +363,21 @@ function parseStartTags(html) {
     }
     tags.push({ name, attrs });
     i = j;
+    if (RAW_TEXT_ELEMENTS.has(name)) {
+      // The element's content is text, not markup, so a `<` inside it never opens
+      // a tag. Skipping to the close tag is what keeps a CSS comment such as
+      // `/* replaced the old <img src="icons/old-logo.png"> markup */` from
+      // becoming a phantom start tag that fails the build over a reference the
+      // browser never requests. `<style>` bodies are scanned separately, as CSS,
+      // further down.
+      const close = html.toLowerCase().indexOf(`</${name}`, j);
+      if (close === -1) {
+        i = n;
+      } else {
+        const gt = html.indexOf('>', close);
+        i = gt === -1 ? n : gt + 1;
+      }
+    }
   }
   return tags;
 }
@@ -377,45 +434,46 @@ const LOCAL_REF_ATTRS = new Set([
 /**
  * Split a `srcset` value into its candidate URLs, per the HTML candidate parser.
  *
- * The candidates are separated by commas, but a URL may itself contain one — a
- * `data:` URI always does (`data:image/png;base64,iVBORw0…`). Splitting on commas
- * therefore cut every inline image in half and then reported the tail
- * (`iVBORw0KGgo=`) as a missing relative asset, so a perfectly legal 1x/2x inline
- * icon failed the build. The spec's own algorithm collects *whitespace*-delimited
- * runs and only treats a trailing comma as the separator, which is what this does:
+ * The algorithm is the spec's own, and the details matter in both directions:
  *
- *   `a.png 1x, b.png 2x`        -> a.png, b.png
- *   `a.png, b.png`              -> a.png, b.png
- *   `data:image/png;base64,AA= 2x` -> data:image/png;base64,AA=   (comma kept)
+ *   * a candidate's URL is a run of *non-whitespace*, and only a URL that ends
+ *     with a comma is a separator. A comma *inside* a URL is therefore ordinary
+ *     content: `data:image/png;base64,AAAA` is one URL (splitting it produced a
+ *     bogus second candidate `AAAA` that was then reported as a missing file),
+ *     and so is `icons/a,b.png`.
+ *   * a descriptor run ends at the first comma, so `a.png 1x,b.png 2x` is two
+ *     candidates even with no space after the comma — that form used to arrive as
+ *     one token and `b.png` was never checked, including its remote form, which
+ *     bypassed the `//` rule entirely.
  */
 function parseSrcsetCandidates(value) {
   const urls = [];
-  // Walk the value instead of splitting on whitespace: a candidate separator comma
-  // needs no surrounding whitespace (`a.png 1x,b.png 2x` is two candidates, and
-  // browsers fetch both), so `1x,b.png` arrived as a single token and `b.png` was
-  // never checked — including the remote form, which bypassed the `//` rule.
   let i = 0;
   const n = value.length;
   while (i < n) {
-    // Skip separators and leading whitespace.
+    // 1. Skip separators (whitespace and commas).
     while (i < n && /[\s,]/.test(value[i])) i++;
     if (i >= n) break;
+    // 2. The URL is the run up to the next whitespace.
     const start = i;
-    // A `data:` URI carries commas of its own (`data:image/png;base64,AAAA`), and
-    // the HTML candidate parser does not treat those as separators: it reads to the
-    // next whitespace. Splitting them off produced a bogus second candidate
-    // (`iVBORw0KGgo=`) that was then reported as a missing file.
-    if (/^data:/i.test(value.slice(i, i + 5))) {
-      while (i < n && !/\s/.test(value[i])) i++;
-      urls.push(value.slice(start, i));
-    } else {
-      // Otherwise the URL runs to the next whitespace or comma.
-      while (i < n && !/[\s,]/.test(value[i])) i++;
-      if (i > start) urls.push(value.slice(start, i));
+    while (i < n && !/\s/.test(value[i])) i++;
+    let url = value.slice(start, i);
+    // 3. A URL ending in a comma is its own candidate, with no descriptors.
+    if (url.endsWith(',')) {
+      url = url.replace(/,+$/, '');
+      if (url) urls.push(url);
+      continue;
     }
-    // Skip the descriptor, up to the comma that ends this candidate.
-    while (i < n && value[i] !== ',') i++;
-    if (i < n) i++; // consume the comma
+    if (url) urls.push(url);
+    // 4. Otherwise skip the descriptors, up to the comma that ends the candidate.
+    let depth = 0;
+    while (i < n) {
+      const c = value[i];
+      if (c === '(') depth++;
+      else if (c === ')' && depth > 0) depth--;
+      else if (c === ',' && depth === 0) { i++; break; }
+      i++;
+    }
   }
   return urls;
 }
@@ -427,12 +485,13 @@ const CSS_URL_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s'"]+))\s*\)/gi;
 // `@import url("x.css")`, and it was never scanned: a remote import shipped, and a
 // missing local one shipped as a silently unstyled page.
 const CSS_IMPORT_RE = /@import\s+(?:url\(\s*)?(?:"([^"]*)"|'([^']*)')/gi;
+// `image-set("a.png" 1x, "b.png" 2x)` is the CSS equivalent of `srcset`: the
+// strings inside it are subresource URLs, and they are *not* wrapped in `url()`,
+// so the scan above never saw them. A missing file there is a silently blank
+// background exactly like a broken `url()`.
+const CSS_IMAGE_SET_RE = /\b(?:-webkit-)?image-set\(([^)]*)\)/gi;
+const CSS_QUOTED_RE = /"([^"]*)"|'([^']*)'/g;
 const STYLE_BLOCK_RE = /<style\b[^>]*>([\s\S]*?)<\/style>/gi;
-const STYLE_ATTR_RE = /(?<![\w-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
-// `<base href>` retargets *every* relative reference on the page, so a remote base
-// makes the whole page load from another origin even though each individual `src`
-// still looks package-relative.
-const BASE_HREF_RE = /<base\b[^>]*?(?<![\w-])href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
 
 /**
  * Every relative asset a packaged page points at must actually ship next to it.
@@ -486,7 +545,15 @@ function validateHtmlAssets(outDir) {
         // `content` is only a URL for `<meta http-equiv="refresh">`; on any other
         // element it is prose (a description, a viewport) and must not be resolved.
         if (attr === 'content' && name !== 'meta') continue;
-        if (attr === 'content' && !/refresh/i.test(String(attrs['http-equiv'] ?? ''))) continue;
+        if (attr === 'content') {
+          // The refresh target is the `url=` part of the value, not the value
+          // itself: `content="30;url=options.html"` was resolved as the literal
+          // path "30;url=options.html" and failed the build on a legal page.
+          const target = /;\s*url\s*=\s*(.*)$/i.exec(value)?.[1]?.trim() ?? '';
+          if (!/refresh/i.test(String(attrs['http-equiv'] ?? '')) || !target) continue;
+          checkRef(page, target);
+          continue;
+        }
         checkRef(page, value);
       }
       // 2. CSP: only the attributes that actually fetch a subresource.
@@ -553,6 +620,16 @@ function validateHtmlAssets(outDir) {
       if (!ref || ref.startsWith('#')) continue;
       checkRemote(owner, ref, `@import in ${label}`);
       checkRef(owner, ref, ` (@import, ${label})`);
+    }
+    // `image-set()` lists candidate URLs as bare strings, so neither loop above
+    // sees them.
+    for (const match of css.matchAll(CSS_IMAGE_SET_RE)) {
+      for (const candidate of match[1].matchAll(CSS_QUOTED_RE)) {
+        const ref = (candidate[1] ?? candidate[2] ?? '').trim();
+        if (!ref || ref.startsWith('#')) continue;
+        checkRemote(owner, ref, `image-set() in ${label}`);
+        checkRef(owner, ref, ` (image-set, ${label})`);
+      }
     }
   }
 }
@@ -701,14 +778,13 @@ function skipRegexLiteral(source, start) {
 /**
  * Split a module source into the parts the validators must treat differently.
  *
- * The three scanners below (`stripComments`, `stripCommentsAndStrings`,
- * `maskCommentsAndStrings`) used to each walk the text with their own quote
- * handling and no notion of a regex literal. That made `/['"]/` look like the
- * start of a string: everything after it was swallowed as literal content, every
- * later `export` disappeared from `collectExportNames()`, and the build failed
- * naming four innocent importers ("no export named 'ext'"). A quote character
- * inside a regex is ordinary in any text-handling module, so the walk is shared
- * and regex-aware.
+ * The two scanners below (`stripCommentsAndStrings`, `maskCommentsAndStrings`)
+ * used to each walk the text with their own quote handling and no notion of a
+ * regex literal. That made `/['"]/` look like the start of a string: everything
+ * after it was swallowed as literal content, every later `export` disappeared
+ * from `collectExportNames()`, and the build failed naming four innocent
+ * importers ("no export named 'ext'"). A quote character inside a regex is
+ * ordinary in any text-handling module, so the walk is shared and regex-aware.
  *
  * `kind` is `code` for real code, `comment` for `//` and block comments, and
  * `literal` for string/template/regex contents.
@@ -764,8 +840,13 @@ function scanModuleSource(source) {
         let cursor = start;
         for (const [holeStart, holeEnd] of holes) {
           parts.push({ kind: 'literal', start: cursor, end: holeStart });
-          // The `{` that opened the hole is code, and so is its `}`.
-          parts.push({ kind: 'code', start: holeStart, end: holeEnd });
+          // A hole's contents are real code — a `t('key')` inside one is a live
+          // call that must still be validated — but they are reported as their own
+          // kind so the *shape* scanners can blank them. A comma inside a hole
+          // (`export const tpl = `${a,b}`, n = 2;`) is otherwise indistinguishable
+          // from a declarator separator, and the declarator walk then invented a
+          // binding named `b`.
+          parts.push({ kind: 'hole', start: holeStart, end: holeEnd });
           cursor = holeEnd;
         }
         parts.push({ kind: 'literal', start: cursor, end });
@@ -855,32 +936,25 @@ function regexMayStart(lastSignificant, lastWord, prevParenIsStatementHead = fal
   return lastSignificant !== ']';
 }
 
-/** Concatenate the parts of the given kinds, in source order. */
-function joinParts(source, parts, kinds, { mask = false } = {}) {
-  let out = '';
-  for (const part of parts) {
-    const text = source.slice(part.start, part.end);
-    if (kinds.has(part.kind)) {
-      out += mask ? text.replace(/[^\n]/g, ' ') : text;
-    } else if (mask && part.kind === 'literal') {
-      // Keep the delimiters so the result stays shape-parseable, blank the rest.
-      out += text[0] + text.slice(1, -1).replace(/[^\n]/g, ' ') + (text.length > 1 ? text[text.length - 1] : '');
-    }
-  }
-  return out;
-}
-
-/** Comments removed, string and regex literals kept. */
-function stripComments(source) {
-  return joinParts(source, scanModuleSource(source), new Set(['code', 'literal']));
-}
-
-/** Comments removed and string/regex contents replaced by an empty literal. */
+/**
+ * Comments removed and string/regex/hole contents replaced by an empty literal.
+ *
+ * Template `${…}` holes are blanked here even though they are real code: this
+ * output is only ever scanned for *declaration shape* (export names, binding
+ * targets, declarator separators), and a comma or brace inside an interpolation
+ * would otherwise be read as syntax. The i18n scan uses `ignoredRanges()` instead,
+ * which deliberately keeps holes visible so a `t('key')` inside one is checked.
+ */
 function stripCommentsAndStrings(source) {
   let out = '';
   for (const part of scanModuleSource(source)) {
     if (part.kind === 'code') out += source.slice(part.start, part.end);
-    else if (part.kind === 'literal') out += `${source[part.start]}${source[part.start]}`;
+    // A literal collapses to one empty string. Doubling its first character (the
+    // old shape) only worked while that character was a quote: a template's
+    // trailing segment starts at the `}` that closed a hole, so it emitted `}}`
+    // and unbalanced the braces the declarator walk counts.
+    else if (part.kind === 'literal') out += '""';
+    else if (part.kind === 'hole') out += source.slice(part.start, part.end).replace(/[^\n]/g, ' ');
   }
   return out;
 }
@@ -888,7 +962,7 @@ function stripCommentsAndStrings(source) {
 /**
  * Blank out comments *and* literal contents while preserving every offset.
  *
- * `validateModuleImports` needs this rather than `stripComments`: it scans for
+ * `validateModuleImports` needs this rather than a comment-only strip: it scans for
  * `import … from '<spec>'`, so the specifier must be read back out of the original
  * text — but a string that merely *contains* import-shaped text
  * (`const HELP = " import { x } from './old.js' "`) is not a dependency and used to
@@ -903,7 +977,7 @@ function maskCommentsAndStrings(source) {
   for (const part of scanModuleSource(source)) {
     if (part.kind === 'code') continue;
     // Keep a literal's delimiters (they are syntactic), blank everything inside;
-    // a comment is blanked whole.
+    // a comment is blanked whole, and so is a template hole.
     const from = part.kind === 'literal' ? part.start + 1 : part.start;
     const to = part.kind === 'literal' ? part.end - 1 : part.end;
     for (let k = from; k < to && k < chars.length; k++) {
@@ -928,6 +1002,8 @@ function ignoredRanges(source) {
   const ranges = [];
   for (const part of scanModuleSource(source)) {
     if (part.kind === 'comment') ranges.push([part.start, part.end]);
+    // A `hole` is deliberately absent: a `t('key')` inside a template's `${…}` is
+    // a real call and must still be validated.
     else if (part.kind === 'literal') ranges.push([part.start + 1, part.end - 1]);
   }
   return ranges;
@@ -946,6 +1022,79 @@ function inRanges(ranges, index) {
 }
 
 /**
+ * Split `text` on a one-character separator that appears at nesting depth zero.
+ *
+ * The input is already comment- and string-masked, so braces and brackets are
+ * the only nesting that can hide a separator.
+ */
+function splitTopLevel(text, separator) {
+  const out = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '{' || c === '[' || c === '(') depth++;
+    else if (c === '}' || c === ']' || c === ')') depth--;
+    else if (c === separator && depth === 0) {
+      out.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  out.push(text.slice(start));
+  return out;
+}
+
+/** The text of a declarator before its top-level `=`, i.e. the binding target. */
+function bindingTargetOf(declarator) {
+  return splitTopLevel(declarator, '=')[0].trim();
+}
+
+/**
+ * The names a destructuring *pattern* binds, in declaration order.
+ *
+ * `export const { a: { b } } = …` binds `b`, not `a`: the key on the left of the
+ * colon is a property name, and only the pattern on the right binds anything. The
+ * previous one-level-deep decoder reported the key, so it both rejected a correct
+ * `import { b }` and accepted an `import { a }` that throws at runtime. A default
+ * value (`a = 1`) and a rest element (`...rest`) bind the name before them.
+ */
+function patternBindings(pattern) {
+  const names = [];
+  const text = pattern.trim();
+  if (!text) return names;
+  if (text.startsWith('{') || text.startsWith('[')) {
+    const open = text[0];
+    const close = open === '{' ? '}' : ']';
+    const end = text.lastIndexOf(close);
+    const inner = end > 0 ? text.slice(1, end) : text.slice(1);
+    for (const entry of splitTopLevel(inner, ',')) {
+      const part = entry.trim();
+      if (!part) continue;
+      // `...rest` collects the remainder under `rest`.
+      if (part.startsWith('...')) {
+        const rest = /^\.\.\.\s*([\w$]+)/.exec(part);
+        if (rest) names.push(rest[1]);
+        continue;
+      }
+      // `key: pattern` — only the right-hand side binds.
+      const colon = splitTopLevel(part, ':');
+      if (colon.length > 1) {
+        names.push(...patternBindings(colon.slice(1).join(':')));
+        continue;
+      }
+      // `name` or `name = default`.
+      const bare = /^([\w$]+)/.exec(part);
+      if (bare) names.push(bare[1]);
+    }
+    return names;
+  }
+  // A plain identifier, optionally followed by a default.
+  const bare = /^([\w$]+)/.exec(text);
+  if (bare) names.push(bare[1]);
+  return names;
+}
+
+/**
  * The set of names a module actually exports.
  *
  * `export * from` makes the names unknowable without resolving the whole
@@ -956,27 +1105,18 @@ function collectExportNames(source) {
   const code = stripCommentsAndStrings(source);
   const names = new Set();
   for (const match of code.matchAll(EXPORT_NAMES_RE)) names.add(match[1]);
-  // `export const A = 1, B = 2;` — collect every top-level declarator name.
+  // `export const A = 1, B = 2;` and every destructuring form declare their
+  // bindings here, so the declaration list is split at top level and each
+  // declarator is decoded by its own binding target.
   for (const match of code.matchAll(EXPORT_DECL_RE)) {
-    // A destructuring declarator (`export const { a, b } = obj;`) declares the
-    // names *inside* the braces, which the plain `name =` form below cannot see —
-    // so importing `a` from such a module failed with "no export named 'a'".
-    const destructured = /^\s*[\[{]([\s\S]*?)[\]}]\s*=/.exec(match[1]);
-    if (destructured) {
-      for (const entry of destructured[1].split(',')) {
-        const part = entry.trim();
-        if (!part) continue;
-        // `a: b` renames; `...rest` collects. The exported binding is the local
-        // name, i.e. the one after `:` when present, or the bare identifier.
-        const renamed = /^[\w$]+\s*:\s*([\w$]+)/.exec(part);
-        const plain = /^([\w$]+)/.exec(part);
-        const local = renamed ? renamed[1] : (plain ? plain[1] : '');
-        if (local && !part.startsWith('...')) names.add(local);
+    for (const declarator of splitTopLevel(match[1], ',')) {
+      const target = bindingTargetOf(declarator);
+      if (!target) continue;
+      if (target.startsWith('{') || target.startsWith('[')) {
+        for (const name of patternBindings(target)) names.add(name);
+        continue;
       }
-      continue;
-    }
-    for (const part of match[1].split(',')) {
-      const id = /^\s*([\w$]+)\s*(?:=|$)/.exec(part);
+      const id = /^([\w$]+)/.exec(target);
       if (id) names.add(id[1]);
     }
   }
@@ -1127,7 +1267,6 @@ function validateModuleImports(outDir) {
 // Literal `t('key')` calls and data-i18n attributes are the statically
 // checkable subset of locale lookups.
 const LITERAL_T_CALL_RE = /\bt\(\s*['"]([A-Za-z0-9_]+)['"]/g;
-const I18N_ATTR_RE = /data-i18n(?:-placeholder|-title)?="([A-Za-z0-9_]+)"/g;
 
 /**
  * Every locale key used from JS or HTML must exist, otherwise `t()` silently
@@ -1138,8 +1277,10 @@ const I18N_ATTR_RE = /data-i18n(?:-placeholder|-title)?="([A-Za-z0-9_]+)"/g;
 function validateI18nKeys(outDir, localesDir, defaultLocale) {
   const messages = readJson(path.join(localesDir, defaultLocale, 'messages.json'));
   const missing = new Set();
-  const files = [...collectFiles(outDir, '.js'), ...collectFiles(outDir, '.html')];
-  for (const file of files) {
+  const record = (key, file) => {
+    if (!Object.hasOwn(messages, key)) missing.add(`${key} (${path.relative(outDir, file)})`);
+  };
+  for (const file of collectFiles(outDir, '.js')) {
     const raw = fs.readFileSync(file, 'utf8');
     // Comments are not code. A `// TODO: replace t('oldKey')` note used to fail
     // the build naming a key nobody calls, and the only fix was to delete the
@@ -1151,17 +1292,26 @@ function validateI18nKeys(outDir, localesDir, defaultLocale) {
     // import scanner blanks them: the key in a real `t('key')` call is itself a
     // string literal. So the match is kept and only its *start* is tested — a
     // real call begins in code, a documented one begins inside another literal.
-    const source = file.endsWith('.html') ? stripHtmlComments(raw) : raw;
-    const ranges = file.endsWith('.html') ? [] : ignoredRanges(raw);
-    for (const re of [LITERAL_T_CALL_RE, I18N_ATTR_RE]) {
-      for (const match of source.matchAll(re)) {
-        // `#define`-style lookbehind is not available on the match object, so
-        // check the character before the match: `t` must not itself be inside a
-        // string. The regex anchors on `\bt(`, so testing its index is enough.
-        if (ranges.length && inRanges(ranges, match.index)) continue;
-        if (!Object.hasOwn(messages, match[1])) {
-          missing.add(`${match[1]} (${path.relative(outDir, file)})`);
-        }
+    const ranges = ignoredRanges(raw);
+    for (const match of raw.matchAll(LITERAL_T_CALL_RE)) {
+      // `#define`-style lookbehind is not available on the match object, so
+      // check the character before the match: `t` must not itself be inside a
+      // string. The regex anchors on `\bt`, so testing its index is enough.
+      if (ranges.length && inRanges(ranges, match.index)) continue;
+      record(match[1], file);
+    }
+  }
+  // HTML attributes are read through the tag tokenizer rather than a quoted
+  // regex: `data-i18n='key'` and `data-i18n=key` are legal HTML, and a regex that
+  // only accepts double quotes skipped them entirely, so a key that does not
+  // exist rendered as its raw token in the page.
+  for (const file of collectFiles(outDir, '.html')) {
+    const html = stripHtmlComments(fs.readFileSync(file, 'utf8'));
+    for (const { attrs } of parseStartTags(html)) {
+      for (const name of ['data-i18n', 'data-i18n-placeholder', 'data-i18n-title']) {
+        if (!(name in attrs)) continue;
+        const key = String(attrs[name]).trim();
+        if (key) record(key, file);
       }
     }
   }

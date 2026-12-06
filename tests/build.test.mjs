@@ -757,6 +757,23 @@ expectFailure('a relative srcset candidate pointing at a missing file', (repo) =
     '<body>\n  <img src="icons/icon16.png" srcset="icons/nope.png 2x" alt="">'), 'utf8');
 }, /icons\/nope\.png \(srcset\)/);
 
+// A comma *inside* a URL is ordinary content, not a candidate separator: only a
+// URL that ends with a comma is its own candidate. Splitting at any comma cut
+// `icons/a,b.png` in half and then reported `b.png` as a missing file.
+{
+  const commaInUrl = makeRepo();
+  const file = path.join(commaInUrl, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<body>',
+    '<body>\n  <img src="icons/icon16.png" srcset="icons/icon16.png 1x,icons/a,b.png 2x" alt="">'), 'utf8');
+  // `icons/a,b.png` does not exist, so the failure must name the whole URL rather
+  // than the fragment after the comma.
+  const result = runBuild(commaInUrl);
+  assert.equal(result.ok, false, 'a srcset URL containing a comma is still resolved');
+  assert.match(result.output, /icons\/a,b\.png \(srcset\)/,
+    'the comma stays part of the URL instead of splitting it into two candidates');
+}
+
 // ---------------------------------- regex literals are not string delimiters
 // `/['"]/` is ordinary in a text-handling module, but the old scanners had no
 // notion of regex literals: the quote inside one opened a "string" that never
@@ -796,4 +813,166 @@ expectFailure('a real t() call with a missing key next to a quoted one', (repo) 
     + "void DOC;\nvoid t('definitelyMissingKey');\n", 'utf8');
 }, /Missing locale keys[\s\S]*definitelyMissingKey/);
 
-console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, root-absolute HTML references both accepted and rejected, renamed/missing export bindings and missing default exports, corrupt and mis-sized PNG icons, manifest references escaping the package, MV3-rejected CSP sources, remote script references, non-MV3 manifests, cross-locale placeholder parity, protocol-relative remote references in src, srcset and CSS url(), a `>` inside a quoted attribute or a media query not hiding a remote subresource, `<object data>` and CSS `@import` string form, srcset candidate splitting that keeps a data: URI whole and separates on a bare comma, nested template literals with `${}` holes, a t() call inside an interpolation, regex literals containing quote characters, a regex after a statement-head paren, an apostrophe inside an import comment not disabling the binding check, and destructured export names, and that the remote-subresource, CSP and export checks do not reject navigation links, data: images, inline styles, commented-out imports, quoted import/t() examples, or default/multi-declarator exports)');
+// --------------------------- raw-text element bodies are not markup
+// A `<` inside a `<style>` block (or a `<script>`, a `<textarea>`, the `<title>`)
+// is text, not a tag. Treating it as markup turned a CSS comment such as
+// `/* replaced the old <img src="icons/old-logo.png"> markup *&#47;` into a phantom
+// start tag and failed the build for a reference the browser never requests.
+{
+  const rawText = makeRepo();
+  const file = path.join(rawText, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('  </style>',
+    '    /* replaced the old <img src="icons/old-logo.png"> markup */\n  </style>'), 'utf8');
+  const result = runBuild(rawText);
+  assert.equal(result.ok, true,
+    `a tag-shaped string inside a style block is not a reference (output: ${result.output.trim().split('\n').slice(0, 5).join(' | ')})`);
+}
+
+// -------------------------------------- a meta refresh target is the url= part
+// `<meta http-equiv="refresh" content="30;url=options.html">` is a legal page;
+// the whole `content` value is not a path, so resolving it literally rejected the
+// very form the branch exists to support.
+{
+  const refresh = makeRepo();
+  const file = path.join(refresh, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<meta charset="UTF-8">',
+    '<meta charset="UTF-8">\n  <meta http-equiv="refresh" content="30;url=options.html">'), 'utf8');
+  const result = runBuild(refresh);
+  assert.equal(result.ok, true,
+    `a meta refresh with a delay resolves its url= target (output: ${result.output.trim().split('\n').slice(0, 5).join(' | ')})`);
+}
+expectFailure('a meta refresh pointing at a missing page', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<meta charset="UTF-8">',
+    '<meta charset="UTF-8">\n  <meta http-equiv="refresh" content="5;url=missing-page.html">'), 'utf8');
+}, /missing-page\.html/);
+
+// --------------------------------------------- the single-path icon form
+// Chrome accepts `"default_icon": "icons/icon32.png"` as well as the dictionary.
+// Iterating the string with Object.entries walked its *characters*, so a valid
+// package failed with "Manifest references missing file: i".
+{
+  const singleIcon = makeRepo();
+  const file = path.join(singleIcon, 'src', 'manifest.base.json');
+  const manifest = readJson(file);
+  manifest.action.default_icon = 'icons/icon32.png';
+  writeJson(file, manifest);
+  const result = runBuild(singleIcon);
+  assert.equal(result.ok, true,
+    `the single-path default_icon form is accepted (output: ${result.output.trim().split('\n').slice(0, 5).join(' | ')})`);
+  // ...and the file it names is still validated as a real PNG.
+  const broken = makeRepo();
+  const brokenManifest = path.join(broken, 'src', 'manifest.base.json');
+  const brokenJson = readJson(brokenManifest);
+  brokenJson.action.default_icon = 'icons/missing.png';
+  writeJson(brokenManifest, brokenJson);
+  const brokenResult = runBuild(broken);
+  assert.equal(brokenResult.ok, false, 'a single-path icon that does not exist still fails');
+  assert.match(brokenResult.output, /Manifest references missing file: icons\/missing\.png/);
+}
+
+// ------------------------------ manifest paths beyond icons/pages/background
+// A content script or sandbox page that was never packaged is a dead reference
+// the browser only reports at load time, so it has to fail here.
+for (const [label, mutate, expected] of [
+  ['a content script that was never packaged', (manifest) => {
+    manifest.content_scripts = [{ matches: ['<all_urls>'], js: ['content/missing.js'] }];
+  }, /content\/missing\.js/],
+  ['a content script stylesheet that was never packaged', (manifest) => {
+    manifest.content_scripts = [{ matches: ['<all_urls>'], css: ['content/missing.css'] }];
+  }, /content\/missing\.css/],
+  ['a sandbox page that was never packaged', (manifest) => {
+    manifest.sandbox = { pages: ['sandbox/missing.html'] };
+  }, /sandbox\/missing\.html/],
+  ['a DNR ruleset that was never packaged', (manifest) => {
+    manifest.declarative_net_request = { rule_resources: [{ id: 'r', enabled: true, path: 'rules/missing.json' }] };
+  }, /rules\/missing\.json/]
+]) {
+  expectFailure(label, (repo) => {
+    const file = path.join(repo, 'src', 'manifest.base.json');
+    const manifest = readJson(file);
+    mutate(manifest);
+    writeJson(file, manifest);
+  }, expected);
+}
+
+// ---------------------------------------- image-set() carries subresources
+// The strings inside `image-set()` are not wrapped in `url()`, so the CSS scan
+// never saw them: a missing file there is a silently blank background.
+expectFailure('a CSS image-set() pointing at a missing file', (repo) => {
+  const file = path.join(repo, 'src', 'theme.css');
+  fs.appendFileSync(file, '\n.brand img { background-image: image-set("icons/nope.png" 1x); }\n', 'utf8');
+}, /icons\/nope\.png \(image-set, css\)/);
+
+// ------------------------------------ i18n attributes in every quoting form
+// `data-i18n='key'` and `data-i18n=key` are legal HTML. A regex that only
+// accepted double quotes skipped them, so a key that does not exist rendered as
+// its raw token in the page.
+for (const [label, replacement] of [
+  ['single-quoted', "data-i18n='missingAttrKey'"],
+  ['unquoted', 'data-i18n=missingAttrKey']
+]) {
+  expectFailure(`a ${label} data-i18n attribute referencing a missing key`, (repo) => {
+    const file = path.join(repo, 'src', 'popup.html');
+    const html = fs.readFileSync(file, 'utf8');
+    const [attribute] = html.match(/data-i18n="[A-Za-z0-9_]+"/) ?? [];
+    assert.ok(attribute, 'the popup has a data-i18n attribute to break');
+    fs.writeFileSync(file, html.replace(attribute, replacement), 'utf8');
+  }, /Missing locale keys[\s\S]*missingAttrKey/);
+}
+
+// -------------------- a comma inside a literal is not a declarator separator
+// The declarator walk splits on commas at brace depth zero, so a literal that
+// contributes a comma or a brace to the masked text invents a binding. A template
+// with a `${…}` hole used to emit `}}` (the trailing segment starts at the `}`
+// that closed the hole), which unbalanced the walk entirely.
+{
+  const tricky = makeRepo();
+  const file = path.join(tricky, 'src', 'lib', 'shapes.js');
+  fs.writeFileSync(file, [
+    'export const re = /a,b/g, re2 = /c,d/g;',
+    'export const tpl = `${re.source},${re2.source}`, n = 2;',
+    'export const obj = { a: 1, b: 2 }, m = 3;',
+    'export const str = "x,y", k = 4;',
+    ''
+  ].join('\n'), 'utf8');
+  const importer = path.join(tricky, 'src', 'options.js');
+  const source = fs.readFileSync(importer, 'utf8');
+  fs.writeFileSync(importer,
+    "import { re, re2, tpl, n, obj, m, str, k } from './lib/shapes.js';\n"
+    + 'void [re, re2, tpl, n, obj, m, str, k];\n' + source, 'utf8');
+  const result = runBuild(tricky);
+  assert.equal(result.ok, true,
+    `a comma or brace inside a literal does not invent or hide a binding (output: ${result.output.trim().split('\n').slice(0, 5).join(' | ')})`);
+}
+
+// ---------------------------- nested destructuring exports bind the leaf
+// `export const { a: { b } } = …` binds `b`, not `a`. Decoding one level deep
+// reported the key, so it both rejected a correct `import { b }` and accepted an
+// `import { a }` that throws at runtime.
+{
+  const nested = makeRepo();
+  fs.writeFileSync(path.join(nested, 'src', 'lib', 'deep.js'),
+    'export const { a: { b } } = { a: { b: 1 } };\n', 'utf8');
+  const file = path.join(nested, 'src', 'options.js');
+  const source = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, "import { b } from './lib/deep.js';\nvoid b;\n" + source, 'utf8');
+  const ok = runBuild(nested);
+  assert.equal(ok.ok, true,
+    `the leaf binding of a nested pattern is recognised (output: ${ok.output.trim().split('\n').slice(0, 5).join(' | ')})`);
+
+  const wrong = makeRepo();
+  fs.writeFileSync(path.join(wrong, 'src', 'lib', 'deep.js'),
+    'export const { a: { b } } = { a: { b: 1 } };\n', 'utf8');
+  const wrongFile = path.join(wrong, 'src', 'options.js');
+  const wrongSource = fs.readFileSync(wrongFile, 'utf8');
+  fs.writeFileSync(wrongFile, "import { a } from './lib/deep.js';\nvoid a;\n" + wrongSource, 'utf8');
+  const bad = runBuild(wrong);
+  assert.equal(bad.ok, false, 'the pattern key is not an exported binding');
+  assert.match(bad.output, /no export named 'a'/);
+}
+
+console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, root-absolute HTML references both accepted and rejected, renamed/missing export bindings and missing default exports, corrupt and mis-sized PNG icons, manifest references escaping the package, MV3-rejected CSP sources, remote script references, non-MV3 manifests, cross-locale placeholder parity, protocol-relative remote references in src, srcset and CSS url(), a `>` inside a quoted attribute or a media query not hiding a remote subresource, `<object data>` and CSS `@import` string form, srcset candidate splitting that keeps a data: URI whole and separates on a bare comma, nested template literals with `${}` holes, a t() call inside an interpolation, regex literals containing quote characters, a regex after a statement-head paren, an apostrophe inside an import comment not disabling the binding check, and destructured export names, and that the remote-subresource, CSP and export checks do not reject navigation links, data: images, inline styles, commented-out imports, quoted import/t() examples, default/multi-declarator exports, or a comma/brace inside a literal — plus raw-text element bodies, meta-refresh targets, the single-path default_icon form, content_scripts/sandbox/DNR paths, image-set() and single-quoted or unquoted i18n attributes)');

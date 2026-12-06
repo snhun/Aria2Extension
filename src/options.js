@@ -46,11 +46,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   applyI18n();
   msgEl = document.getElementById('msg');
 
-  // `readConfig()` and not `getConfig()`: the latter substitutes the defaults when
-  // storage is unreadable, and this page would then show — and, on the next Save,
-  // *write* — the factory values over the user's real configuration. A settings
-  // form must not silently offer defaults as if they were the stored settings, so
-  // a read failure is surfaced and the Save button is withheld until a read works.
+  // `readConfig()` propagates a storage failure instead of substituting the
+  // defaults: this page would otherwise show — and, on the next Save, *write* —
+  // the factory values over the user's real configuration. A settings form must
+  // not silently offer defaults as if they were the stored settings, so a read
+  // failure is surfaced and the Save button is withheld until a read works.
   let cfg = null;
   let loadError = '';
   for (let attempt = 0; attempt < 3; attempt++) {

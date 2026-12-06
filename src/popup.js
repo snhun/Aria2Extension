@@ -484,53 +484,6 @@ function buildAddOptions(proxyRaw = currentCfg?.globalProxy) {
   return options;
 }
 
-/** A 16-hex gid, the shape aria2 uses for `--gid`. */
-function makeClientGid() {
-  const bytes = new Uint8Array(8);
-  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes);
-  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
-  let out = '';
-  for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
-  return out;
-}
-
-/**
- * Queue one download, treating a lost reply as "unknown" rather than "failed".
- *
- * `rpc.js` documents that a timeout means the request was already on the wire, so
- * the daemon may have created the task (`RpcError.isTimeout`). The popup ignored
- * that and used a bare `addUri` on both of its dispatch paths, arming the
- * duplicate guard only after a *successful* reply. So a retry whose reply was lost
- * showed "Retry failed", left the Retry button live, and the user's second click
- * queued the file a second time — the duplicate the guard exists to prevent.
- *
- * The fix is the same one the background already uses: choose the gid up front so
- * a lost reply can be reconciled, and only report failure when aria2 confirms the
- * task does not exist.
- *
- * Returns the gid, or '' when aria2 definitively has no such task.
- */
-async function addDownload(client, uris, options = {}) {
-  const wantedGid = makeClientGid();
-  try {
-    const gid = await client.addUri(uris, { ...options, gid: wantedGid });
-    return typeof gid === 'string' ? gid : '';
-  } catch (err) {
-    if (!err?.isTimeout) throw err;
-    // Ambiguous: ask aria2 whether the task landed. A failed probe keeps the
-    // conservative reading — the add is *not* reported as failed, because the
-    // request was on the wire and a second attempt is what creates the duplicate.
-    let found = '';
-    try {
-      found = await client.findAddedGid(wantedGid);
-    } catch {
-      throw err;
-    }
-    if (!found) throw err;
-    return found;
-  }
-}
-
 /**
  * Keep the retry-mode dialog honest about what the button will do.
  *
@@ -1031,6 +984,27 @@ function showMessageState(text, isErr = false, onActivate = null) {
   box.textContent = text;
 }
 
+/**
+ * Keep keyboard focus inside the task list across a re-render.
+ *
+ * `renderList()` removes the cards that dropped out of the poll and
+ * `showMessageState()` replaces the whole list; either way the focused element
+ * goes with the removed subtree and the browser resets focus to `<body>`. A
+ * keyboard user deleting several tasks then has to tab in from the header again
+ * after each one, and a screen-reader user loses the position cue entirely.
+ *
+ * The replacement is the nearest surviving card in the same list, or the list
+ * container itself (which is focusable through its `tabindex="-1"`), so focus
+ * never escapes the region the user was working in.
+ */
+function focusWithoutScrolling(target) {
+  if (!target) return;
+  try {
+    if (target.tabIndex === undefined) target.tabIndex = -1;
+    target.focus();
+  } catch {}
+}
+
 let connBannerKey = '';
 
 /**
@@ -1105,6 +1079,32 @@ function setStatDisplay(key, textFactory, isOffline = false) {
   }
 }
 
+/**
+ * Re-read the config after a load that could not read it.
+ *
+ * `configKnown` is not a one-way latch: storage can recover, and the user can
+ * repair the endpoint in the settings page. Retrying here is what lets the popup
+ * come back without being closed and reopened. Returns false when the config is
+ * still unreadable, in which case nothing is repointed.
+ */
+async function recoverConfig() {
+  let cfg = null;
+  for (let attempt = 0; attempt < 2 && !isClosing; attempt++) {
+    try {
+      cfg = await readConfig();
+      break;
+    } catch {
+      cfg = null;
+    }
+  }
+  if (!cfg) return false;
+  currentCfg = cfg;
+  pollIntervalMs = cfg.pollIntervalMs;
+  rpc = new Aria2RPC(cfg.rpcUrl, cfg.rpcSecret);
+  configKnown = true;
+  return true;
+}
+
 function abortInFlightPoll() {
   if (pollAbort) {
     pollAbort.abort();
@@ -1172,10 +1172,32 @@ async function refreshOnce() {
   // Never poll a guessed endpoint: it would render another daemon's queue (the
   // default setup is a local aria2 on 127.0.0.1:6800) as if it were the user's,
   // and the cards' buttons act on it.
+  //
+  // This must re-read storage rather than latch for the life of the page. The
+  // early return used to sit *before* the try/finally, so it never reached
+  // `scheduleNext()`: after one unreadable read no timer existed at all, the
+  // "click to retry" box called `triggerRefresh()` into an identical message
+  // that was memoised away, and even a later successful `storage.set` (which does
+  // build a fresh client) produced no request. A transient hiccup therefore
+  // pinned the popup on "settings unavailable" until it was closed and reopened.
   if (!configKnown) {
-    showMessageState(t('errConfigUnavailable'), true, () => triggerRefresh());
-    flushRefreshWaiters();
-    return;
+    const recovered = await recoverConfig();
+    if (isClosing) {
+      flushRefreshWaiters();
+      return;
+    }
+    if (!recovered) {
+      showMessageState(t('errConfigUnavailable'), true, () => triggerRefresh());
+      setStatDisplay('offline', () => t('popupDisconnected'), true);
+      // Back off like any other failure: retrying the read on every tick of a
+      // 1.5s interval would hammer a storage area that is already unhappy. A
+      // click on the box goes through `triggerRefresh()`, which resets this.
+      consecutiveFails++;
+      flushRefreshWaiters();
+      scheduleNext();
+      return;
+    }
+    setStatDisplay('offline', () => t('popupConnecting'), true);
   }
   isPolling = true;
   needImmediateRefresh = false;
@@ -1242,7 +1264,17 @@ async function refreshOnce() {
 
     for (const [gid, ref] of taskNodes.entries()) {
       if (!seenGids.has(gid)) {
+        // The card holding focus is about to be removed; hand focus to its next
+        // sibling (or the previous one) so a keyboard user stays in the list.
+        // The check has to happen *before* the removal: afterwards the focused
+        // element is already detached and `contains()` answers false.
+        const active = document.activeElement;
+        const holdsFocus = Boolean(active) && Boolean(ref.card.contains?.(active));
+        const neighbour = ref.card.nextElementSibling || ref.card.previousElementSibling;
         ref.card.remove();
+        if (holdsFocus) {
+          focusWithoutScrolling(neighbour && neighbour.classList?.contains('task') ? neighbour : dom.list);
+        }
         taskNodes.delete(gid);
         fileDetails.delete(gid);
         detailAttempts.delete(gid);
@@ -1518,14 +1550,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   };
 
   ext.storage.onChanged.addListener(onStorageChanged);
-  // `readConfig()` rather than `getConfig()`: the latter substitutes the defaults
-  // when storage is unreadable, which is fine for a one-shot use but *fatal* for a
-  // value that is then cached for the life of the page (ext.js documents exactly
-  // this). A single transient `storage.get` rejection used to pin the factory
-  // endpoint with no secret for the whole popup, and `onStorageChanged` could never
-  // repair it because it only merges the keys that change later. Retry a few times
-  // and only then accept the defaults, so one bad read is not promoted to "the
-  // configuration"; the same bounded loop also covers a write that lands mid-read.
+  // A single transient `storage.get` rejection used to pin the factory endpoint
+  // with no secret for the whole popup, and `onStorageChanged` could never repair
+  // it because it only merges the keys that change later. Retry a few times, and
+  // when the read still fails mark the config *unknown* rather than accepting the
+  // defaults as if they were the user's settings (see `configKnown`); the same
+  // bounded loop also covers a write that lands mid-read.
   let loadedCfg = null;
   for (let attempt = 0; attempt < 3 && !isClosing; attempt++) {
     storageChangedDuringInit = false;
@@ -1592,9 +1622,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         const options = buildAddOptions();
         if (ref.retryOut) options.out = ref.retryOut;
         if (ref.retryDir) options.dir = ref.retryDir;
-        // `addDownload` reconciles a lost reply instead of reporting failure, so
-        // a timeout cannot leave the guard unarmed while the task actually exists.
-        const newGid = await addDownload(activeRpc, ref.uris, options);
+        // `addUri()` reconciles a lost reply instead of reporting failure, so a
+        // timeout cannot leave the guard unarmed while the task actually exists.
+        const newGid = await activeRpc.addUri(ref.uris, options);
         // The failed record stays in aria2's stopped list until the user deletes
         // it, so without this the card looks untouched and a normal double-click
         // queues the same file twice. Remember *which* gid was queued so the
@@ -1706,13 +1736,25 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
+  /**
+   * Refuse a mutation when the config could not be read.
+   *
+   * Every path that writes to aria2 goes through this. The defaults point at the
+   * documented `127.0.0.1:6800` with no secret, so acting on a guessed config
+   * shows and mutates whatever daemon happens to listen there. It is one function
+   * rather than a repeated `if` because two paths (the batch add and the torrent
+   * drop) had quietly been left without the check.
+   */
+  function refuseUnknownConfig() {
+    if (configKnown) return false;
+    showToast(t('errConfigUnavailable'), true);
+    return true;
+  }
+
   /** Queue one link in aria2; shared by the input box and dropped links. */
   async function addLink(url) {
     if (isClosing || !rpc) return false;
-    if (!configKnown) {
-      showToast(t('errConfigUnavailable'), true);
-      return false;
-    }
+    if (refuseUnknownConfig()) return false;
     const clean = typeof url === 'string' ? url.trim() : '';
     if (!clean) return false;
     if (!isSupportedDownloadUrl(clean)) {
@@ -1722,7 +1764,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
       // Same reconciliation as the retry path: a lost reply must not invite a
       // second press that queues the file twice.
-      await addDownload(rpc, clean, buildAddOptions());
+      await rpc.addUri(clean, buildAddOptions());
       showToast(t('toastAdded'));
       triggerRefresh();
       return true;
@@ -1767,6 +1809,11 @@ document.addEventListener('DOMContentLoaded', async () => {
           showToast(t('errUnsupportedUrl'), true);
           return;
         }
+        // The batch path mutates aria2 exactly like the single-link one, so it
+        // needs the same refusal on a guessed config. It had none: with storage
+        // unreadable, a pasted list was queued on `127.0.0.1:6800` — the
+        // documented default setup — with no secret and no user consent.
+        if (refuseUnknownConfig()) return;
         try {
           // One addUri per link: a single multi-element `uris` array would tell
           // aria2 these are MIRRORS of one resource, so it would download one
@@ -1812,8 +1859,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       showToast(t('errTorrentTooBig'), true);
       return;
     }
+    // Same refusal as every other mutation: a dropped .torrent is an add, and an
+    // add on a guessed endpoint lands in someone else's queue.
+    if (refuseUnknownConfig()) return;
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
+      // Reconciled like the link paths, so a torrent whose reply was lost is not
+      // reported as failed and then dropped a second time.
       await rpc.addTorrent(toBase64(bytes), [], buildAddOptions());
       showToast(t('toastTorrentAdded'));
       triggerRefresh();
@@ -1924,9 +1976,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     dom.proxyErr.style.display = 'none';
 
-    const { gid } = editingTask;
+    const { gid, mode: openedMode } = editingTask;
     const liveRef = taskNodes.get(gid);
     const mode = liveRef ? liveRef.proxyMode : 'none';
+    // The mode the dialog was opened in is what the button *says* it will do, so
+    // it must be the mode the click actually performs. Re-deriving the action from
+    // the live card alone meant a task that failed while the dialog was open turned
+    // "Save & Apply" into a silent re-queue (a brand-new download through the
+    // proxy, orphaning the partial file), and the inverse drift produced a
+    // misleading "not editable" refusal. When the two disagree, nothing is done:
+    // the dialog is closed and the user is told to reopen it.
+    if (mode !== openedMode) {
+      dom.proxyDlg.close();
+      showToast(t('toastProxyNotEditable'), true);
+      return;
+    }
     if (mode === 'none' || busyGids.has(gid)) {
       dom.proxyDlg.close();
       showToast(t('toastProxyNotEditable'), true);
@@ -1958,7 +2022,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const options = buildAddOptions(proxyVal);
         if (liveRef.retryOut) options.out = liveRef.retryOut;
         if (liveRef.retryDir) options.dir = liveRef.retryDir;
-        const newGid = await addDownload(rpc, uris, options);
+        const newGid = await rpc.addUri(uris, options);
         // Same duplicate guard as the plain retry: this branch re-queues too, so
         // it has to arm the flag or a double-click here still queues twice.
         liveRef.retriedGid = newGid || `?${gid}`;

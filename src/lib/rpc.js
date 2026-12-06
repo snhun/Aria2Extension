@@ -65,6 +65,33 @@ function clampCount(value, fallback) {
   return Math.min(1000, Math.round(n));
 }
 
+/**
+ * A 16-hex-digit gid, the form aria2 uses (GID is a 64-bit value printed as 16
+ * lowercase hex characters).
+ *
+ * A caller-chosen gid is what makes `addUri` answerable after a lost reply: if the
+ * request timed out, asking aria2 about this exact gid tells us whether the task
+ * exists (see `findAddedGid()`). `crypto.getRandomValues` is available in workers
+ * and pages alike; the `Math.random` fallback exists for a host that has no
+ * `crypto` at all and only has to be good enough to avoid a collision within one
+ * user's queue.
+ *
+ * Lives here rather than in each caller because the 16-hex contract is what
+ * `aria2.addUri`'s `gid` option and `findAddedGid()` both depend on: two private
+ * copies had already started to drift apart.
+ */
+export function makeClientGid() {
+  const bytes = new Uint8Array(8);
+  if (globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  let out = '';
+  for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
+  return out;
+}
+
 function decodeUrlComponent(value) {
   if (!value) return '';
   try {
@@ -276,16 +303,38 @@ export class Aria2RPC {
   }
 
   /**
-   * Add ONE download. `uris` is a list of mirrors of the *same* resource — the
-   * manual is explicit: "uris is an array of HTTP/FTP/SFTP/BitTorrent URIs
-   * (strings) pointing to the same resource. If you mix URIs pointing to
-   * different resources, then the download may fail or be corrupted without
-   * aria2 complaining."
+   * Add ONE download and return its gid.
+   *
+   * `uris` is a list of mirrors of the *same* resource — the manual is explicit:
+   * "uris is an array of HTTP/FTP/SFTP/BitTorrent URIs (strings) pointing to the
+   * same resource. If you mix URIs pointing to different resources, then the
+   * download may fail or be corrupted without aria2 complaining."
    *
    * For several independent downloads use `addUriList()`.
+   *
+   * A lost reply is reconciled rather than reported as a failure: the gid is
+   * chosen up front, so `findAddedGid()` can answer whether the task exists. There
+   * is deliberately no unreconciled variant — a caller that used one would report
+   * "add failed" for a download that is already running, and its natural retry
+   * would queue the file a second time.
    */
-  addUri(uris, options = {}) {
-    return this.call('aria2.addUri', [Array.isArray(uris) ? uris : [uris], options]);
+  async addUri(uris, options = {}, signal = null) {
+    const wantedGid = makeClientGid();
+    try {
+      const gid = await this.call(
+        'aria2.addUri',
+        [Array.isArray(uris) ? uris : [uris], { ...options, gid: wantedGid }],
+        signal
+      );
+      return typeof gid === 'string' ? gid : '';
+    } catch (err) {
+      if (!err?.isTimeout) throw err;
+      // A probe that cannot answer leaves the outcome unknown: report the original
+      // failure rather than inventing either answer.
+      const found = await this.findAddedGid(wantedGid, signal).catch(() => '');
+      if (!found) throw err;
+      return found;
+    }
   }
 
   /**
@@ -303,6 +352,11 @@ export class Aria2RPC {
    * download, an unsupported scheme the daemon refuses) used to be dropped on the
    * floor, so the popup reported "Added 1 link" with no way to tell which link
    * failed or why.
+   *
+   * Every sub-call carries a client-chosen gid, so a lost reply is reconciled
+   * exactly like the single-link path: a batch whose answer never arrived used to
+   * be reported as a flat failure, the popup kept every link in the box, and the
+   * user's retry queued all of them a second time.
    */
   async addUriList(uris, options = {}) {
     const list = Array.isArray(uris) ? uris.filter((uri) => typeof uri === 'string' && uri) : [];
@@ -311,11 +365,27 @@ export class Aria2RPC {
       const gid = await this.addUri(list[0], options);
       return { gids: [gid], failures: [] };
     }
-    const calls = list.map((uri) => ({
+    // One gid per link, in input order, so a lost reply is answerable per link.
+    const wanted = list.map(() => makeClientGid());
+    const calls = list.map((uri, i) => ({
       methodName: 'aria2.addUri',
-      params: this._withToken([[uri], options])
+      params: this._withToken([[uri], { ...options, gid: wanted[i] }])
     }));
-    const results = await this.call('system.multicall', [calls]);
+    let results;
+    try {
+      results = await this.call('system.multicall', [calls]);
+    } catch (err) {
+      // Only a timeout is ambiguous; anything else means nothing was created.
+      if (!err?.isTimeout) throw err;
+      // Ask aria2 which of the chosen gids exist. A probe that cannot answer
+      // leaves the whole batch unknown, so the original timeout is rethrown and
+      // nothing is claimed either way — as does a probe that confirms *nothing*
+      // landed: the batch really did fail, and the timeout is the honest message
+      // for it (an empty failure list would otherwise surface as "Unknown error").
+      const landed = await this.findAddedGids(wanted);
+      if (!landed.size) throw err;
+      results = list.map((_, i) => (landed.has(wanted[i]) ? [wanted[i]] : undefined));
+    }
     const gids = [];
     const failures = [];
     for (let i = 0; i < list.length; i++) {
@@ -331,9 +401,29 @@ export class Aria2RPC {
     return { gids, failures };
   }
 
-  /** `torrent` is the raw .torrent file, base64-encoded. */
-  addTorrent(torrent, uris = [], options = {}) {
-    return this.call('aria2.addTorrent', [torrent, Array.isArray(uris) ? uris : [], options]);
+  /**
+   * Upload a `.torrent` and return its gid.
+   *
+   * `torrent` is the raw .torrent file, base64-encoded. `aria2.addTorrent`
+   * accepts the same client-chosen `gid`, so a lost reply is reconciled exactly
+   * like `addUri()`: without that, a dropped torrent whose reply timed out was
+   * reported as a failure and simply re-dropped, leaving two copies in the queue.
+   */
+  async addTorrent(torrent, uris = [], options = {}, signal = null) {
+    const wantedGid = makeClientGid();
+    try {
+      const gid = await this.call(
+        'aria2.addTorrent',
+        [torrent, Array.isArray(uris) ? uris : [], { ...options, gid: wantedGid }],
+        signal
+      );
+      return typeof gid === 'string' ? gid : '';
+    } catch (err) {
+      if (!err?.isTimeout) throw err;
+      const found = await this.findAddedGid(wantedGid, signal).catch(() => '');
+      if (!found) throw err;
+      return found;
+    }
   }
 
   getOption(gid, signal = null) { return this.call('aria2.getOption', [gid], signal); }
@@ -368,13 +458,12 @@ export class Aria2RPC {
     if (!Array.isArray(results)) return out;
     for (let i = 0; i < list.length; i++) {
       const row = results[i];
-      // A per-call fault (the gid vanished between the poll and this request) is
-      // not worth surfacing: the card just keeps whatever it already had.
-      if (!Array.isArray(row) || !row[0] || typeof row[0] !== 'object') continue;
       // A failed sub-call comes back as a bare error struct instead of a
-      // `[result]` pair. Caching that would poison the name cache with an object
-      // that has no `files` at all, and the card would never be retried.
-      if (!Array.isArray(row[0]) && (row[0].code !== undefined || row[0].message)) continue;
+      // `[result]` pair, and a gid that vanished between the poll and this request
+      // is simply absent. Both are skipped: caching either would poison the name
+      // cache with an object that has no `files` at all, and the card would never
+      // be retried.
+      if (!Array.isArray(row) || !row[0] || typeof row[0] !== 'object') continue;
       out.set(list[i], row[0]);
     }
     return out;
@@ -436,5 +525,34 @@ export class Aria2RPC {
       return null;
     });
     return status && typeof status.gid === 'string' ? status.gid : '';
+  }
+
+  /**
+   * The batch form of `findAddedGid()`: which of these gids aria2 knows about.
+   *
+   * One `system.multicall` of `tellStatus` calls, so reconciling a whole pasted
+   * list costs a single request. A gid that faulted (absent) is simply not in the
+   * returned Set, and a transport failure propagates so the caller can keep the
+   * outcome "unknown" instead of reading it as "nothing landed".
+   */
+  async findAddedGids(gids, signal = null) {
+    const list = Array.isArray(gids) ? gids.filter((gid) => typeof gid === 'string' && gid) : [];
+    const found = new Set();
+    if (!list.length) return found;
+    const calls = list.map((gid) => ({
+      methodName: 'aria2.tellStatus',
+      params: this._withToken([gid, ['gid', 'status']])
+    }));
+    const results = await this.call('system.multicall', [calls], signal);
+    if (!Array.isArray(results)) return found;
+    for (let i = 0; i < list.length; i++) {
+      const row = results[i];
+      // `[result]` on success, a bare error struct when the gid is unknown.
+      if (!Array.isArray(row) || !row[0] || typeof row[0] !== 'object') continue;
+      if (row[0].code !== undefined || row[0].message) continue;
+      if (typeof row[0].gid === 'string' && row[0].gid) found.add(row[0].gid);
+      else found.add(list[i]);
+    }
+    return found;
   }
 }

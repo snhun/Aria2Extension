@@ -78,7 +78,7 @@ Object.assign(globalThis.chrome, {
     getURL: (p) => 'chrome-extension://test/' + p,
     onMessage: { addListener: (f) => listeners.message.push(f) }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }
   },
-  notifications: { create: () => 'n1' },
+  notifications: { create: (n) => { calls.push(['notify', n.title, n.message]); return 'n1'; } },
   // Cookie forwarding is opt-in; permissions.contains reports the grant and
   // cookies.getAll returns one cookie so the header path is exercised.
   permissions: { contains: async () => true },
@@ -458,8 +458,11 @@ const methods = (requests) => requests.map((r) => r.body.method);
 {
   const r = runScenario('basic', { storage: { interceptEnabled: true, minSizeMB: 10 } });
   assert.equal(r.suggests, 0, 'an intercepted download never reaches the browser download manager');
-  assert.deepEqual(r.calls, [['cancel', 1], ['erase', 1]],
-    'the browser download is cancelled and its record erased');
+  // The notification is only emitted once ownership is settled — after the
+  // erase — so its position in the call log is part of the contract.
+  assert.deepEqual(r.calls.map(([name, ...rest]) => [name, ...rest]), [
+    ['cancel', 1], ['erase', 1], ['notify', 'extName', 'notifyAdded']
+  ], 'the browser download is cancelled and erased, and only then is the task announced as added');
   const add = addUriOf(r.requests);
   assert.ok(add, 'the download is handed to aria2');
   assert.deepEqual(add.body.params[0], ['https://example.com/f.bin'], 'the final URL is what aria2 downloads');
@@ -475,10 +478,24 @@ const methods = (requests) => requests.map((r) => r.body.method);
   assert.ok(r.requests.some((q) => q.body.method === 'aria2.forceRemove'),
     'the duplicate aria2 task is removed so the file is not downloaded twice');
 }
+// A fallback must not announce "Task added" first. `dispatchToAria2()` used to
+// notify on its way out, before the caller decided the browser should keep the
+// file, so a failed `cancel()` told the user the task had gone to aria2 exactly
+// when `fallBackToBrowser()` removed it again.
+{
+  const r = runScenario('cancelFails', { cancelThrows: true, storage: { interceptEnabled: true, minSizeMB: 10 } });
+  const notifications = r.calls.filter(([name]) => name === 'notify');
+  assert.deepEqual(notifications.map(([, title]) => title), [],
+    'a download that is handed back to the browser is never announced as added');
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.forceRemove'), true,
+    'the aria2 copy is still removed');
+}
 // aria2 being unreachable must not cost the user the download.
 {
   const r = runScenario('rpcFails', { rpcThrows: true, storage: { interceptEnabled: true, minSizeMB: 10 } });
   assert.equal(r.suggests, 1, 'an unreachable aria2 hands the download back to the browser');
+  assert.equal(r.calls.some(([name, title]) => name === 'notify' && title === 'extName'), false,
+    'an add that never landed is not announced as added');
 }
 // An HTTP-level rejection from aria2 is the same situation as a transport error.
 {
@@ -531,8 +548,8 @@ const methods = (requests) => requests.map((r) => r.body.method);
 // path where `pause()` is actually called at all.
 {
   const r = runScenario('firefoxBasic', { firefox: true, storage: { interceptEnabled: true, minSizeMB: 10 } });
-  assert.deepEqual(r.calls.map(([name]) => name), ['pause', 'cancel', 'erase'],
-    'the Firefox path pauses, then cancels and erases the browser download');
+  assert.deepEqual(r.calls.map(([name]) => name), ['pause', 'cancel', 'erase', 'notify'],
+    'the Firefox path pauses, then cancels and erases the browser download, and announces it last');
   assert.ok(addUriOf(r.requests), 'the Firefox path still hands the download to aria2');
 }
 // `pause()` is best-effort: it holds the download still while the RPC is in
@@ -541,7 +558,7 @@ const methods = (requests) => requests.map((r) => r.body.method);
 // and erased, and only one copy of the file ends up on disk.
 {
   const r = runScenario('pauseFailsFirefox', { firefox: true, pauseThrows: true, storage: { interceptEnabled: true, minSizeMB: 10 } });
-  assert.deepEqual(r.calls.filter(([name]) => name !== 'pause').map(([name]) => name), ['cancel', 'erase'],
+  assert.deepEqual(r.calls.filter(([name]) => name !== 'pause').map(([name]) => name), ['cancel', 'erase', 'notify'],
     'a failed pause still cancels and erases the browser download');
   assert.ok(addUriOf(r.requests), 'a failed pause still hands the download to aria2');
   assert.equal(r.requests.some((q) => q.body.method === 'aria2.forceRemove'), false,
@@ -698,6 +715,12 @@ const methods = (requests) => requests.map((r) => r.body.method);
   assert.equal(r.resp.ok, true, 'a hung status read does not turn into a raw "Aborted" failure');
   assert.equal(r.calls.some(([name]) => name === 'unpause'), false,
     'an unreadable status still never justifies an unpause');
+  // Nothing was observed about the task, so the reply must not claim a definite
+  // "not resumed": the popup turns that into "please resume it manually", which is
+  // actively wrong advice for a task that is probably still running (aria2
+  // rejects Resume on an active task).
+  assert.equal(r.resp.unconfirmed, true,
+    'an unreadable status is reported as unconfirmed, not as a definite "not resumed"');
 }
 
 {
@@ -759,4 +782,4 @@ const methods = (requests) => requests.map((r) => r.body.method);
     'the browser download is handed back rather than cancelled without an aria2 copy');
 }
 
-console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, an unanswerable reconciliation and a stale same-URI task neither invent nor delete a gid, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), and cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working)');
+console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, an unanswerable reconciliation and a stale same-URI task neither invent nor delete a gid, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working, \"Task added\" is announced only once ownership is settled so a fallback never claims success, and an unreadable status is reported as unconfirmed rather than as a definite \"not resumed\")');

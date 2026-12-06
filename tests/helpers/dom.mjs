@@ -170,6 +170,22 @@ export class FakeElement {
 
   remove() {
     this.parentNode?.removeChild(this);
+    // A real DOM blurs a focused element when it leaves the document, which is the
+    // behaviour popup.js has to compensate for when a card drops out of the poll.
+    if (this.ownerDocument?.activeElement && this.contains(this.ownerDocument.activeElement)) {
+      this.ownerDocument.activeElement = null;
+    }
+  }
+
+  /** `Node.contains()`: true for the node itself and every descendant. */
+  contains(node) {
+    if (!node) return false;
+    let current = node;
+    while (current) {
+      if (current === this) return true;
+      current = current.parentNode ?? null;
+    }
+    return false;
   }
 
   replaceChildren(...children) {
@@ -548,7 +564,7 @@ export async function withBrowserEnv(fn, options = {}) {
  * when *it* is first evaluated — and unlike popup.js it is imported by a plain
  * relative specifier, so Node caches that one instance for the whole process.
  * Installing a fresh object per environment would therefore leave `ext` bound to
- * the first environment forever, and `getConfig()` would silently read the wrong
+ * the first environment forever, and `readConfig()` would silently read the wrong
  * storage area.
  *
  * A single stable object whose properties forward to the environment that is

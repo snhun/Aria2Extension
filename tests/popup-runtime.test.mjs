@@ -1369,9 +1369,67 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// ------------------- the batch paths honour the same config refusal
+// The single-link path refuses to touch a guessed endpoint, but the two *batch*
+// entry points — a pasted list and a dropped .torrent — were left without the
+// check. With storage unreadable they queued on `127.0.0.1:6800` (the documented
+// default setup) with no secret, and the torrent path even reported success.
+{
+  const env = await loadPopup({ rpcHandler: () => dashboard({}), storageFails: 99 });
+  env.requests.length = 0;
+  env.dom.uriInput.value = 'https://example.com/1.bin\nhttps://example.com/2.bin';
+  env.dom.addBtn.click();
+  await tick(30);
+  assert.equal(env.requests.length, 0,
+    'a pasted list is not queued on the factory endpoint when the config is unreadable');
+  assert.equal(env.dom.toast.className, 'err', 'the batch refusal is reported to the user');
+  env.close();
+}
+{
+  const env = await loadPopup({ rpcHandler: () => dashboard({}), storageFails: 99 });
+  env.requests.length = 0;
+  const file = {
+    name: 'linux.torrent',
+    type: 'application/x-bittorrent',
+    size: 1024,
+    arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer
+  };
+  const drop = { dataTransfer: { types: ['Files'], files: [file] } };
+  env.document.dispatchEvent({ type: 'drop', dataTransfer: drop.dataTransfer, preventDefault() {} });
+  await tick(30);
+  assert.equal(env.requests.length, 0,
+    'a dropped .torrent is not sent to the factory endpoint when the config is unreadable');
+  env.close();
+}
+
+// ------------------- an unreadable config must not latch for the page's life
+// The `!configKnown` early return used to sit *before* the try/finally, so it
+// never reached `scheduleNext()`: after one unreadable read no poll timer
+// existed at all, the "click to retry" box re-ran into an identical memoised
+// message, and even a later successful `storage.set` produced no request. A
+// transient hiccup pinned the popup on "settings unavailable" until it was closed
+// and reopened.
+{
+  // Five failing reads: the page's own three init attempts, plus the two the
+  // first poll's recovery attempt makes. The sixth read (a later poll) succeeds.
+  const env = await loadPopup({ rpcHandler: () => dashboard({ active: [task('a1')] }), storageFails: 5 });
+  assert.equal(env.requests.length, 0, 'no request is made while the config is unknown');
+  assert.equal(env.pendingTimers() > 0, true,
+    'the poll timer is still armed, so the popup can recover on its own');
+  assert.equal(env.dom.globalStat.textContent !== '',
+    true, 'the header says something instead of staying on "Connecting..." for ever');
+  // Storage recovers: the next poll re-reads it and starts working.
+  await env.refresh();
+  assert.equal(env.requests.length >= 1, true,
+    'a recovered config resumes polling instead of leaving the popup stuck');
+  assert.equal(env.requests[0].url, 'http://127.0.0.1:6800/jsonrpc',
+    'the recovered poll uses the endpoint the retried read actually returned');
+  env.close();
+}
+
 // ------------------- a transient storage failure must not pin the defaults
-// `getConfig()` substitutes DEFAULT_CONFIG when storage is unreadable, which is
-// fine for a one-shot use but fatal for a value the popup then caches for its whole
+// A config reader that substituted DEFAULT_CONFIG when storage is unreadable would
+// be fine for a one-shot use but fatal for a value the popup then caches for its whole
 // life: one rejected `storage.get` repointed the popup at 127.0.0.1:6800 with no
 // secret, and `onStorageChanged` could never repair it because it only merges keys
 // that change afterwards. The popup must retry, then fall back.
@@ -1581,4 +1639,115 @@ async function tick(ms = 5) {
   env.close();
 }
 
-console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, an unconfirmed proxy change being reported as such instead of claimed as applied, a retry whose reply was lost being reconciled rather than reported as failed (so the duplicate guard still arms), a huge file list not being retained in the detail cache while the multi-file and magnet decisions keep working, an unreadable config never talking to a guessed daemon, and malformed RPC payload tolerance)');
+// ------------------- focus survives a card disappearing
+// A card that drops out of the poll is removed from the DOM. If it held focus, the
+// browser resets focus to <body> and a keyboard user deleting several tasks has to
+// tab in from the header again after each one.
+{
+  let phase = 0;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') {
+        return phase === 0
+          ? dashboard({ active: [task('k1'), task('k2')] })
+          : dashboard({ active: [task('k2')] });
+      }
+      return 'ok';
+    }
+  });
+  await tick();
+  const first = cardFor(env.dom.list, 'k1');
+  const del = first.children.find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'delete');
+  del.focus();
+  assert.equal(env.document.activeElement, del, 'the delete button holds focus');
+  phase = 1;
+  await env.refresh();
+  await tick(10);
+  assert.notEqual(env.document.activeElement, del,
+    'focus leaves the removed button instead of staying on a detached node');
+  assert.equal(env.document.activeElement?.classList?.contains('task') ?? false, true,
+    'focus lands on the neighbouring card, so the user stays in the list');
+  assert.equal(env.document.activeElement.dataset.gid, 'k2', 'the survivor is the one focused');
+  env.close();
+}
+
+// ------------------- each pasted link carries a reconcilable gid
+// `addUriList()` used to be the only add path with no client-chosen gid, so a
+// multicall whose reply was lost could not be reconciled: the popup reported a
+// flat failure, kept every link in the box, and the retry queued all of them a
+// second time. Every sub-call now names its own gid, which is what makes the
+// timeout probe in lib/rpc.js (covered by tests/rpc.test.mjs) answerable.
+{
+  const chosen = [];
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') {
+        const batch = body.params[0];
+        if (batch.every((c) => c.methodName === 'aria2.addUri')) {
+          for (const call of batch) chosen.push(call.params[1]?.gid ?? '');
+          return batch.map((_, i) => [`gid${i}`]);
+        }
+        return dashboard({});
+      }
+      return 'ok';
+    }
+  });
+  env.requests.length = 0;
+  env.dom.uriInput.value = 'https://a.example/1.bin\nhttps://a.example/2.bin';
+  env.dom.addBtn.click();
+  await tick(30);
+  assert.equal(chosen.length, 2, 'each pasted link is its own addUri sub-call');
+  assert.equal(chosen.every((gid) => /^[0-9a-f]{16}$/.test(gid)), true,
+    'each sub-call carries the 16-hex gid a lost reply can be reconciled against');
+  assert.equal(new Set(chosen).size, 2, 'the gids are distinct per link');
+  assert.equal(env.dom.uriInput.value, '',
+    'a batch that aria2 accepted clears the box instead of inviting a duplicate retry');
+  env.close();
+}
+
+// ------------------- the proxy dialog performs what its button says
+// `editingTask.mode` (captured when the dialog opened) drove only the labels,
+// while `saveTaskProxy()` re-derived the action from the live card. A task that
+// failed while the dialog was open therefore turned "Save & Apply" into a silent
+// re-queue: a brand-new download through the proxy, orphaning the partial file.
+{
+  let failing = false;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        return detailResponse(body, { g1: [{ path: '/d/a.bin', uris: [{ uri: 'http://h/a.bin' }] }] });
+      }
+      if (body.method === 'system.multicall') {
+        return failing
+          ? dashboard({ stopped: [task('g1', { status: 'error', errorCode: '1' })] })
+          : dashboard({ active: [task('g1')] });
+      }
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  // Open the dialog on the live task ("Save & Apply").
+  const name = cardFor(env.dom.list, 'g1').children
+    .find((c) => c.classList.contains('task-head')).children
+    .find((c) => c.classList.contains('name'));
+  name.dispatchEvent({ type: 'click', target: name });
+  await tick(10);
+  assert.equal(env.dom.proxySaveBtn.textContent, 'proxyDlgSave',
+    'the dialog opened in live mode, so its button offers a live change');
+  // The task fails while the dialog is open.
+  failing = true;
+  await env.refresh();
+  await tick(10);
+  env.requests.length = 0;
+  env.dom.proxySaveBtn.dispatchEvent({ type: 'click', target: env.dom.proxySaveBtn });
+  await tick(20);
+  assert.equal(env.requests.some((r) => r.body?.method === 'aria2.addUri'), false,
+    'a stale "Save & Apply" does not silently re-queue the task as a new download');
+  assert.equal(env.dom.toast.className, 'err',
+    'the mismatch is reported instead of being performed');
+  env.close();
+}
+
+console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, an unconfirmed proxy change being reported as such instead of claimed as applied, a retry whose reply was lost being reconciled rather than reported as failed (so the duplicate guard still arms), a huge file list not being retained in the detail cache while the multi-file and magnet decisions keep working, an unreadable config never talking to a guessed daemon (batch paste and torrent drop included) and recovering on its own once storage works again, a proxy dialog that performs only what its button says after the task changed underneath it, keyboard focus staying in the list when a card disappears, and malformed RPC payload tolerance)');

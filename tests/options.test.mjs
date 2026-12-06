@@ -5,7 +5,7 @@
  * failure that matters most is not a cosmetic one: when the stored settings cannot
  * be read, showing the factory defaults as if they were the saved values means the
  * next Save silently replaces a working remote endpoint and secret with
- * `127.0.0.1:6800` and an empty token. `getConfig()` does exactly that substitution,
+ * `127.0.0.1:6800` and an empty token. A defaults-substituting reader does exactly that,
  * so this suite pins the contract that the page must not build its form from it.
  */
 import assert from 'node:assert/strict';
@@ -83,7 +83,7 @@ async function loadOptions({ cfg = {}, storageGet = null } = {}) {
 }
 
 // ------------------------- an unreadable config must NOT be replaced by defaults
-// This is the destructive case: the page used to call getConfig(), which returns
+// This is the destructive case: the page used to call a defaults-substituting reader, which returns
 // DEFAULT_CONFIG when storage fails. The form then showed the factory endpoint and
 // an empty secret, and pressing Save wrote them over the real configuration.
 {

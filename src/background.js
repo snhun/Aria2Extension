@@ -17,7 +17,7 @@ import {
   hasCookiePermission
 } from './lib/ext.js';
 import { t } from './lib/i18n.js';
-import { Aria2RPC } from './lib/rpc.js';
+import { Aria2RPC, makeClientGid } from './lib/rpc.js';
 
 let cachedCfg = null;
 let cfgPromise = null;
@@ -72,6 +72,23 @@ function isHandled(id) {
   return true;
 }
 
+// A storage read that never settles would otherwise pin `cfgPromise` for the
+// worker's whole life: every later caller awaits the same dead promise, nothing
+// re-reads, and interception stays silently disabled until the worker is torn
+// down. Bounding the read turns "hung for ever" into "unknown for this event",
+// which the next download retries.
+const CONFIG_READ_TIMEOUT_MS = 5000;
+
+function withTimeout(promise, ms, onTimeout) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(onTimeout()), ms);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      () => { clearTimeout(timer); resolve(onTimeout()); }
+    );
+  });
+}
+
 function ensureConfig() {
   if (cachedCfg) return Promise.resolve(cachedCfg);
   if (!cfgPromise) {
@@ -84,7 +101,7 @@ function ensureConfig() {
       for (let attempt = 0; attempt < 4; attempt++) {
         const version = cfgVersion;
         try {
-          cfg = await readConfig();
+          cfg = await withTimeout(readConfig(), CONFIG_READ_TIMEOUT_MS, () => null);
         } catch {
           // A storage read can fail transiently (profile not ready right after
           // startup, lock contention). Treating that as "the config is the
@@ -95,9 +112,14 @@ function ensureConfig() {
           // next event. `configKnown` records that we are guessing.
           return null;
         }
+        if (!cfg) return null;
         if (version === cfgVersion) return cfg;
       }
-      return cfg;
+      // Every attempt raced a write. Caching the last snapshot anyway is what the
+      // loop exists to prevent — it would pin a config that is already known to
+      // be older than storage, with nothing left to invalidate it. Report the
+      // read as unknown and let the next event retry.
+      return null;
     };
     const p = readFresh()
       .then((cfg) => {
@@ -144,9 +166,9 @@ ext.storage.onChanged.addListener((changes, area) => {
   if (changes.excludedDomains) {
     excludedSet = parseExcludedDomains(cachedCfg.excludedDomains);
   }
-  if (changes.rpcUrl || changes.rpcSecret) {
-    cachedRpc = null;
-  }
+  // The RPC client is deliberately not invalidated here: `getRpcClient()` rebuilds
+  // it whenever the endpoint or secret it holds differs from the config, so
+  // clearing the cache would only cost a redundant object.
 });
 
 ensureConfig().catch(() => {});
@@ -275,26 +297,6 @@ function notify(title, message) {
 }
 
 /**
- * A 16-hex-digit gid, the form aria2 uses (GID is a 64-bit value printed as 16
- * lowercase hex characters).
- *
- * A caller-chosen gid is what makes `addUri` answerable after a lost reply: if the
- * request timed out, asking aria2 about this exact gid tells us whether the task
- * exists. `crypto.getRandomValues` is available in both workers and pages.
- */
-function makeClientGid() {
-  const bytes = new Uint8Array(8);
-  if (globalThis.crypto?.getRandomValues) {
-    globalThis.crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
-  let out = '';
-  for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
-  return out;
-}
-
-/**
  * Queue one download and return the gid aria2 assigned.
  *
  * Throws when the task was definitively not created. A lost reply is reconciled
@@ -320,42 +322,22 @@ async function dispatchToAria2(url, { filename = '', referer = '', incognito = f
   const headers = await buildHeaders(cleanUrl, referer, cfg.forwardCookies, { incognito, cookieStoreId });
   if (headers.length) options.header = headers;
 
-  // A client-chosen gid makes the add idempotent from our side: if the reply is
-  // lost, we can ask whether *this* task exists instead of guessing.
-  const wantedGid = makeClientGid();
-  options.gid = wantedGid;
+  // `addUri()` chooses the gid up front and reconciles a lost reply, so a
+  // timeout never becomes a silent second copy — see lib/rpc.js.
+  const gid = await rpc.addUri(cleanUrl, options);
+  return { gid, label: filename || (cleanUrl.length > 60 ? `${cleanUrl.slice(0, 59)}…` : cleanUrl) };
+}
 
-  let gid = '';
-  try {
-    const result = await rpc.addUri(cleanUrl, options);
-    gid = typeof result === 'string' ? result : '';
-  } catch (err) {
-    // Only a timeout is ambiguous. A refusal (bad option, unsupported URI, HTTP
-    // error) means the task was never created, so the caller must fall back.
-    if (!err?.isTimeout) throw err;
-    // The request was on the wire when our deadline fired. Ask aria2 whether it
-    // landed before deciding: a blind fallback downloads the file twice (once in
-    // aria2, once in the browser) and leaves the user with two copies.
-    let found = '';
-    try {
-      found = await rpc.findAddedGid(wantedGid);
-    } catch {
-      // Could not even ask: nothing at all is known. Do NOT invent a gid here.
-      // The value would be handed back as the add's result and then used as a
-      // *delete handle* by `fallBackToBrowser()` (`aria2.forceRemove`), and the
-      // "Task added" notification would claim success for an operation that may
-      // never have happened. Throwing takes the conservative path instead: the
-      // browser keeps its download (so the file is never lost) and nothing is
-      // removed from aria2. The cost is a possible duplicate the user can see and
-      // delete, which is strictly better than losing the download.
-      throw err;
-    }
-    if (!found) throw err;
-    gid = found;
-  }
-  const label = filename || (cleanUrl.length > 60 ? `${cleanUrl.slice(0, 59)}…` : cleanUrl);
+/**
+ * Announce a task that aria2 accepted.
+ *
+ * Deliberately separate from `dispatchToAria2()`: the caller may still decide the
+ * browser should keep the file, and `fallBackToBrowser()` then deletes that same
+ * task. Announcing success inside the dispatch told the user the file had gone to
+ * aria2 exactly when the extension was about to remove it.
+ */
+function notifyAdded(label) {
   notify(t('extName'), t('notifyAdded', label));
-  return gid;
 }
 
 /**
@@ -556,12 +538,20 @@ async function handleApplyTaskProxy({ gid, proxy }) {
     // unknown. Pressing Resume on an active task is an aria2 error, so that
     // advice can be actively wrong.
     if (!optionApplied) {
-      const repaired = wasActive && before
+      const repaired = wasActive
         ? await ensureResumed(rpc, gid, Math.max(deadline, Date.now() + RESUME_BUDGET_MS))
         : false;
       return { proxy: check.value, resumed: repaired, unconfirmed: true };
     }
-    if (!before) return { proxy: check.value, resumed: false };
+    // The status could not be read, so nothing was observed: aria2 pauses the
+    // group while it swaps `all-proxy` and restarts it itself, and there is no
+    // evidence either way. Reporting a definite `resumed: false` made the popup
+    // say "applied, but the task could not be resumed, please resume it manually"
+    // for a task that was most likely running — and pressing Resume on an active
+    // task is an aria2 error. The sibling branch above already answers
+    // `unconfirmed` for exactly this "we observed nothing" state; this one has to
+    // agree.
+    if (!before) return { proxy: check.value, resumed: false, unconfirmed: true };
     // `ensureResumed` gets a floor of its own, exactly like the repair does. The
     // shared deadline is taken *before* `getStatus`, so on a slow-but-healthy
     // daemon (600ms per call is ordinary for the remote setup the README
@@ -597,11 +587,14 @@ ext.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
   try {
-    await dispatchToAria2(info.linkUrl, {
+    const { label } = await dispatchToAria2(info.linkUrl, {
       referer: tab?.url || '',
       incognito: Boolean(tab?.incognito),
       cookieStoreId: tab?.cookieStoreId || ''
     });
+    // The context-menu path never hands the download back, so success is settled
+    // the moment the add returns.
+    notifyAdded(label);
   } catch (err) {
     notify(t('notifyConnectFailed'), getErrorMessage(err, t('errUnknown')));
   }
@@ -667,7 +660,7 @@ async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecke
 
   try {
     const filename = extractFilename(item.filename);
-    const gid = await dispatchToAria2(targetUrl, {
+    const { gid, label } = await dispatchToAria2(targetUrl, {
       filename,
       referer: item.referrer || '',
       incognito: Boolean(item.incognito),
@@ -675,7 +668,7 @@ async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecke
     });
     // The suggest() watchdog may have released the download to the browser while
     // this was in flight. Cancelling it now would destroy a download the user can
-    // already see running, and the notification would still claim it was added.
+    // already see running, so the aria2 copy is dropped and nothing is announced.
     if (isReleased?.()) {
       await fallBackToBrowser(item, gid, holdSuggest);
       return false;
@@ -689,9 +682,14 @@ async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecke
       if (isReleased?.()) {
         // The record is already gone, so there is nothing to hand back; just make
         // sure the aria2 copy is not left alongside it.
+        await fallBackToBrowser(item, gid, holdSuggest);
         return false;
       }
       await ext.downloads.erase({ id: item.id }).catch(() => {});
+      // Ownership is settled: only now is the task really aria2's, so only now is
+      // "Task added" true. Announcing it earlier told the user the file had gone
+      // to aria2 on the very paths that then deleted it again.
+      notifyAdded(label);
       return true;
     }
     // The browser download survived the cancel: hand it back to the user and

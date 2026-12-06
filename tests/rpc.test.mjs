@@ -93,7 +93,11 @@ const withSecret = new Aria2RPC(RPC_URL, 's3cret');
 await withSecret.getVersion();
 assert.deepEqual(captured[0].body.params, ['token:s3cret'], 'a configured secret is prepended as token:<secret>');
 await withSecret.addUri('https://example.com/f.zip', { out: 'f.zip' });
-assert.deepEqual(captured[1].body.params, ['token:s3cret', ['https://example.com/f.zip'], { out: 'f.zip' }], 'the token does not replace the real parameters');
+assert.equal(captured[1].body.params[0], 'token:s3cret', 'the token does not replace the real parameters');
+assert.deepEqual(captured[1].body.params[1], ['https://example.com/f.zip'], 'the URI list follows the token');
+assert.equal(captured[1].body.params[2].out, 'f.zip', 'the caller options follow the URI list');
+assert.match(String(captured[1].body.params[2].gid), /^[0-9a-f]{16}$/,
+  'the add also carries the client-chosen gid a lost reply is reconciled against');
 // Adding a task takes a *list* of URIs (mirrors are one task); a single string is
 // wrapped, and a list is passed through.
 await withSecret.addUri(['https://a.example/f.zip', 'https://b.example/f.zip']);
@@ -529,9 +533,120 @@ await new Aria2RPC(RPC_URL).changeOption('g1', { 'all-proxy': 'http://127.0.0.1:
 assert.deepEqual(captured[0].body.params, ['g1', { 'all-proxy': 'http://127.0.0.1:7890' }], 'changeOption takes the gid and the option patch');
 installFetch(() => resultResponse({}));
 await new Aria2RPC(RPC_URL).addTorrent('BASE64', ['https://example.com/a.torrent']);
-assert.deepEqual(captured[0].body.params, ['BASE64', ['https://example.com/a.torrent'], {}], 'addTorrent takes the raw torrent, the web seeds and options');
+assert.deepEqual(captured[0].body.params.slice(0, 2), ['BASE64', ['https://example.com/a.torrent']],
+  'addTorrent takes the raw torrent and the web seeds');
+assert.match(String(captured[0].body.params[2].gid), /^[0-9a-f]{16}$/,
+  'addTorrent also carries a client-chosen gid, so a lost reply is reconcilable');
+
+// ------------------------------------------------- reconciled add paths
+// A lost reply is not a refusal: the request was on the wire, so aria2 may have
+// created the task. Every add path therefore chooses its gid up front and asks
+// aria2 about it before reporting a failure — otherwise the natural retry queues
+// the same download twice.
+{
+  const client = new Aria2RPC(RPC_URL, '', 500);
+  // 1. The reply is lost, and the probe finds the task: the add is a success.
+  let addCalls = 0;
+  installFetch((entry) => {
+    const body = entry.body;
+    if (body.method === 'aria2.addUri') {
+      addCalls++;
+      const chosen = body.params[1]?.gid;
+      return new Promise((_, reject) => {
+        entry.init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+    }
+    // The probe: answer with the gid that was asked about.
+    return resultResponse({ gid: body.params[0], status: 'active' });
+  });
+  const landed = await client.addUri('https://a/1', { out: 'a.bin' });
+  assert.match(landed, /^[0-9a-f]{16}$/, 'a timed-out add whose task exists resolves with that gid');
+  assert.equal(addCalls, 1, 'the add is not retried, which is what would create the duplicate');
+  const addParams = captured.find((c) => c.body.method === 'aria2.addUri').body.params;
+  assert.equal(addParams[1].gid, landed, 'the gid reported back is the one the add was given');
+  assert.equal(addParams[1].out, 'a.bin', 'the caller options still travel with the add');
+
+  // 2. The reply is lost and the probe says the task does not exist: a failure.
+  installFetch((entry) => {
+    const body = entry.body;
+    if (body.method === 'aria2.addUri') {
+      return new Promise((_, reject) => {
+        entry.init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+    }
+    return jsonResponse({ jsonrpc: '2.0', id: '1', error: { code: 1, message: 'GID not found' } });
+  });
+  const lost = await capture(client.addUri('https://a/1'));
+  // The add's own timeout is what is reported: the probe answered "no such task",
+  // so the failure really happened, and the message the user sees stays the one
+  // for a request that never came back.
+  assert.equal(lost.error?.message, 'errTimeout', 'a task aria2 confirms does not exist is reported as a failure');
+
+  // 3. The probe itself cannot answer: nothing is known, so the original
+  //    timeout is reported rather than a gid that may not exist.
+  installFetch((entry) => new Promise((_, reject) => {
+    entry.init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+  }));
+  const unknown = await capture(client.addUri('https://a/1'));
+  assert.equal(unknown.error?.message, 'errTimeout', 'an unanswerable probe keeps the timeout reading, never an invented gid');
+
+  // 4. A refusal is not ambiguous and must not be probed at all.
+  installFetch(() => jsonResponse({ jsonrpc: '2.0', id: '1', error: { code: 28, message: 'Bad option' } }));
+  const refused = await capture(client.addUri('https://a/1'));
+  assert.equal(refused.error?.message, 'Bad option', 'a refused add reports aria2\'s own message');
+  assert.equal(captured.length, 1, 'a refusal is not reconciled: nothing was created');
+}
+
+{
+  // The batch path names one gid per link, and a lost multicall is reconciled
+  // with a single probe instead of being reported as a flat failure.
+  const client = new Aria2RPC(RPC_URL, '', 500);
+  const chosen = [];
+  installFetch((entry) => {
+    const body = entry.body;
+    if (body.method === 'system.multicall') {
+      const batch = body.params[0];
+      if (batch.every((c) => c.methodName === 'aria2.addUri')) {
+        for (const call of batch) chosen.push(call.params[1].gid);
+        return new Promise((_, reject) => {
+          entry.init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+      }
+      // The probe: the first link landed, the second did not.
+      return resultResponse(batch.map((c, i) => (i === 0
+        ? [{ gid: c.params[0], status: 'active' }]
+        : { code: 1, message: 'GID not found' })));
+    }
+    return resultResponse('OK');
+  });
+  const batch = await client.addUriList(['https://a/1', 'https://a/2']);
+  assert.equal(chosen.length, 2, 'every sub-call carries a client-chosen gid');
+  assert.equal(new Set(chosen).size, 2, 'the gids are distinct per link');
+  assert.deepEqual(batch.gids, [chosen[0]], 'the link the probe found is reported as added');
+  assert.deepEqual(batch.failures.map((f) => f.uri), ['https://a/2'],
+    'the link that really did not land is the only one kept in the box');
+}
+
+{
+  // A torrent upload is reconciled the same way.
+  const client = new Aria2RPC(RPC_URL, '', 500);
+  installFetch((entry) => {
+    const body = entry.body;
+    if (body.method === 'aria2.addTorrent') {
+      const chosen = body.params[2]?.gid;
+      return new Promise((_, reject) => {
+        entry.init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+    }
+    return resultResponse({ gid: body.params[0], status: 'active' });
+  });
+  const torrentGid = await client.addTorrent('BASE64', [], {});
+  assert.match(torrentGid, /^[0-9a-f]{16}$/, 'a timed-out torrent upload whose task exists resolves with that gid');
+  const torrentParams = captured.find((c) => c.body.method === 'aria2.addTorrent').body.params;
+  assert.equal(torrentParams[2].gid, torrentGid, 'the torrent add also carries the gid it is reconciled against');
+}
 
 uninstallFetch();
 assert.equal(globalThis.fetch, realFetch, 'the global fetch is restored when the suite finishes');
 
-console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, four-call multicall payload with shared task field list, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, independent multi-link add as one addUri per link with each refused link reason preserved, batched on-demand file-detail lookup with per-call fault tolerance, single-request bulk removal with per-call failure tolerance, stopped-record listing and the remaining task-level method parameter shapes)');
+console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, four-call multicall payload with shared task field list, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, independent multi-link add as one addUri per link with each refused link reason preserved, batched on-demand file-detail lookup with per-call fault tolerance, single-request bulk removal with per-call failure tolerance, stopped-record listing, the remaining task-level method parameter shapes, and the reconciled add paths — a lost reply resolved by probing the chosen gid, a lost reply aria2 confirms never landed reported as a failure, an unanswerable probe that invents nothing, a refusal that is never probed, the batch path naming one gid per link and reconciling a lost multicall with a single probe, and a torrent upload reconciled the same way)');

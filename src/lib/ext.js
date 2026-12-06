@@ -124,22 +124,25 @@ export function parseExcludedDomains(text = '') {
   // itself became a rule.
   const lines = [];
   for (const raw of text.split(/\r?\n/)) {
-    // A line that *starts* as a comment is dropped whole, before any comma/semicolon
-    // split. Splitting first turned the tail of a prose comment into a live rule:
-    // `# Blocked: a.com, b.com` added `b.com`, and `# internal: nas.local,
-    // printer.local` added `printer.local` — silently un-excluding hosts the user
-    // never named. Only a *trailing* comment may follow a real rule.
+    // Comments are stripped *before* the comma/semicolon split, not after.
+    // Splitting first turned the tail of a prose comment into a live rule:
+    // `# Blocked: a.com, b.com` added `b.com`, and `example.com # work, b.com`
+    // added `b.com` even though the line reads as one host plus a note —
+    // silently un-excluding a host the user never named. A trailing comment is
+    // recognised only where a comment may legally start: at the beginning of
+    // the text or after whitespace, so a `#` inside a host is left alone.
     const trimmedLine = raw.trim();
-    if (trimmedLine.startsWith('#') || trimmedLine.startsWith('//')) continue;
+    if (!trimmedLine) continue;
+    const withoutComment = trimmedLine
+      .replace(/(^|\s)(?:#|\/\/).*$/, '')
+      .trim();
+    if (!withoutComment) continue;
     // Bracketed IPv6 literals contain no comma, so a plain split is safe here.
-    for (const part of trimmedLine.split(/[,;]/)) lines.push(part);
+    for (const part of withoutComment.split(/[,;]/)) lines.push(part);
   }
   for (const raw of lines) {
-    // Both `#` and `//` start a comment, and either may trail a rule. Stripping
-    // only `#` used to leave "example.com // note" with an inner space, which
-    // the whitespace check below then dropped — silently un-excluding the host.
-    let s = raw.replace(/\s+#.*$/, '').replace(/\s+\/\/.*$/, '').trim().toLowerCase();
-    if (!s || s.startsWith('#') || s.startsWith('//')) continue;
+    let s = raw.trim().toLowerCase();
+    if (!s) continue;
     if (s.includes('://')) {
       try {
         s = new URL(s).hostname.toLowerCase();
@@ -403,22 +406,17 @@ export async function hasCookiePermission() {
 }
 
 /**
- * Read the config, substituting the defaults when storage is unavailable.
+ * Read and normalise the config, propagating a storage failure to the caller.
  *
- * Safe for a caller that uses the value for one operation. A caller that *caches*
- * the result must use `readConfig()` instead: caching a substituted default would
- * pin it, silently re-enabling interception, dropping the user's excluded domains
- * and repointing at the default RPC endpoint for the life of the worker.
+ * Deliberately the *only* config reader. There used to be a second one,
+ * `getConfig()`, that substituted `DEFAULT_CONFIG` on failure; every production
+ * caller had already migrated away from it because a substituted default is
+ * destructive in both directions — cached, it pins the factory endpoint for the
+ * life of the worker; used for one Save, it overwrites the user's real settings.
+ * Leaving it exported invited a new caller to make that mistake, so it is gone:
+ * callers that cannot read the config must decide what "unknown" means for them
+ * (`background.js` and `popup.js` fail closed, `options.js` disables the form).
  */
-export async function getConfig() {
-  try {
-    return await readConfig();
-  } catch {
-    return { ...DEFAULT_CONFIG };
-  }
-}
-
-/** Read and normalise the config, propagating a storage failure to the caller. */
 export async function readConfig() {
   return normalizeConfig(await ext.storage.local.get(DEFAULT_CONFIG));
 }
