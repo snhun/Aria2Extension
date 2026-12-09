@@ -16,6 +16,7 @@ import {
   getErrorMessage,
   hasCookiePermission
 } from './lib/ext.js';
+import { rememberTaskHeaders } from './lib/headers.js';
 import { t } from './lib/i18n.js';
 import { Aria2RPC } from './lib/rpc.js';
 
@@ -212,7 +213,10 @@ function setupContextMenu() {
         {
           id: 'send-to-aria2',
           title: t('contextMenuSend'),
-          contexts: ['link']
+          // `link` carries `info.linkUrl`; the media contexts carry `info.srcUrl`.
+          // A right-click on an image or a video is the most common "download this
+          // with aria2" gesture there is, and it used to offer no menu at all.
+          contexts: ['link', 'image', 'video', 'audio']
         },
         () => { void ext.runtime?.lastError; }
       );
@@ -350,6 +354,11 @@ async function dispatchToAria2(url, { filename = '', referer = '', incognito = f
   // `addUri()` chooses the gid up front and reconciles a lost reply, so a
   // timeout never becomes a silent second copy — see lib/rpc.js.
   const gid = await rpc.addUri(cleanUrl, options);
+  // Keep the request headers so the popup can replay them when this task fails and
+  // is retried: aria2 keeps them only inside the task, and `getOption` does not
+  // answer for a stopped gid. Memory-only and bounded; a failure here must never
+  // affect the download, so it is not awaited.
+  if (headers.length) rememberTaskHeaders(gid, headers).catch(() => {});
   return { gid, label: filename || (cleanUrl.length > 60 ? `${cleanUrl.slice(0, 59)}…` : cleanUrl) };
 }
 
@@ -647,13 +656,14 @@ ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 ext.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== 'send-to-aria2' || !info.linkUrl) return;
-  if (!isSupportedDownloadUrl(info.linkUrl)) {
+  const target = info.linkUrl || info.srcUrl || '';
+  if (info.menuItemId !== 'send-to-aria2' || !target) return;
+  if (!isSupportedDownloadUrl(target)) {
     notify(t('extName'), t('errUnsupportedUrl'));
     return;
   }
   try {
-    const { label } = await dispatchToAria2(info.linkUrl, {
+    const { label } = await dispatchToAria2(target, {
       referer: tab?.url || '',
       incognito: Boolean(tab?.incognito),
       cookieStoreId: tab?.cookieStoreId || ''

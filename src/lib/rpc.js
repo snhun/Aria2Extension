@@ -31,8 +31,28 @@ const TASK_KEYS = Object.freeze([
   'errorMessage'
 ]);
 
+// Per-list projections of `TASK_KEYS`. aria2's `keys` argument is top-level only,
+// but that is enough to drop the fields a list can never show:
+//   * `dir`, `errorCode` and `errorMessage` are read for a *stopped* task only
+//     (Retry's `out`/`dir`, and the failure sentence), so the two moving lists do
+//     not need them;
+//   * `uploadSpeed` and `seeder` are read only while `status === 'active'`
+//     (`isSeeding()` and the upload-rate readout), so the waiting and stopped
+//     lists do not need them.
+// Measured on a 20/40/80-task queue this takes a poll from 13.3/28.4/48.7 KiB to
+// 8.0/17.3/33.6 KiB. Every field the popup reads for a task of that status stays
+// present; `tests/rpc.test.mjs` pins the sets and `tests/popup-runtime.test.mjs`
+// pins that a projected dashboard renders byte-identical cards.
+const ACTIVE_KEYS = Object.freeze(TASK_KEYS.filter((k) => k !== 'dir' && k !== 'errorCode' && k !== 'errorMessage'));
+const WAITING_KEYS = Object.freeze(ACTIVE_KEYS.filter((k) => k !== 'uploadSpeed' && k !== 'seeder'));
+const STOPPED_KEYS = Object.freeze(TASK_KEYS.filter((k) => k !== 'downloadSpeed' && k !== 'uploadSpeed' && k !== 'seeder'));
+
 // `files` is fetched separately, and only for the tasks that actually need it.
-const FILE_KEYS = Object.freeze(['files', 'bittorrent']);
+// `bittorrent` is deliberately NOT re-requested: the dashboard poll already carries
+// it for every task, the card reads `item.bittorrent`, and re-asking doubled the
+// detail payload (a torrent row's announce list and comment are the bulk of it)
+// for a value nothing read.
+const FILE_KEYS = Object.freeze(['files']);
 
 // `ensureResumed()` polls tellStatus in a tight loop, so the key list is shared
 // instead of being rebuilt on every poll.
@@ -158,7 +178,12 @@ function toRpcError(err, { timedOut = false, refusal = false } = {}) {
   if (err?.name === 'AbortError') return new RpcError(t('errTimeout'), { isTimeout: timedOut });
   if (err instanceof SyntaxError) return new RpcError(t('errBadRpcResponse'));
   const msg = typeof err === 'string' ? err : (err?.message || t('errUnknown'));
-  if (/failed to fetch|networkerror|load failed/i.test(msg)) return new RpcError(t('errNetwork'));
+  // The remapping below is about *wording*, so a message that is already known to
+  // be a refusal keeps that flag: an aria2 error whose text happens to contain
+  // "Failed to fetch" must not become "network error, outcome unknown".
+  if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+    return new RpcError(refusal ? msg : t('errNetwork'), { isRefusal: refusal });
+  }
   if (/unauthorized/i.test(msg)) return new RpcError(t('errUnauthorized'), { isRefusal: true });
   return new RpcError(msg, { isRefusal: refusal });
 }
@@ -176,6 +201,8 @@ export class Aria2RPC {
       ? Math.min(30000, Math.round(parsedTimeout))
       : 3500;
     this._reqSeq = 0;
+    // `numWaiting` from the previous dashboard poll; see fetchDashboard().
+    this._lastNumWaiting = Infinity;
   }
 
   _withToken(params = []) {
@@ -267,27 +294,45 @@ export class Aria2RPC {
   async fetchDashboard(maxWaiting = 20, maxStopped = 20, signal = null) {
     const waitingLimit = clampCount(maxWaiting, 20);
     const stoppedLimit = clampCount(maxStopped, 20);
+    // The waiting queue needs two windows only when it is longer than one: the
+    // tail (the newest, i.e. a download the user just added) and the head (aria2
+    // moves a just-paused task to index 0, which the tail window excludes as soon
+    // as the queue is longer than a page). For a short queue both windows return
+    // the *same rows*, so the daemon serialises every one of them twice per poll —
+    // measured 50% of the waiting payload for a 20-row queue.
+    //
+    // `numWaiting` from the previous poll decides: at or below `2 * limit - 4` a
+    // single `tellWaiting(0, 2 * limit)` covers the whole queue in queue order, and
+    // the 4-row margin means a queue that grows past one window in a single poll
+    // still fits. The first poll has no history and asks for both, which is the
+    // safe default. (The cost of guessing wrong is one poll without the newest
+    // rows — the same hole the two-window form has for the middle of a long queue.)
+    const singleWaitingWindow = this._lastNumWaiting <= waitingLimit * 2 - 4;
     const calls = [
       { methodName: 'aria2.getGlobalStat', params: this._withToken([]) },
-      { methodName: 'aria2.tellActive', params: this._withToken([TASK_KEYS]) },
+      { methodName: 'aria2.tellActive', params: this._withToken([ACTIVE_KEYS]) }
+    ];
+    if (singleWaitingWindow) {
+      calls.push({ methodName: 'aria2.tellWaiting', params: this._withToken([0, waitingLimit * 2, WAITING_KEYS]) });
+    } else {
       // Negative offset = "the last N", newest first. This matters for the
       // waiting list too, not just the stopped one: a *positive* offset counts
       // from the front of the queue (the manual: `tellWaiting(0, 1)` returns the
       // first entry, i.e. the next one to run). With 30 items queued, `0..20`
       // would show the twenty oldest and the download the user just added would
       // never appear in the popup at all — only the "N more" footer would move.
-      { methodName: 'aria2.tellWaiting', params: this._withToken([-1, waitingLimit, TASK_KEYS]) },
+      calls.push({ methodName: 'aria2.tellWaiting', params: this._withToken([-1, waitingLimit, WAITING_KEYS]) });
       // ...and ALSO the head of the queue. The manual: "If the download was
       // active, the download is placed in the front of waiting queue" — so pausing
       // a task moves it to index 0, which the tail window above excludes as soon
       // as the queue is longer than one page. The card would vanish instead of
       // turning "Paused", taking its Resume/Delete with it. Two windows cover both
       // ends; the popup dedupes by gid.
-      { methodName: 'aria2.tellWaiting', params: this._withToken([0, waitingLimit, TASK_KEYS]) },
-      // aria2 stores results oldest-first; a negative offset returns the newest
-      // N in newest-first order.
-      { methodName: 'aria2.tellStopped', params: this._withToken([-1, stoppedLimit, TASK_KEYS]) }
-    ];
+      calls.push({ methodName: 'aria2.tellWaiting', params: this._withToken([0, waitingLimit, WAITING_KEYS]) });
+    }
+    // aria2 stores results oldest-first; a negative offset returns the newest
+    // N in newest-first order.
+    calls.push({ methodName: 'aria2.tellStopped', params: this._withToken([-1, stoppedLimit, STOPPED_KEYS]) });
     const results = await this.call('system.multicall', [calls], signal);
 
     if (!Array.isArray(results) || results.length !== calls.length) {
@@ -296,35 +341,41 @@ export class Aria2RPC {
 
     for (const item of results) {
       if (item && !Array.isArray(item) && (item.code !== undefined || item.message)) {
-        throw toRpcError(formatRpcErrorDetail(item));
+        throw toRpcError(formatRpcErrorDetail(item), { refusal: true });
       }
     }
 
     const stat = results[0]?.[0];
-    const tail = Array.isArray(results[2]?.[0]) ? results[2][0] : [];
-    const head = Array.isArray(results[3]?.[0]) ? results[3][0] : [];
-    // Queue head first (it holds the next-to-run and every just-paused task),
-    // then the tail window, deduped so an overlap is only listed once.
-    //
-    // The tail is *reversed* first: the manual states that a negative offset
-    // returns its window in reverse order (`tellWaiting(-1, 2)` answers
-    // `["C", "B"]`), so concatenating it as-is rendered queue positions 20..24
-    // backwards and made that block re-shuffle whenever the queue crossed a page
-    // boundary. Reversed, both windows are in queue order and the merged list
-    // reads top-to-bottom exactly as aria2 would run it.
-    const waiting = [];
-    const seen = new Set();
-    for (const row of [...head, ...[...tail].reverse()]) {
-      const gid = typeof row?.gid === 'string' ? row.gid : null;
-      if (!gid || seen.has(gid)) continue;
-      seen.add(gid);
-      waiting.push(row);
+    this._lastNumWaiting = Number(stat?.numWaiting) || 0;
+    let waiting = [];
+    if (singleWaitingWindow) {
+      // A positive offset already answers in queue order.
+      waiting = Array.isArray(results[2]?.[0]) ? results[2][0] : [];
+    } else {
+      const tail = Array.isArray(results[2]?.[0]) ? results[2][0] : [];
+      const head = Array.isArray(results[3]?.[0]) ? results[3][0] : [];
+      // Queue head first (it holds the next-to-run and every just-paused task),
+      // then the tail window, deduped so an overlap is only listed once.
+      //
+      // The tail is *reversed* first: the manual states that a negative offset
+      // returns its window in reverse order (`tellWaiting(-1, 2)` answers
+      // `["C", "B"]`), so concatenating it as-is rendered queue positions 20..24
+      // backwards and made that block re-shuffle whenever the queue crossed a page
+      // boundary. Reversed, both windows are in queue order and the merged list
+      // reads top-to-bottom exactly as aria2 would run it.
+      const seen = new Set();
+      for (const row of [...head, ...[...tail].reverse()]) {
+        const gid = typeof row?.gid === 'string' ? row.gid : null;
+        if (!gid || seen.has(gid)) continue;
+        seen.add(gid);
+        waiting.push(row);
+      }
     }
     return {
       stat: stat && typeof stat === 'object' ? stat : {},
       active: Array.isArray(results[1]?.[0]) ? results[1][0] : [],
       waiting,
-      stopped: Array.isArray(results[4]?.[0]) ? results[4][0] : []
+      stopped: Array.isArray(results[calls.length - 1]?.[0]) ? results[calls.length - 1][0] : []
     };
   }
 
@@ -412,6 +463,12 @@ export class Aria2RPC {
     let lostReplyDetail = '';
     try {
       results = await this.call('system.multicall', [calls]);
+      // A reply that is not one row per link is no answer at all: the missing
+      // rows must not be reported as refusals, so this takes the same
+      // reconciliation path as a lost reply.
+      if (!Array.isArray(results) || results.length !== calls.length) {
+        throw new RpcError(t('errBadRpcResponse'));
+      }
     } catch (err) {
       // Only a refusal is conclusive; anything else means the reply was lost and
       // the daemon may have created some of the tasks.
@@ -540,24 +597,29 @@ export class Aria2RPC {
   /**
    * Every stopped record, oldest first, in bounded pages.
    *
-   * `tellStopped` answers at most 1000 rows per call, so one call silently capped
-   * the popup's purge button at the newest 1000 records while its toast still
-   * reported success — a daemon configured with `--max-download-result` above the
-   * default kept the rest for ever. Paging from the front covers all of them;
-   * `MAX_PAGES` is a hard ceiling so a daemon that keeps answering full pages can
-   * never turn one click into an endless loop.
+   * One `tellStopped` call returns one page, so a single call silently capped the
+   * popup's purge button at the newest 1000 records while its toast still reported
+   * success — a daemon configured with `--max-download-result` above the default
+   * kept the rest for ever. Paging from the front covers them; `MAX_PAGES` is a
+   * hard ceiling so a daemon that keeps answering full pages can never turn one
+   * click into an endless loop, and `truncated` is true when that ceiling was hit
+   * with a full last page, so the caller can say the queue is not empty instead of
+   * claiming a complete clear.
    */
   async listAllStopped(signal = null) {
     const PAGE = 1000;
     const MAX_PAGES = 20;
     const out = [];
+    let truncated = false;
     for (let page = 0; page < MAX_PAGES; page++) {
       const rows = await this.call('aria2.tellStopped', [page * PAGE, PAGE, ['gid', 'status']], signal);
       if (!Array.isArray(rows) || !rows.length) break;
       out.push(...rows);
       if (rows.length < PAGE) break;
+      // The last page was still full, so there may be more behind the cap.
+      if (page === MAX_PAGES - 1) truncated = true;
     }
-    return out;
+    return { rows: out, truncated };
   }
 
   /**
@@ -570,10 +632,12 @@ export class Aria2RPC {
    */
   async removeResults(gids, { batchSize = 500 } = {}) {
     const list = Array.isArray(gids) ? gids.filter((gid) => typeof gid === 'string' && gid) : [];
+    // A zero/negative/NaN batch size would never advance the loop.
+    const size = Math.max(1, Math.round(Number(batchSize)) || 500);
     let removed = 0;
     let failed = 0;
-    for (let i = 0; i < list.length; i += batchSize) {
-      const batch = list.slice(i, i + batchSize);
+    for (let i = 0; i < list.length; i += size) {
+      const batch = list.slice(i, i + size);
       const calls = batch.map((gid) => ({
         methodName: 'aria2.removeDownloadResult',
         params: this._withToken([gid])
@@ -588,9 +652,24 @@ export class Aria2RPC {
         continue;
       }
       for (let k = 0; k < batch.length; k++) {
-        // `[result]` on success, a bare fault struct (or a missing row) on failure.
-        if (Array.isArray(results) && Array.isArray(results[k])) removed++;
-        else failed++;
+        const row = Array.isArray(results) ? results[k] : undefined;
+        // `[result]` on success.
+        if (Array.isArray(row)) {
+          removed++;
+          continue;
+        }
+        // A bare fault struct saying the record is already gone counts as cleared:
+        // "it is not there any more" is the state the button asks for, and it is
+        // what happens when another client (or aria2's own
+        // `--max-download-result` eviction) removed it between the listing and the
+        // click. Reporting that as a failure told the user about a problem that
+        // does not exist.
+        const detail = row && typeof row === 'object' ? String(row.message ?? '') : '';
+        if (/could not remove download result|no such download/i.test(detail)) {
+          removed++;
+          continue;
+        }
+        failed++;
       }
     }
     return { removed, failed };
@@ -627,10 +706,10 @@ export class Aria2RPC {
   async findAddedGid(gid, signal = null) {
     if (typeof gid !== 'string' || !gid) return '';
     const status = await this.call('aria2.tellStatus', [gid, ['gid', 'status']], signal).catch((err) => {
-      // "GID ... is not found" is the answer we are looking for, and it arrives as
-      // an aria2 error object. Anything else means the question is still
-      // unanswered, so it must propagate rather than be mistaken for absence.
-      if (err?.isRefusal) return null;
+      // "GID ... is not found" is the answer we are looking for. Any other
+      // refusal (an expired token, a daemon that is not aria2) says nothing about
+      // this gid, so it propagates rather than being read as absence.
+      if (err?.isRefusal && /not found|no such download/i.test(String(err.message ?? ''))) return null;
       throw err;
     });
     if (status === null) return '';
@@ -656,7 +735,12 @@ export class Aria2RPC {
       params: this._withToken([gid, ['gid', 'status']])
     }));
     const results = await this.call('system.multicall', [calls], signal);
-    if (!Array.isArray(results)) return found;
+    // One row per sub-call is the contract. A reply with fewer rows says nothing
+    // about the gids that are missing, and reading them as "did not land" would
+    // make `addUriList` keep those links in the input box and invite a duplicate.
+    if (!Array.isArray(results) || results.length !== calls.length) {
+      throw new RpcError(t('errBadRpcResponse'));
+    }
     for (let i = 0; i < list.length; i++) {
       const row = results[i];
       // `[result]` on success, a bare error struct when the gid is unknown.

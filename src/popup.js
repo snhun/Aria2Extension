@@ -12,10 +12,14 @@ import {
   getErrorMessage
 } from './lib/ext.js';
 import { t, applyI18n } from './lib/i18n.js';
+import { forgetTaskHeaders, readTaskHeaders, rememberTaskHeaders } from './lib/headers.js';
 import { fileEntryName } from './lib/names.js';
 import { Aria2RPC } from './lib/rpc.js';
 
 const BYTE_UNITS = ['KB', 'MB', 'GB', 'TB'];
+// How long a toast stays: short for a confirmation, long for a reason.
+const TOAST_OK_MS = 2800;
+const TOAST_ERROR_MS = 8000;
 // Ceiling for the polling backoff. At the default 1500ms interval the failure
 // path tops out at 1500*8 = 12s, so the real cap is min(15s, base*8).
 const MAX_POLL_BACKOFF_MS = 15000;
@@ -166,7 +170,11 @@ function showToast(msg, isErr = false) {
   dom.toast.style.display = 'block';
   dom.toast.textContent = msg;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { dom.toast.style.display = 'none'; }, 2800);
+  // An error carries the reason a user has to act on (aria2's own message for a
+  // refused link, which file of a drop was not a torrent). 2.8s is enough to
+  // register "added" but not to read a sentence, and nothing else on the page
+  // keeps that text, so errors stay up much longer.
+  toastTimer = setTimeout(() => { dom.toast.style.display = 'none'; }, isErr ? TOAST_ERROR_MS : TOAST_OK_MS);
 }
 
 /** Aria2 sends numbers as strings; anything unexpected becomes an empty string. */
@@ -257,10 +265,19 @@ function getTaskName(task) {
 // later poll — but it delays the name and the Retry button of exactly the cards a
 // busy queue pushes last. Bounding the multicall still matters: one request/poll.
 const DETAIL_BATCH_SIZE = 96;
-// How many *stopped torrents* may be asked for in one poll. Every other detail
-// answer is a single file entry; a torrent's is its whole file set, so a handful
-// of failed multi-file torrents can turn one request into several megabytes.
+// How many *torrents* may be asked for in one poll. Every other detail answer is a
+// single file entry; a torrent's is its whole file set, so a handful of them can
+// turn one request into several megabytes.
 const MAX_TORRENT_DETAILS_PER_POLL = 4;
+// When the detail request itself keeps failing (transport error, timeout) no gid
+// is charged — the failure says nothing about any of them — so it used to be
+// re-issued on *every* poll for ever: with four torrents in the batch that was
+// ~9 MB per poll, ~3.9 GiB/h, and the cards never got their Retry button. The
+// request is therefore backed off like any other failure: 1, 2, 4 then 8 polls
+// between attempts, reset by the first success.
+let detailFailStreak = 0;
+let detailRetryAtPoll = 0;
+let pollSeq = 0;
 
 /**
  * Reduce a `files` answer to the parts the card actually reads.
@@ -300,8 +317,7 @@ function compactDetail(detail) {
     // `fileCount` carries the real total for the multi-file retry decision.
     files: [{ path: text(first.path), uris: firstUris }],
     fileCount: files.length,
-    magnet,
-    bittorrent: detail?.bittorrent
+    magnet
   };
 }
 
@@ -607,6 +623,14 @@ function createTaskNode(gid) {
 
   const bar = document.createElement('div');
   bar.className = 'bar';
+  // The fill is a scaled div, so without this the progress had no semantics at
+  // all: a screen-reader user could only read the percentage out of the meta text,
+  // which is not a live region and therefore never announced. `aria-valuenow` is
+  // kept in step with the fill below, so it costs a write only when the rounded
+  // percentage actually changes.
+  bar.setAttribute('role', 'progressbar');
+  bar.setAttribute('aria-valuemin', '0');
+  bar.setAttribute('aria-valuemax', '100');
   const fillEl = document.createElement('div');
   fillEl.className = 'fill';
   bar.append(fillEl);
@@ -639,7 +663,7 @@ function createTaskNode(gid) {
   card.setAttribute('role', 'group');
 
   return {
-    gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, retryBtn, delBtn,
+    gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, barEl: bar, toggleBtn, retryBtn, delBtn,
     // `null`, not '': a task whose status is missing or is not a string must
     // still count as "changed" on its first render. With '' as the initial value
     // `statusChanged` was false for such a task, so the badge and the toggle
@@ -650,7 +674,7 @@ function createTaskNode(gid) {
     // Initialised to what the freshly built DOM already holds ('' for the title,
     // `false` for the retry button that starts hidden), so the first render does
     // not "write" a default over an identical default.
-    sizeText: '', sizeTitle: '', speedText: '', scaleStr: '0.0000', errorMessage: '', seeding: false,
+    sizeText: '', sizeTitle: '', speedText: '', scaleStr: '0.0000', progressValue: '', errorMessage: '', seeding: false,
     // `retryBlocked` is the *reason key* ('' when retry is available), so the
     // explanation can differ per cause instead of naming only the multi-file one.
     retryBlocked: '', description: '',
@@ -789,7 +813,7 @@ function updateTaskNode(ref, task) {
     // and aria2 wrote the file under that name. `fileEntryName()` never returns a
     // directory, and a "[METADATA]…" placeholder is not a name either.
     const retryBase = fileEntryName(files[0]);
-    ref.retryOut = retryBase && !isPlaceholderName(retryBase) ? retryBase : '';
+    ref.retryOut = retryBase && !isPlaceholderName(retryBase) && !task.outSuppressed ? retryBase : '';
     // `out` alone is not enough: aria2 resolves it against `--dir`, so a task
     // that was added with a per-task directory must carry that directory too or
     // the retry lands somewhere else and restarts from zero.
@@ -819,6 +843,9 @@ function updateTaskNode(ref, task) {
     ref.name = name;
     ref.nameEl.textContent = name;
     ref.card.setAttribute('aria-label', name);
+    // The progress bar needs a name of its own: `role="progressbar"` is not
+    // named by the card's label.
+    ref.barEl.setAttribute('aria-label', name);
   }
   // The tooltip and the role/class decoration are two different dependencies, so
   // they get two different guards. Sharing one `nameChanged || modeChanged` wrote
@@ -923,6 +950,14 @@ function updateTaskNode(ref, task) {
     if (ref.scaleStr !== scaleStr) {
       ref.scaleStr = scaleStr;
       ref.fillEl.style.transform = `scaleX(${scaleStr})`;
+    }
+    // Whole percent for the assistive value: `toFixed(1)` changed on 99 of 120
+    // polls of a 1.2 GB download (0.083% per poll), which turned a meaningful
+    // accessibility attribute into a per-poll DOM write for every active card.
+    const progressValue = String(Math.round(pct));
+    if (ref.progressValue !== progressValue) {
+      ref.progressValue = progressValue;
+      ref.barEl.setAttribute('aria-valuenow', progressValue);
     }
   }
 
@@ -1251,6 +1286,7 @@ async function refreshOnce() {
   // busy guard exists to close.
   isPolling = true;
   needImmediateRefresh = false;
+  pollSeq++;
   clearTimeout(pollTimer);
 
   const controller = new AbortController();
@@ -1383,11 +1419,11 @@ async function refreshOnce() {
     // to fall back to, so "is the name empty?" was never true and no detail was
     // ever fetched — every plain HTTP download was titled with its raw gid.
     const needDetail = [];
-    // A stopped torrent is the only answer that can be huge — aria2 serialises
-    // every file of the set — so those are capped per poll. Without the cap a
-    // remote daemon that cannot deliver a multi-megabyte response inside the RPC
-    // timeout re-requests the same batch on *every* poll and never produces a
-    // Retry button; the remaining torrents are picked up by later polls.
+    // A torrent's answer is the only one that can be huge — aria2 serialises every
+    // file of the set — so those are capped per poll. Without the cap a remote
+    // daemon that cannot deliver a multi-megabyte response inside the RPC timeout
+    // re-requests the same batch on *every* poll and never produces a Retry
+    // button; the remaining torrents are picked up by later polls.
     let torrentDetails = 0;
     for (const { gid, item } of orderedTasks) {
       const status = text(item.status);
@@ -1441,19 +1477,16 @@ async function refreshOnce() {
       }
       const attempts = detailAttempts.get(gid) ?? 0;
       if (attempts >= MAX_DETAIL_ATTEMPTS) continue;
-      if (status === 'error') {
-        // Retry needs `files[0].uris`, so an unusable answer must be re-asked —
-        // this is the one case where the detail is load-bearing, not cosmetic.
-        if (!usable) {
-          if (item.bittorrent) {
-            if (torrentDetails >= MAX_TORRENT_DETAILS_PER_POLL) continue;
-            torrentDetails++;
-          }
-          needDetail.push(gid);
-        }
-      } else if (!usable && isFallbackName(item)) {
-        needDetail.push(gid);
+      // Retry needs `files[0].uris`, so an unusable answer for an error task must
+      // be re-asked — this is the one case where the detail is load-bearing, not
+      // cosmetic. Anything else is asked only while its name is still a fallback.
+      const wanted = !usable && (status === 'error' || isFallbackName(item));
+      if (!wanted) continue;
+      if (item.bittorrent) {
+        if (torrentDetails >= MAX_TORRENT_DETAILS_PER_POLL) continue;
+        torrentDetails++;
       }
+      needDetail.push(gid);
       // A *usable* answer for a still-running task is kept as-is. aria2 can
       // rename a file mid-download (Content-Disposition / --auto-file-renaming),
       // but re-reading every running task's file list on every poll is exactly
@@ -1490,13 +1523,21 @@ async function refreshOnce() {
           // Only splice in a *usable* answer: a detail object without `files` must
           // not overwrite whatever the poll already provided.
           const cachedFiles = Array.isArray(cachedDetail?.files) ? cachedDetail.files : null;
+          // A cached answer that is known to be stale and whose re-read budget is
+          // spent must not supply Retry's `out`: aria2 keys resumption off
+          // `<path>.aria2`, so a basename from before a rename starts a second file
+          // from zero and orphans the partial one. The URI list is still correct
+          // (a rename does not change where the download came from), so Retry
+          // stays available and lets aria2 name the file again.
+          const outSuppressed = detailStale.has(gid)
+            && (detailAttempts.get(gid) ?? 0) >= MAX_DETAIL_ATTEMPTS;
           const taskForRender = cachedFiles
             ? {
               ...item,
               files: cachedFiles,
               fileCount: cachedDetail.fileCount,
               magnet: cachedDetail.magnet,
-              bittorrent: item.bittorrent ?? cachedDetail.bittorrent
+              outSuppressed
             }
             : item;
           updateTaskNode(ref, taskForRender);
@@ -1554,7 +1595,7 @@ async function refreshOnce() {
     advanceRetryGuard();
     renderList();
 
-    if (needDetail.length) {
+    if (needDetail.length && pollSeq >= detailRetryAtPoll) {
       const asked = needDetail.slice(0, DETAIL_BATCH_SIZE);
       try {
         const fetched = await rpc.fetchFileDetails(asked, controller.signal);
@@ -1593,13 +1634,19 @@ async function refreshOnce() {
         // use. Skipping it when every answer was "not ready yet" avoids a full
         // reconciliation for nothing.
         if (gained) renderList();
+        detailFailStreak = 0;
+        detailRetryAtPoll = 0;
       } catch {
         // The whole request failed (transport/timeout), which says nothing about
         // any individual gid. Charging every gid for one network hiccup used to
         // exhaust the budget for the entire batch — after three hiccups a failed
         // task lost its Retry button *permanently* and a plain download stayed
         // titled with its gid, which is exactly the bug this cache was added to
-        // fix. The poll already succeeded, so just leave the budget untouched.
+        // fix. The per-gid budget is therefore left untouched, and the *request*
+        // is backed off instead: re-issuing it every poll re-downloaded megabytes
+        // that could not arrive.
+        detailFailStreak = Math.min(detailFailStreak + 1, 4);
+        detailRetryAtPoll = pollSeq + (1 << (detailFailStreak - 1));
       }
     }
   } catch (err) {
@@ -1812,9 +1859,17 @@ document.addEventListener('DOMContentLoaded', async () => {
         const options = buildAddOptions();
         if (ref.retryOut) options.out = ref.retryOut;
         if (ref.retryDir) options.dir = ref.retryDir;
+        // Replay the headers this download was intercepted with. aria2 keeps them
+        // only inside the task and `getOption` does not answer for a stopped gid,
+        // so without this a retry of a Referer- or cookie-gated download failed
+        // again every time (see lib/headers.js).
+        const headers = await readTaskHeaders(ref.gid);
+        if (headers.length) options.header = headers;
         // `addUri()` reconciles a lost reply instead of reporting failure, so a
         // timeout cannot leave the guard unarmed while the task actually exists.
         const newGid = await activeRpc.addUri(ref.uris, options);
+        // Carry them over to the new gid, so a second failure can be retried too.
+        if (headers.length) rememberTaskHeaders(newGid, headers).catch(() => {});
         // The failed record stays in aria2's stopped list until the user deletes
         // it, so without this the card looks untouched and a normal double-click
         // queues the same file twice. Remember *which* gid was queued so the
@@ -1828,6 +1883,10 @@ document.addEventListener('DOMContentLoaded', async () => {
           await activeRpc.unpause(ref.gid);
         }
       } else if (act === 'delete') {
+        // The task is gone, so the headers captured for it must not outlive it
+        // (see lib/headers.js). Best-effort: a failure here only means the entry
+        // waits for its TTL.
+        forgetTaskHeaders(ref.gid).catch(() => {});
         if (STOPPED_STATUSES.has(ref.status)) {
           await activeRpc.removeResult(ref.gid);
         } else {
@@ -1906,7 +1965,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       // at most 1000 rows per call, so a daemon with a raised
       // `--max-download-result` used to be cleared only down to its newest 1000.
       // Errored records stay because the retry action needs their URI.
-      const rows = await activeRpc.listAllStopped();
+      const { rows, truncated } = await activeRpc.listAllStopped();
       const gids = rows
         .filter((row) => (row?.status === 'complete' || row?.status === 'removed')
           && typeof row.gid === 'string' && row.gid)
@@ -1922,6 +1981,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         showToast(t('toastPurgeFailed', t('errUnknown')), true);
       } else if (failed) {
         showToast(t('toastPurgedPartial', [String(removed), String(failed)]), true);
+      } else if (truncated) {
+        // The listing hit its page ceiling with a full last page, so records may
+        // still be there: saying "cleared N" alone would read as a complete clear.
+        showToast(t('toastPurgedTruncated', String(removed)), true);
       } else {
         showToast(t('toastPurged', String(removed)));
       }
@@ -2098,6 +2161,31 @@ document.addEventListener('DOMContentLoaded', async () => {
   dom.addBtn.addEventListener('click', submitUri);
   dom.uriInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing) submitUri();
+  });
+  // A single-line <input> cannot hold a newline, and browsers disagree on what a
+  // paste of multi-line text becomes: Chrome replaces the newlines with spaces,
+  // while others *strip* them — which joins two pasted links into
+  // `https://a/1.binhttps://b/2.bin`, still a perfectly valid URL, so the batch
+  // would queue one bogus download and lose both real ones. Flattening the pasted
+  // text here makes the outcome identical everywhere and keeps `splitLinks()`
+  // (which splits on whitespace before a scheme) correct.
+  dom.uriInput.addEventListener('paste', (e) => {
+    let text = '';
+    try {
+      text = e.clipboardData?.getData('text/plain') ?? '';
+    } catch {
+      return;
+    }
+    if (!/[\r\n]/.test(text)) return; // nothing to flatten: let the browser paste it
+    e.preventDefault();
+    const flat = text.replace(/\r\n|\r|\n/g, ' ');
+    const el = dom.uriInput;
+    const value = el.value;
+    const start = typeof el.selectionStart === 'number' ? el.selectionStart : value.length;
+    const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : value.length;
+    el.value = value.slice(0, start) + flat + value.slice(end);
+    const caret = start + flat.length;
+    try { el.setSelectionRange?.(caret, caret); } catch {}
   });
 
   /**
@@ -2350,7 +2438,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         const options = buildAddOptions(proxyVal);
         if (liveRef.retryOut) options.out = liveRef.retryOut;
         if (liveRef.retryDir) options.dir = liveRef.retryDir;
+        // Same header replay as the Retry button; see lib/headers.js.
+        const headers = await readTaskHeaders(gid);
+        if (headers.length) options.header = headers;
         const newGid = await rpc.addUri(uris, options);
+        if (headers.length) rememberTaskHeaders(newGid, headers).catch(() => {});
         // Same duplicate guard as the plain retry: this branch re-queues too, so
         // it has to arm the flag or a double-click here still queues twice.
         armRetryGuard(liveRef, newGid);

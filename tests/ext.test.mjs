@@ -340,6 +340,62 @@ assert.deepEqual([...parseExcludedDomains('a.com\u0001b.com')], [],
   'a rule containing a control character is dropped rather than kept as a silent no-op');
 assert.deepEqual([...parseExcludedDomains('a.com:8080')], ['a.com'],
   'a host:port pair still reduces to the host');
+// An opaque scheme has no host, and nothing inside it may become a rule:
+// `data:user@evil.com` must not contribute `evil.com` (a host the user never
+// named), and a magnet's parameters are not domains either.
+for (const input of ['data:user@evil.com', 'data:text/html,x', 'magnet:?xt=urn:btih:abc',
+  'javascript:alert(1)', 'blob:https://a.com/uuid']) {
+  assert.deepEqual([...parseExcludedDomains(input)], [],
+    `${input} contributes no rule at all`);
+}
+// ...and the same line cannot leak its tail either: a URL with a path owns every
+// comma behind it, with or without the `//`.
+assert.deepEqual([...parseExcludedDomains('data:text/html,x,y.example.com')], [],
+  'the tail of an opaque-scheme URL does not become a rule');
+assert.deepEqual([...parseExcludedDomains('http:a.com/p?ids=1,b.example.net')], ['a.com'],
+  'a scheme spelled without // also owns the rest of the line');
+// A query or fragment makes everything after it content; a bare path only
+// swallows what cannot be a rule of its own. So a real host written after a
+// URL-with-a-path still counts, while the path's own tail does not.
+assert.deepEqual([...parseExcludedDomains('a.com, https://b.com/x, c.com')], ['a.com', 'b.com', 'c.com'],
+  'a host after a URL with a path is still a rule');
+assert.deepEqual([...parseExcludedDomains('https://b.com/x, c.com, d.com')], ['b.com', 'c.com', 'd.com'],
+  'and so is everything after it');
+assert.deepEqual([...parseExcludedDomains('https://b.com/x,y')], ['b.com'],
+  'while a single-label tail is still that URL\'s path');
+assert.deepEqual([...parseExcludedDomains('a.com, https://b.com/x?ids=1,c.example.net')], ['a.com', 'b.com'],
+  'but a query keeps owning the rest of the line');
+// A special scheme spelled without `//` is recognised before the path split, so a
+// single missing slash no longer loses the rule.
+assert.deepEqual([...parseExcludedDomains('https:/example.com')], ['example.com'],
+  'https:/host (one slash) still names the host');
+for (const input of ['https:8080', 'https:', 'http:']) {
+  assert.deepEqual([...parseExcludedDomains(input)], [],
+    `${input} names no host and must not become an invented rule`);
+}
+// A rule the URL parser would rewrite or reject can never match a hostname.
+for (const input of ['010.1.1.1', '0x7f.0.0.1', '1.2.3.4.5', '8080']) {
+  assert.deepEqual([...parseExcludedDomains(input)], [],
+    `${input} is not a hostname the browser would report, so it is dropped`);
+}
+// ...and the pinned legitimate forms survive that round trip.
+for (const [input, expected] of [
+  ['example.com', 'example.com'], ['xn--r8jz45g.com', 'xn--r8jz45g.com'],
+  ['my_host.example.com', 'my_host.example.com'], ['[::1]', '[::1]'],
+  ['127.0.0.1', '127.0.0.1'], ['a-.com', 'a-.com'], ['a.com.', 'a.com']
+]) {
+  assert.deepEqual([...parseExcludedDomains(input)], [expected], `${input} still resolves to ${expected}`);
+}
+// The lines that produced no rule at all are reported to a caller that asks.
+{
+  const dropped = [];
+  parseExcludedDomains('good.example\na.*.com\n# a comment\ndata:text/html,x\n*.wild.example', dropped);
+  assert.deepEqual(dropped, ['a.*.com', 'data:text/html,x'],
+    'only the lines that yielded no rule are reported; comments and good rules are not');
+  const none = [];
+  parseExcludedDomains('good.example', none);
+  assert.deepEqual(none, [], 'a clean list reports nothing');
+}
 for (const rule of parseExcludedDomains('h%41st.com\nuser@evil.com\nuser:pw@host.example\nhttp:example.com')) {
   assert.equal(/[#*/?@%\s:]/.test(rule), false, `a stored rule is a plain hostname (${rule})`);
 }
@@ -482,12 +538,29 @@ for (const [a, b] of [
   ['http://proxy:8080', 'https://proxy:8080'],
   ['HTTP://Proxy:8080', 'proxy:8080'],
   ['http://user:pw@proxy:8080', 'user:pw@proxy:8080'],
-  ['', '   ']
+  ['', '   '],
+  // aria2 takes the default port from the scheme that was written, so an explicit
+  // default is the same setting as an omitted one...
+  ['http://proxy', 'http://proxy:80'],
+  ['https://proxy:443', 'http://proxy:443'],
+  // ...and it percent-decodes the userinfo before re-encoding it, so two
+  // spellings of one credential are one setting.
+  ['http://u:p!ss@proxy:1', 'http://u:p%21ss@proxy:1'],
+  ['http://u:a&b@proxy:1', 'http://u:a%26b@proxy:1'],
+  ['http://u:p+ss@proxy:1', 'http://u:p%2Bss@proxy:1']
 ]) {
   assert.equal(proxyIdentity(a), proxyIdentity(b), `${JSON.stringify(a)} and ${JSON.stringify(b)} are the same aria2 proxy setting`);
 }
 assert.notEqual(proxyIdentity('proxy:8080'), proxyIdentity('proxy:8081'), 'a different port is a different proxy');
 assert.notEqual(proxyIdentity('proxy:8080'), proxyIdentity('other:8080'), 'a different host is a different proxy');
+// `https://proxy` dials 443 and `http://proxy` dials 80: skipping that change would
+// tell the user "unchanged" while the task kept the old proxy.
+assert.notEqual(proxyIdentity('http://proxy'), proxyIdentity('https://proxy'),
+  'the default port follows the scheme that was written, so http and https are different settings');
+assert.equal(proxyIdentity('https://proxy'), proxyIdentity('https://proxy:443'),
+  'an explicit default port is the same setting as an omitted one');
+assert.notEqual(proxyIdentity('http://u:pw@proxy:1'), proxyIdentity('http://u:px@proxy:1'),
+  'a different password is a different proxy');
 assert.equal(proxyIdentity(''), '', 'no proxy has the empty identity');
 assert.equal(proxyIdentity('socks5://127.0.0.1:1080'), null, 'a value that cannot be read as an HTTP proxy is not comparable');
 assert.equal(proxyIdentity('http://'), null, 'an unparseable value is not comparable');

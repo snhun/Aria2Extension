@@ -33,6 +33,17 @@ const NON_ASCII_RE = /[^\x00-\x7f]/;
 const HOSTNAME_RE = /^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*|\[[0-9a-f:.]+\])$/;
 // A special scheme spelled without `//` still parses as an absolute URL.
 const SCHEME_NO_SLASHES_RE = /^(?:https?|ftp|file):/i;
+// A segment that is an absolute URL *with* a path, query or fragment — with or
+// without the `//`. Everything after `scheme:host` is that URL's own content, so
+// the comma/semicolon split must stop there (see parseExcludedDomains).
+const URL_WITH_PATH_RE = /^[a-z][a-z0-9+.-]*:(?:\/\/)?[^/?#]+[/?#]/i;
+// Schemes whose content is opaque: there is no host to read, and nothing inside
+// them may be mined for one. `data:user@evil.com` would otherwise contribute the
+// rule `evil.com`, and `data:text/html,x` the rule `x`.
+const OPAQUE_SCHEMES = new Set([
+  'data', 'blob', 'magnet', 'javascript', 'about', 'mailto', 'tel', 'urn',
+  'view-source', 'chrome', 'chrome-extension', 'moz-extension', 'edge'
+]);
 
 export function sanitizeHeaderValue(value) {
   return typeof value === 'string' ? value.replace(CTRL_CHARS_GLOBAL_RE, '').trim() : '';
@@ -120,15 +131,117 @@ function normalizeRule(raw) {
     if (!HOSTNAME_RE.test(s)) return '';
   }
   s = s.replace(TRAILING_DOTS_RE, '').replace(LEADING_DOTS_RE, '');
+  // Round trip through the URL parser: it is what the browser reports as
+  // `hostname`, so a rule it would rewrite (`010.1.1.1` -> `8.1.1.1`,
+  // `0x7f.0.0.1` -> `127.0.0.1`) or reject (`1.2.3.4.5`) can never match and must
+  // not be stored as a silent no-op. Every pinned rule survives this.
+  try {
+    if (new URL(`http://${s}`).hostname.toLowerCase() !== s) return '';
+  } catch {
+    return '';
+  }
   return s;
+}
+
+/** True when a segment could be a rule of its own: an absolute URL or a dotted host. */
+function looksLikeRule(segment) {
+  if (!segment) return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(segment)) return true;
+  return /^[a-z0-9_](?:[a-z0-9_-]*\.)+[a-z0-9_-]+(?::\d+)?$/i.test(segment);
+}
+
+/**
+ * One already-split segment reduced to a bare lowercase hostname, or `''` when it
+ * cannot name a host (see the branches below).
+ */
+function ruleFromSegment(raw) {
+  let s = raw.trim().toLowerCase();
+  if (!s) return '';
+  if (s.includes('://')) {
+    try {
+      s = new URL(s).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  } else if (s.startsWith('[')) {
+    const m = s.match(/^\[[^\]]+\]/);
+    if (!m) return '';
+    try {
+      s = new URL(`http://${m[0]}`).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  } else {
+    // A special scheme spelled without `//` (`http:example.com`, `https:/example.com`)
+    // must be recognised before the path split below cuts it at its first slash.
+    // `https:8080` names no host at all — the URL parser would read the number as
+    // an IPv4 address and invent a rule for it.
+    if (SCHEME_NO_SLASHES_RE.test(s)) {
+      const authority = s.slice(s.indexOf(':') + 1).replace(/^\/+/, '').split(/[/?#]/)[0];
+      let parsed;
+      try {
+        parsed = new URL(s);
+      } catch {
+        return '';
+      }
+      if (!parsed.hostname || !authority || /^\d+$/.test(authority)) return '';
+      return normalizeRule(parsed.hostname.toLowerCase());
+    }
+    s = s.split(/[/?#]/)[0];
+    // An opaque scheme is not a domain rule at all, and its content must not
+    // become one: `data:user@evil.com` would otherwise yield `evil.com`, and
+    // `magnet:?xt=…` a rule made of its parameters.
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(s)?.[1]?.toLowerCase() ?? '';
+    if (scheme && OPAQUE_SCHEMES.has(scheme)) return '';
+    // A pasted `user:pw@host` (no scheme) must lose its userinfo *before* the
+    // port logic below, or the first colon cuts it down to the rule "user" and
+    // the host the user actually named is never excluded.
+    const at = s.lastIndexOf('@');
+    if (at !== -1) s = s.slice(at + 1);
+    const firstColon = s.indexOf(':');
+    if (firstColon !== -1) {
+      if (s.indexOf(':', firstColon + 1) !== -1) {
+        try {
+          s = new URL(`http://[${s}]`).hostname.toLowerCase();
+        } catch {
+          return '';
+        }
+      } else if (SCHEME_NO_SLASHES_RE.test(s)) {
+        // `http:example.com` / `https:/example.com` parse as absolute URLs;
+        // cutting them at the colon would leave the rule "http".
+        try {
+          s = new URL(s).hostname.toLowerCase();
+        } catch {
+          return '';
+        }
+      } else {
+        s = s.slice(0, firstColon);
+      }
+    }
+  }
+  // Everything below is shared with the comma/semicolon split above: strip the
+  // wildcard/dot decoration, IDNA-encode, and reject anything that is not a plain
+  // hostname. A wildcard that is not the leading `*.` form ("example.com*",
+  // "a.*.com") can never match a hostname, because isHostExcluded() compares bare
+  // labels — silently keeping it means the user believes the host is excluded
+  // while nothing ever is. A *leading* wildcard run is decoration and is
+  // stripped, so "*example.com" and "**.example.com" both mean "example.com and
+  // its subdomains".
+  return normalizeRule(s);
 }
 
 /**
  * Parse the "excluded domains" textarea into a Set of bare lowercase hostnames.
  * Accepts bare hosts, wildcards (`*.example.com`), host:port pairs, bracketed
  * IPv6 literals and full URLs; `#` and `//` start a comment.
+ *
+ * A line that yields no rule at all is *silently* ignored: a rule that can never
+ * match (an interior wildcard, an opaque scheme, a control character) would
+ * otherwise tell the user a host is excluded while every download from it is still
+ * intercepted. Callers that can show a message pass an array as the second
+ * argument and find the original text of those lines in it.
  */
-export function parseExcludedDomains(text = '') {
+export function parseExcludedDomains(text = '', dropped = null) {
   const set = new Set();
   if (typeof text !== 'string' || !text) return set;
   // A list pasted with commas or semicolons is the most common way to enter
@@ -136,7 +249,6 @@ export function parseExcludedDomains(text = '') {
   // URL/port machinery is what makes "https://a.com,https://b.com" work: the
   // split used to run after it, so the second URL lost its scheme and "https"
   // itself became a rule.
-  const lines = [];
   for (const raw of text.split(/\r?\n/)) {
     // Comments are stripped *before* the comma/semicolon split, not after.
     // Splitting first turned the tail of a prose comment into a live rule:
@@ -170,66 +282,42 @@ export function parseExcludedDomains(text = '') {
     // segment, so the old first-segment-only guard let the split continue and
     // turned the query tail `b.example.net` into a live rule the user never
     // wrote.
+    const segments = [];
+    let produced = 0;
+    // A URL with a path owns the commas *inside* its own path or query, so the
+    // split has to stop there — but only for the URL's own tail, not for the rest
+    // of the line: `a.com, https://b.com/x, c.com` is three rules the user wrote,
+    // and `https://b.com/x, c.com` alone must not lose `c.com`.
+    //   * a query or fragment makes everything after it content (a comma inside
+    //     `?ids=a,b.example.net` is ordinary list syntax);
+    //   * a bare path keeps swallowing segments only while they cannot be read as
+    //     a rule of their own (a single label like the `y` of `/x,y` cannot; a
+    //     dotted host can).
+    let urlTail = '';
     for (const part of withoutComment.split(/[,;]/)) {
-      lines.push(part);
-      if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]+[/?#]/i.test(part.trim())) break;
-    }
-  }
-  for (const raw of lines) {
-    let s = raw.trim().toLowerCase();
-    if (!s) continue;
-    if (s.includes('://')) {
-      try {
-        s = new URL(s).hostname.toLowerCase();
-      } catch {
+      const trimmed = part.trim();
+      if (urlTail === 'content') break;
+      if (urlTail === 'path' && !looksLikeRule(trimmed)) {
+        segments[segments.length - 1] += `,${part}`;
         continue;
       }
-    } else if (s.startsWith('[')) {
-      const m = s.match(/^\[[^\]]+\]/);
-      if (!m) continue;
-      try {
-        s = new URL(`http://${m[0]}`).hostname.toLowerCase();
-      } catch {
-        continue;
-      }
-    } else {
-      s = s.split(/[/?#]/)[0];
-      // A pasted `user:pw@host` (no scheme) must lose its userinfo *before* the
-      // port logic below, or the first colon cuts it down to the rule "user" and
-      // the host the user actually named is never excluded.
-      const at = s.lastIndexOf('@');
-      if (at !== -1) s = s.slice(at + 1);
-      const firstColon = s.indexOf(':');
-      if (firstColon !== -1) {
-        if (s.indexOf(':', firstColon + 1) !== -1) {
-          try {
-            s = new URL(`http://[${s}]`).hostname.toLowerCase();
-          } catch {
-            continue;
-          }
-        } else if (SCHEME_NO_SLASHES_RE.test(s)) {
-          // `http:example.com` / `https:/example.com` parse as absolute URLs;
-          // cutting them at the colon would leave the rule "http".
-          try {
-            s = new URL(s).hostname.toLowerCase();
-          } catch {
-            continue;
-          }
-        } else {
-          s = s.slice(0, firstColon);
-        }
+      segments.push(part);
+      urlTail = '';
+      if (URL_WITH_PATH_RE.test(trimmed)) {
+        // An opaque scheme has no host, so its "path" is all content as well.
+        const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(trimmed)?.[1]?.toLowerCase() ?? '';
+        urlTail = /[?#]/.test(trimmed) || OPAQUE_SCHEMES.has(scheme) ? 'content' : 'path';
       }
     }
-    // Everything below is shared with the comma/semicolon split above: strip the
-    // wildcard/dot decoration, IDNA-encode, and reject anything that is not a
-    // plain hostname. A wildcard that is not the leading `*.` form
-    // ("example.com*", "a.*.com") can never match a hostname, because
-    // isHostExcluded() compares bare labels — silently keeping it means the user
-    // believes the host is excluded while nothing ever is. A *leading* wildcard
-    // run is decoration and is stripped, so "*example.com" and "**.example.com"
-    // both mean "example.com and its subdomains".
-    const rule = normalizeRule(s);
-    if (rule) set.add(rule);
+    for (const part of segments) {
+      const rule = ruleFromSegment(part);
+      if (rule) {
+        set.add(rule);
+        produced++;
+      }
+    }
+    // A line that produced nothing is reported to a caller that asked for it.
+    if (dropped && !produced) dropped.push(trimmedLine);
   }
   return set;
 }
@@ -353,14 +441,17 @@ export function getSafeProxy(raw) {
  * The part of a proxy value aria2 keys its behaviour on, or `null` when the
  * value cannot be read as a proxy at all.
  *
- * aria2 normalises `--all-proxy` itself (OptionHandlerImpl.cc): it accepts an
- * `http://` or `https://` prefix, rewrites the scheme to plain `http` and stores
- * `http://[user:pass@]host[:port]`. So `proxy:8080`, `http://proxy:8080` and
- * `https://proxy:8080` are the *same* setting. The popup needs that equivalence
- * to tell "the user changed nothing" from "the user typed the same proxy
+ * aria2 normalises `--all-proxy` itself (`HttpProxyOptionHandler::parseArg`): it
+ * takes the default port from the scheme that was written, rewrites the scheme to
+ * plain `http`, and stores `http://[user:pass@]host[:port]` with the port printed
+ * only when it is not 80. So `proxy:8080`, `http://proxy:8080` and
+ * `https://proxy:8080` are the *same* setting, while `http://proxy` (port 80) and
+ * `https://proxy` (port 443) are not. The popup needs exactly that equivalence to
+ * tell "the user changed nothing" from "the user typed the same proxy
  * differently": re-sending `changeOption` for a value the task already has is at
  * best a wasted round trip and at worst restarts a running download, which drops
- * every live connection.
+ * every live connection — and skipping a *real* change is worse, because the user
+ * is told nothing happened.
  *
  * `''` means "no proxy"; `null` means "cannot be compared" (an unparseable or
  * non-HTTP value such as a SOCKS proxy set in the daemon's own configuration),
@@ -370,14 +461,42 @@ export function proxyIdentity(raw) {
   if (typeof raw !== 'string') return null;
   const val = raw.trim();
   if (!val) return '';
+  const scheme = val.includes('://') ? val.slice(0, val.indexOf('://')).toLowerCase() : '';
+  if (scheme && scheme !== 'http' && scheme !== 'https') return null;
   let parsed;
   try {
-    parsed = new URL(val.includes('://') ? val : `http://${val}`);
+    parsed = new URL(scheme ? val : `http://${val}`);
   } catch {
     return null;
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-  return `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@${parsed.host}`;
+  // The port is what aria2 actually dials, and it takes the default from the
+  // scheme the user *wrote* before folding it to plain http
+  // (`HttpProxyOptionHandler::parseArg`): `https://proxy` is `proxy:443`, while
+  // `http://proxy` is `proxy:80`. Comparing `URL.host` — which normalises each
+  // scheme against its own default — therefore called those two settings
+  // identical and skipped a real change. `URL` drops a port equal to the scheme's
+  // default, so an explicitly written default lands on the same value as an
+  // omitted one, which is what aria2 does too (`construct()` prints the port only
+  // when it is not 80).
+  const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  // aria2 percent-decodes the userinfo and re-encodes it when it stores the
+  // option, so `u:p!ss` and `u:p%21ss` are one credential. The stored value keeps
+  // the encoding (see validateProxy); only the comparison decodes.
+  const user = decodeForCompare(parsed.username);
+  const pass = decodeForCompare(parsed.password);
+  const userinfo = user || pass ? `${user}${pass ? `:${pass}` : ''}@` : '';
+  return `http://${userinfo}${parsed.hostname}:${port}`;
+}
+
+/** `decodeURIComponent`, falling back to the raw value for a malformed escape. */
+function decodeForCompare(value) {
+  if (!value) return '';
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
 
 /**
@@ -422,6 +541,9 @@ export function clampMinSizeMB(val) {
 /** True when a raw min-size input is a usable value (used to reject before saving). */
 export function isValidMinSize(val) {
   if (val === '' || val === null || val === undefined) return true;
+  // `clampMinSizeMB()` falls back to the default for these, so accepting them here
+  // would let the options page report "saved" while storing something else.
+  if (isCoercibleNonNumber(val)) return false;
   const n = Number(val);
   return Number.isFinite(n) && n >= 0;
 }

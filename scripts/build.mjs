@@ -28,12 +28,18 @@ if (!isValidVersion(rawVersion)) {
   // A rejected version must not leave the *previous* build's dist/ in place: the
   // next hand-rolled `zip` would then package an old version under the impression
   // that this run produced it.
-  fs.rmSync(path.join(ROOT, 'dist'), { recursive: true, force: true });
+  failBuild();
   throw new Error(`Invalid BUILD_VERSION: ${rawVersion} (expected 1-4 dot-separated integers, each 0-65535, no leading zeros)`);
 }
 
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+/** Remove `dist/` so a failed run leaves nothing a hand-rolled `zip` could ship. */
+function failBuild() {
+  fs.rmSync(path.join(ROOT, 'dist'), { recursive: true, force: true });
+  console.error('[build] Failed; dist/ removed so no partial or stale package can be shipped.');
 }
 
 /**
@@ -365,7 +371,8 @@ function parseStartTags(html) {
       // The first occurrence wins, matching how a browser resolves a duplicate.
       if (!(attr in attrs)) attrs[attr] = value;
     }
-    tags.push({ name, attrs });
+    const tag = { name, attrs, body: '' };
+    tags.push(tag);
     i = j;
     if (RAW_TEXT_ELEMENTS.has(name)) {
       // The element's content is text, not markup, so a `<` inside it never opens
@@ -376,8 +383,12 @@ function parseStartTags(html) {
       // further down.
       const close = html.toLowerCase().indexOf(`</${name}`, j);
       if (close === -1) {
+        tag.body = html.slice(j);
         i = n;
       } else {
+        // The element's text content, kept so a caller can tell an inline
+        // `<script>` from an empty one.
+        tag.body = html.slice(j, close);
         const gt = html.indexOf('>', close);
         i = gt === -1 ? n : gt + 1;
       }
@@ -539,7 +550,7 @@ function validateHtmlAssets(outDir) {
     // the browser never requests.
     const html = stripHtmlComments(fs.readFileSync(page, 'utf8'));
     const tags = parseStartTags(html);
-    for (const { name, attrs } of tags) {
+    for (const { name, attrs, body } of tags) {
       // 1. Existence: every package-relative reference must resolve, whichever
       //    element carries it (a broken `<a href>` is as dead as a broken `src`).
       for (const [attr, raw] of Object.entries(attrs)) {
@@ -567,13 +578,19 @@ function validateHtmlAssets(outDir) {
       for (const attr of SUBRESOURCE_ATTRS[name] ?? []) {
         const value = String(attrs[attr] ?? '').trim();
         if (!value) continue;
-        if (name === 'script' && attr === 'src' && ABSOLUTE_REF_RE.test(value)) {
-          // `script-src 'self'` blocks remote *and* `data:`/`blob:` script
-          // sources alike, so anything that is not a package-relative path is a
-          // script the browser refuses to run — with no build-time signal at all
-          // unless it is rejected here. (Images and stylesheets legitimately
-          // accept `data:`, which is why this is keyed on the element.)
-          problems.push(`${path.relative(outDir, page)} -> <script src> ${value} (not a package file; blocked by script-src 'self')`);
+        // `script-src 'self'` blocks remote *and* `data:`/`blob:` script sources
+        // alike, so anything that is not a package-relative path is a script the
+        // browser refuses to run — with no build-time signal at all unless it is
+        // rejected here. (Images and stylesheets legitimately accept `data:`,
+        // which is why this is keyed on the element.) A `<link>` that preloads a
+        // script is the same CSP surface, and a bare `#` names the document
+        // itself rather than a subresource, so it is left to checkRef().
+        const isScriptSource = (name === 'script' && attr === 'src')
+          || (name === 'link' && attr === 'href'
+            && (/(?:^|\s)modulepreload(?:\s|$)/i.test(String(attrs.rel ?? ''))
+              || /^script$/i.test(String(attrs.as ?? '').trim())));
+        if (isScriptSource && ABSOLUTE_REF_RE.test(value) && !value.startsWith('#')) {
+          problems.push(`${path.relative(outDir, page)} -> <${name} ${attr}> ${value} (not a package file; blocked by script-src 'self')`);
           continue;
         }
         if (SRCSET_ATTRS.has(attr)) {
@@ -603,6 +620,12 @@ function validateHtmlAssets(outDir) {
       }
       // 5. CSS in a style="" attribute.
       if ('style' in attrs) checkCssUrls(page, attrs.style, 'style attribute');
+      // 6. An inline script is dead under `script-src 'self'` (which carries no
+      //    'unsafe-inline'), and nothing else would say so: the page loads and the
+      //    code never runs.
+      if (name === 'script' && !('src' in attrs) && String(body ?? '').trim()) {
+        problems.push(`${path.relative(outDir, page)} -> inline <script> (blocked by script-src 'self'; move it to a package file)`);
+      }
     }
     // 6. CSS in an inline <style> block (parsed separately: it is text, not tags).
     for (const match of html.matchAll(STYLE_BLOCK_RE)) {
@@ -652,10 +675,18 @@ function validateHtmlAssets(outDir) {
 
 /** ES modules are validated by piping the source through `node --check`. */
 function validateScriptSyntax(outDir) {
+  // Both targets ship byte-identical sources, and `node --check` is a process
+  // spawn (~35 ms of startup each, which dominated the whole build). Checking each
+  // distinct source once roughly halves the cost without changing what is
+  // validated: an identical file cannot have a different syntax.
+  const checked = new Set();
   for (const file of collectFiles(outDir, '.js')) {
+    const source = fs.readFileSync(file, 'utf8');
+    if (checked.has(source)) continue;
+    checked.add(source);
     try {
       execFileSync(process.execPath, ['--input-type=module', '--check'], {
-        input: fs.readFileSync(file, 'utf8'),
+        input: source,
         stdio: ['pipe', 'pipe', 'pipe']
       });
     } catch (err) {
@@ -675,7 +706,14 @@ function validateScriptSyntax(outDir) {
 // such a line shipped without a word, which is exactly the failure this check
 // exists to catch. (`import.meta` cannot match: the pattern needs a quote, or the
 // word `from`, before one.)
-const STATIC_IMPORT_RE = /(?:^|[\s;])(?:import|export)\s*(?:[^'"]*?\s*from\s*)?['"]([^'"]+)['"]/g;
+//
+// The binding part is spelled out instead of `[^'"]*?`: that loose form crossed
+// newlines and matched the `.from` of an ordinary property access
+// (`export const x = obj.from\n'./nope.js'`) as an import of `./nope.js`, which
+// failed the build on a valid module. The shapes below are the only ones an
+// import/export statement can take, and `\{[^}]*\}` still spans the newlines of a
+// multi-line named import.
+const STATIC_IMPORT_RE = /(?:^|[\s;])(?:import|export)\s*(?:(?:\*\s*as\s+[\w$]+|\{[^}]*\}|[\w$]+)(?:\s*,\s*(?:\*\s*as\s+[\w$]+|\{[^}]*\}))?\s*from\s*)?['"]([^'"]+)['"]/g;
 const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
 
 // Named-binding forms. `export *` re-exports everything and cannot be checked
@@ -691,14 +729,6 @@ const EXPORT_DEFAULT_RE = /\bexport\s+default\b/;
 const EXPORT_LIST_RE = /\bexport\s*\{([^}]*)\}/g;
 
 /**
- * Strip comments and string/template literals before scanning for imports and
- * exports.
- *
- * Without this, a commented-out or merely *quoted* example
- * (`// import { old } from './lib/ext.js'`) is treated as a real binding and
- * fails the build for a file that is perfectly fine.
- */
-/**
  * Where a `/` may start a regex literal rather than a division.
  *
  * JavaScript's own lexer decides this from the previous *token*: after a value
@@ -710,6 +740,10 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void',
   'throw', 'case', 'do', 'else', 'yield', 'await'
 ]);
+// Keywords whose `( … )` header is followed by a *statement*, not an operand, so
+// a `/` after the closing paren starts a regex literal. Declared here because both
+// scanners below (`skipTemplateHole` and `scanModuleSource`) read it.
+const STATEMENT_HEAD_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
 /**
  * Index just past the string/template literal that starts at `start`.
@@ -1014,10 +1048,6 @@ function scanModuleSource(source) {
   return parts;
 }
 
-// Keywords whose `( … )` header is followed by a *statement*, not an operand, so
-// a `/` after the closing paren starts a regex literal.
-const STATEMENT_HEAD_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
-
 /**
  * True when a `/` at this point starts a regex literal rather than dividing.
  *
@@ -1068,7 +1098,11 @@ function stripCommentsAndStrings(source) {
  * Comments and literal contents both become spaces, and newlines are preserved so
  * line numbers stay meaningful in any error message derived from the result.
  */
+const maskedSourceCache = new Map();
+
 function maskCommentsAndStrings(source) {
+  const cached = maskedSourceCache.get(source);
+  if (cached !== undefined) return cached;
   const chars = source.split('');
   for (const part of scanModuleSource(source)) {
     if (part.kind === 'code') continue;
@@ -1080,7 +1114,13 @@ function maskCommentsAndStrings(source) {
       if (chars[k] !== '\n') chars[k] = ' ';
     }
   }
-  return chars.join('');
+  // The same file is masked several times per target (the specifier scan, the
+  // binding scan, the export scan) and for both targets, and the walk is the
+  // build's own largest cost. Keyed by the source text, so a changed file is never
+  // served from the cache.
+  const masked = chars.join('');
+  maskedSourceCache.set(source, masked);
+  return masked;
 }
 
 /**
@@ -1323,6 +1363,15 @@ function validateModuleImports(outDir) {
         re.lastIndex = 0;
       }
     }
+    // The mask blanks a template's `${…}` holes wholesale, so a dynamic import
+    // inside one was invisible above — while it is real code that runs. Scan the
+    // raw text for that form and skip only the matches that start inside a comment
+    // or a string literal (a hole is neither, which is exactly why it is kept).
+    const ranges = ignoredRanges(raw);
+    for (const match of raw.matchAll(DYNAMIC_IMPORT_RE)) {
+      if (ranges.length && inRanges(ranges, match.index)) continue;
+      if (match[1]) specs.add(match[1]);
+    }
     for (const spec of specs) {
       // A scheme (http:, data:, chrome:) is not ours to resolve.
       if (/^[a-z][a-z0-9+.-]*:/i.test(spec)) continue;
@@ -1465,14 +1514,23 @@ function validateManifestSemantics(manifest, label) {
 }
 
 const baseManifest = readJson(path.join(SRC_DIR, 'manifest.base.json'));
-validateLocales(path.join(SRC_DIR, '_locales'), baseManifest.default_locale);
-validateManifestMessages(baseManifest, path.join(SRC_DIR, '_locales'), baseManifest.default_locale);
-// `background` is owned by each target below (Chromium needs a service_worker,
-// Firefox needs scripts), so a declaration in the base template is silently
-// discarded by the spread. Fail loudly instead: it is either a leftover or a
-// contradiction, and both mean the author's intent is not what ships.
-if (Object.hasOwn(baseManifest, 'background')) {
-  throw new Error('manifest.base.json must not declare `background`: each build target defines its own');
+// Everything from here on runs inside one try/catch that removes `dist/` on
+// failure: a validation error before the target loop used to leave the previous
+// run's complete package in place, and a hand-rolled `zip` would then ship an old
+// version under the impression that this run produced it.
+try {
+  validateLocales(path.join(SRC_DIR, '_locales'), baseManifest.default_locale);
+  validateManifestMessages(baseManifest, path.join(SRC_DIR, '_locales'), baseManifest.default_locale);
+  // `background` is owned by each target below (Chromium needs a service_worker,
+  // Firefox needs scripts), so a declaration in the base template is silently
+  // discarded by the spread. Fail loudly instead: it is either a leftover or a
+  // contradiction, and both mean the author's intent is not what ships.
+  if (Object.hasOwn(baseManifest, 'background')) {
+    throw new Error('manifest.base.json must not declare `background`: each build target defines its own');
+  }
+} catch (err) {
+  failBuild();
+  throw err;
 }
 baseManifest.version = rawVersion;
 
@@ -1525,8 +1583,7 @@ try {
 } catch (err) {
   // A failed validation must not leave a half-built package behind — a Chromium
   // folder with no manifest.json (or only one of the two targets) is exactly what
-  // a hand-rolled `zip` would pick up. Remove dist/ and report why.
-  fs.rmSync(DIST_DIR, { recursive: true, force: true });
-  console.error('[build] Failed; dist/ removed so no partial package can be shipped.');
+  // a hand-rolled `zip` would pick up.
+  failBuild();
   throw err;
 }

@@ -7,7 +7,7 @@
     "node": ">=18.0.0"
   },
   "scripts": {
-    "test": "node tests/ext.test.mjs && node tests/rpc.test.mjs && node tests/build.test.mjs && node tests/popup.test.mjs && node tests/popup-runtime.test.mjs && node tests/background.test.mjs && node tests/options.test.mjs",
+    "test": "node tests/ext.test.mjs && node tests/headers.test.mjs && node tests/rpc.test.mjs && node tests/build.test.mjs && node tests/popup.test.mjs && node tests/popup-runtime.test.mjs && node tests/background.test.mjs && node tests/options.test.mjs",
     "build": "node scripts/build.mjs"
   }
 }

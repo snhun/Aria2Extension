@@ -43,7 +43,9 @@ const firefox = ${JSON.stringify(firefox)};
 let storageReads = 0;
 const calls = [];
 const requests = [];
-const listeners = { determining: [], created: [], message: [] };
+const listeners = { determining: [], created: [], message: [], menu: [] };
+// Memory-only area backing the intercepted-header store (src/lib/headers.js).
+const sessionStore = {};
 
 Object.assign(globalThis.chrome, {
   storage: {
@@ -60,6 +62,16 @@ Object.assign(globalThis.chrome, {
       },
       set: async () => {}
     },
+    session: {
+      get: async (keys) => {
+        const out = {};
+        for (const key of (Array.isArray(keys) ? keys : [keys])) {
+          if (typeof key === 'string' && key in sessionStore) out[key] = sessionStore[key];
+        }
+        return out;
+      },
+      set: async (patch) => { Object.assign(sessionStore, patch); }
+    },
     onChanged: { addListener() {}, removeListener() {} }
   },
   downloads: {
@@ -72,7 +84,7 @@ Object.assign(globalThis.chrome, {
     onDeterminingFilename: firefox ? undefined : { addListener: (f) => listeners.determining.push(f) },
     onCreated: { addListener: (f) => listeners.created.push(f) }
   },
-  contextMenus: { removeAll: async () => {}, create: () => {}, onClicked: { addListener() {} } },
+  contextMenus: { removeAll: async () => {}, create: () => {}, onClicked: { addListener: (f) => listeners.menu.push(f) } },
   runtime: {
     id: 'test-extension-id', lastError: undefined,
     getURL: (p) => 'chrome-extension://test/' + p,
@@ -477,6 +489,24 @@ const scenarios = {
       notifications: calls.filter(([n]) => n === 'notify').map(([, title, message]) => ({ title, message })),
       requests
     };
+  },
+  contextMenuMedia: async () => {
+    // A right-click on an image / video / audio offers the menu too, and the URL
+    // comes from info.srcUrl rather than info.linkUrl.
+    const menuListener = listeners.menu[0];
+    await menuListener({ menuItemId: 'send-to-aria2', srcUrl: 'https://cdn.example/img.png' }, { url: 'https://page.example/', incognito: false });
+    await settle(40);
+    await menuListener({ menuItemId: 'send-to-aria2', srcUrl: 'data:image/png;base64,AAAA' }, { url: 'https://page.example/' });
+    await settle(40);
+    return { requests, calls };
+  },
+  headersRemembered: async () => {
+    // An intercepted download is queued with a Referer (and, when the user opted
+    // in, the cookies the browser would have sent). aria2 keeps those only inside
+    // the task and getOption does not answer for a stopped gid, so they are
+    // remembered per gid for the popup's retry to replay.
+    const suggests = await fire(40, { referrer: 'https://page.example/private' });
+    return { suggests, sessionStore, requests };
   },
   downgradeReferer: async () => ({
     suggests: await fire(15, {
@@ -982,6 +1012,34 @@ const methods = (requests) => requests.map((r) => r.body.method);
   });
   assert.equal(r.calls.some(([name, , message]) => name === 'notify' && message === 'errConfigUnavailable'), true,
     'an unreadable config is announced, so interception is not silently off');
+}
+
+// ------------------------- the intercepted request headers are remembered
+{
+  const r = runScenario('headersRemembered', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.suggests, 0, 'the download is intercepted as usual');
+  const add = addUriOf(r.requests);
+  assert.ok(add.body.params[1].header?.some((h) => h.startsWith('Referer: ')),
+    'the add carries the referer, which is exactly what a retry has to replay');
+  const stored = r.sessionStore.aria2TaskHeaders;
+  assert.ok(stored && typeof stored === 'object', 'the headers are remembered in session storage');
+  const [gid, entry] = Object.entries(stored)[0] ?? [];
+  assert.equal(typeof gid, 'string', 'keyed by the gid aria2 assigned');
+  assert.deepEqual(entry?.h, add.body.params[1].header,
+    'and holding exactly the headers the download was queued with');
+}
+
+// ------------------------- the context menu covers media, not only links
+{
+  const r = runScenario('contextMenuMedia', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  const add = addUriOf(r.requests);
+  assert.ok(add, 'a right-click on an image queues it');
+  assert.deepEqual(add.body.params[0], ['https://cdn.example/img.png'],
+    'the media URL comes from info.srcUrl');
+  assert.equal(r.requests.filter((q) => q.body.method === 'aria2.addUri').length, 1,
+    'an unsupported srcUrl (data:) is refused instead of being queued');
+  assert.equal(r.calls.some(([name, , message]) => name === 'notify' && message === 'errUnsupportedUrl'), true,
+    'and says why');
 }
 
 console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, an unanswerable reconciliation and a stale same-URI task neither invent nor delete a gid, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working, \"Task added\" is announced only once ownership is settled so a fallback never claims success, an unreadable status is reported as unconfirmed rather than as a definite \"not resumed\", a non-string proxy in an applyTaskProxy message is refused instead of clearing the task\u2019s proxy, a watchdog release that races a winning cancel keeps the aria2 copy (the only one left) and announces it instead of deleting both, the proxy handler answering on its own config budget, a dropped changeOption reply still repairing a parked task, zero observations being reported as unconfirmed rather than as "not resumed", and a failed cleanup or an unreadable config being announced instead of silently leaving a duplicate)');

@@ -139,15 +139,38 @@ assert.equal(Array.isArray(batch[1].params[0]), true, 'the key list is an array,
 assert.deepEqual(batch[2].params.slice(0, 2), [-1, 20], 'tellWaiting tail uses offset -1 so the newest queued tasks are shown');
 assert.deepEqual(batch[3].params.slice(0, 2), [0, 20], 'tellWaiting head uses offset 0 so a just-paused task stays visible');
 assert.deepEqual(batch[4].params.slice(0, 2), [-1, 20], 'tellStopped uses offset -1, i.e. the newest N records');
-// Every list request must ask for the same field set: the popup renders one card
-// per row from a single shared shape, so a field missing from one of the three
-// lists would render as a differently-shaped card.
-assert.deepEqual(batch[1].params[0], batch[2].params[2], 'tellActive and tellWaiting ask for the same task fields');
+// Each list asks only for the fields a task of that status can show. The popup
+// reads `dir`/`errorCode`/`errorMessage` for a stopped task only (Retry's
+// `out`/`dir` and the failure sentence) and `uploadSpeed`/`seeder` only while
+// `status === 'active'`, so the other lists must not carry them — and must still
+// carry everything they do read.
+const activeKeys = batch[1].params[0];
+const waitingKeys = batch[2].params[2];
+const stoppedKeys = batch[4].params[2];
 assert.deepEqual(batch[2].params[2], batch[3].params[2], 'both waiting windows ask for the same task fields');
-assert.deepEqual(batch[3].params[2], batch[4].params[2], 'tellWaiting and tellStopped ask for the same task fields');
-for (const field of ['gid', 'status', 'totalLength', 'completedLength', 'downloadSpeed', 'bittorrent', 'errorCode', 'errorMessage']) {
-  assert.equal(batch[1].params[0].includes(field), true, `the poll asks for ${field}, which the popup renders`);
+for (const field of ['gid', 'status', 'totalLength', 'completedLength', 'downloadSpeed', 'uploadSpeed', 'seeder', 'bittorrent']) {
+  assert.equal(activeKeys.includes(field), true, `the active list asks for ${field}, which an active card renders`);
 }
+for (const field of ['gid', 'status', 'totalLength', 'completedLength', 'downloadSpeed', 'bittorrent']) {
+  assert.equal(waitingKeys.includes(field), true, `the waiting list asks for ${field}, which a queued card renders`);
+}
+for (const field of ['gid', 'status', 'totalLength', 'completedLength', 'dir', 'bittorrent', 'errorCode', 'errorMessage']) {
+  assert.equal(stoppedKeys.includes(field), true, `the stopped list asks for ${field}, which a finished card renders`);
+}
+for (const field of ['dir', 'errorCode', 'errorMessage']) {
+  assert.equal(activeKeys.includes(field), false, `the active list does not carry ${field}, which no active card reads`);
+  assert.equal(waitingKeys.includes(field), false, `the waiting list does not carry ${field}, which no queued card reads`);
+}
+for (const field of ['uploadSpeed', 'seeder']) {
+  assert.equal(waitingKeys.includes(field), false, `the waiting list does not carry ${field}, which only a seeding card reads`);
+  assert.equal(stoppedKeys.includes(field), false, `the stopped list does not carry ${field}, which only a seeding card reads`);
+}
+// The union must still cover every key the popup can read for any status.
+assert.deepEqual(
+  [...new Set([...activeKeys, ...waitingKeys, ...stoppedKeys])].sort(),
+  ['bittorrent', 'completedLength', 'dir', 'downloadSpeed', 'errorCode', 'errorMessage', 'gid', 'seeder', 'status', 'totalLength', 'uploadSpeed'],
+  'the three projections together cover every field the popup reads'
+);
 // `files` is deliberately NOT in the poll. aria2 re-serialises every file entry
 // of every task on each poll while the popup only ever reads `files[0]`: a
 // 5,000-file torrent made the dashboard response ~450 KB (~1 GB/h of loopback
@@ -216,8 +239,9 @@ assert.deepEqual(details.get('ok').files, [{ path: '/dl/ok.bin' }], 'the resolve
 const detailBatch = batchOf(captured[0]);
 assert.equal(detailBatch.length, 3, 'one sub-call per requested gid');
 assert.equal(detailBatch.every((c) => c.methodName === 'aria2.tellStatus'), true, 'each sub-call is a tellStatus');
-assert.deepEqual(detailBatch[0].params, ['gone', ['files', 'bittorrent']],
-  'the detail request asks only for files and the torrent name');
+assert.deepEqual(detailBatch[0].params, ['gone', ['files']],
+  'the detail request asks only for files: the poll already carries the torrent name, and re-asking for '
+  + 'the whole bittorrent struct doubled the payload for a value nothing read');
 // Empty / junk input must not issue a request at all.
 installFetch(() => resultResponse([]));
 assert.equal((await new Aria2RPC(RPC_URL).fetchFileDetails([])).size, 0, 'an empty list issues no request');
@@ -256,6 +280,45 @@ assert.equal(filledDash.active[0].gid, 'a', 'active tasks come from the second c
 assert.deepEqual(filledDash.waiting.map((t) => t.gid), ['head', 'tail'],
   'the queue head is listed before the tail window, so a just-paused task is visible');
 assert.equal(filledDash.stopped[0].gid, 'done', 'stopped tasks come from the last call');
+// A second poll on the same client knows `numWaiting`, and a short queue is then
+// covered by ONE window instead of two overlapping ones — the daemon used to
+// serialise every waiting row twice per poll.
+{
+  const client = new Aria2RPC(RPC_URL);
+  // The first poll has no history and asks for both windows (five slots); the
+  // second one knows the queue is short and asks for a single window (four).
+  let call = 0;
+  installFetch(() => resultResponse(call++ === 0
+    ? [[{ numWaiting: '7' }], [[]], [[{ gid: 'w1' }, { gid: 'w2' }]], [[]], []]
+    : [[{ numWaiting: '7' }], [[]], [[{ gid: 'w1' }, { gid: 'w2' }]], []]));
+  const first = await client.fetchDashboard();
+  assert.equal(first.waiting.length, 2, 'the first poll asks for both windows and merges them');
+  const secondResult = await client.fetchDashboard();
+  const second = batchOf(captured[1]);
+  assert.deepEqual(second.map((c) => c.methodName),
+    ['aria2.getGlobalStat', 'aria2.tellActive', 'aria2.tellWaiting', 'aria2.tellStopped'],
+    'a short queue needs one waiting window, so the batch drops to four calls');
+  assert.deepEqual(second[2].params.slice(0, 2), [0, 40], 'the single window covers the whole queue (2 x the page size)');
+  assert.deepEqual(second[2].params[2], waitingKeys, 'and still asks for the waiting projection');
+  assert.deepEqual(secondResult.waiting.map((t) => t.gid), ['w1', 'w2'],
+    'a positive offset already answers in queue order, so nothing is reversed');
+}
+// A long queue keeps both windows, so a just-paused task at the front and a
+// just-added one at the back are both visible.
+{
+  const client = new Aria2RPC(RPC_URL);
+  installFetch(() => resultResponse([[{ numWaiting: '80' }], [[]], [[{ gid: 'tail' }]], [[{ gid: 'head' }]], []]));
+  await client.fetchDashboard();
+  const long = await client.fetchDashboard();
+  const next = batchOf(captured[1]);
+  assert.deepEqual(long.waiting.map((t) => t.gid), ['head', 'tail'],
+    'the long-queue poll still merges the head window before the reversed tail');
+  assert.deepEqual(next.map((c) => c.methodName),
+    ['aria2.getGlobalStat', 'aria2.tellActive', 'aria2.tellWaiting', 'aria2.tellWaiting', 'aria2.tellStopped'],
+    'a queue longer than one window keeps the head and tail windows');
+  assert.deepEqual(next[2].params.slice(0, 2), [-1, 20], 'the tail window still uses a negative offset');
+  assert.deepEqual(next[3].params.slice(0, 2), [0, 20], 'and the head window a zero offset');
+}
 // The two waiting windows overlap when the queue is short; a gid must not repeat.
 installFetch(() => resultResponse([[], [], [[{ gid: 'x' }, { gid: 'y' }]], [[{ gid: 'x' }]], []]));
 const dedupedDash = await new Aria2RPC(RPC_URL).fetchDashboard();
@@ -501,6 +564,11 @@ installFetch(() => resultResponse([{ code: 3, message: 'Resource not found' }]))
 const partialRemoval = await capture(new Aria2RPC(RPC_URL).removeResults(['gone']));
 assert.equal(partialRemoval.error, null, 'a failed per-record removal does not reject the batch');
 assert.deepEqual(partialRemoval.value, { removed: 0, failed: 1 }, 'a refused per-record removal is counted as not cleared');
+// A record another client already removed is *cleared*, not a failure: "it is not
+// there any more" is the state the button asks for.
+installFetch(() => resultResponse([{ code: 1, message: 'Could not remove download result of GID#gone' }, [0]]));
+assert.deepEqual(await new Aria2RPC(RPC_URL).removeResults(['gone', 'here']),
+  { removed: 2, failed: 0 }, 'an already-removed record counts as cleared');
 // A batch whose reply never arrived is unknown, not cleared — and the batches
 // behind it are still attempted.
 {
@@ -531,11 +599,12 @@ assert.deepEqual(batchOf(captured[0])[0].params, ['token:s3cret', 'g1'], 'a bulk
 // 1000 rows per call, so a single call would leave a daemon with a raised
 // `--max-download-result` only partly cleared while the toast claimed success.
 installFetch(() => resultResponse([{ gid: 'a', status: 'complete' }, { gid: 'b', status: 'error' }]));
-const stoppedRows = await new Aria2RPC(RPC_URL).listAllStopped();
+const stopped = await new Aria2RPC(RPC_URL).listAllStopped();
 assert.equal(captured[0].body.method, 'aria2.tellStopped', 'listAllStopped is a plain tellStopped call, not a multicall');
 assert.deepEqual(captured[0].body.params.slice(0, 2), [0, 1000], 'the first page starts at the oldest record');
 assert.deepEqual(captured[0].body.params[2], ['gid', 'status'], 'listAllStopped asks only for the two fields the purge decision needs');
-assert.equal(stoppedRows.length, 2, 'the stopped records are returned');
+assert.equal(stopped.rows.length, 2, 'the stopped records are returned');
+assert.equal(stopped.truncated, false, 'and a short page means the listing was complete');
 {
   // A full page means there may be more: the next page is requested at offset
   // 1000, and a short page ends the walk.
@@ -546,13 +615,21 @@ assert.equal(stoppedRows.length, 2, 'the stopped records are returned');
   const paged = await new Aria2RPC(RPC_URL).listAllStopped();
   assert.equal(captured.length, 2, 'a full page is followed by a second request');
   assert.deepEqual(captured[1].body.params.slice(0, 2), [1000, 1000], 'the second page starts where the first ended');
-  assert.equal(paged.length, 1001, 'both pages are returned, so nothing beyond 1000 records is left behind');
+  assert.equal(paged.rows.length, 1001, 'both pages are returned, so nothing beyond 1000 records is left behind');
+  assert.equal(paged.truncated, false, 'a short last page means nothing was cut off');
   // An empty page ends the walk too (a daemon may report fewer rows than asked).
   installFetch(() => resultResponse([]));
-  assert.deepEqual(await new Aria2RPC(RPC_URL).listAllStopped(), [], 'an empty first page returns no records');
+  assert.deepEqual(await new Aria2RPC(RPC_URL).listAllStopped(), { rows: [], truncated: false },
+    'an empty first page returns no records');
+  // Hitting the page ceiling with a full last page is reported, not hidden.
+  installFetch(() => resultResponse(Array.from({ length: 1000 }, (_, i) => ({ gid: `g${i}`, status: 'complete' }))));
+  const capped = await new Aria2RPC(RPC_URL).listAllStopped();
+  assert.equal(capped.rows.length, 20000, 'the ceiling bounds the listing at 20 pages');
+  assert.equal(capped.truncated, true, 'and says so, so the caller cannot claim a complete clear');
 }
 installFetch(() => resultResponse('not a list'));
-assert.deepEqual(await new Aria2RPC(RPC_URL).listAllStopped(), [], 'a non-array stopped result degrades to an empty list');
+assert.deepEqual(await new Aria2RPC(RPC_URL).listAllStopped(), { rows: [], truncated: false },
+  'a non-array stopped result degrades to an empty list');
 // Task-level methods keep their argument shapes stable: these are the ones the
 // popup calls per row.
 installFetch(() => resultResponse({}));

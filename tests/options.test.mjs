@@ -20,6 +20,11 @@ const MESSAGES = {
   optSaveInvalidUrl: { message: 'Save failed: the RPC URL is not a valid http(s) URL.' },
   optSaveInvalidMinSize: { message: 'Save failed: the minimum file size must be 0 or more.' },
   optSaveInvalidPollInterval: { message: 'Save failed: the refresh interval must be a positive number.' },
+  optNoChanges: { message: 'No changes to save.' },
+  optExcludedDomainsDropped: {
+    message: 'Settings saved, but these lines are not valid domains and were ignored: $1',
+    placeholders: { 1: { content: '$1' } }
+  },
   optLoadFailed: { message: 'Could not read the saved settings: $1. Nothing has been changed.', placeholders: { 1: { content: '$1' } } },
   optTesting: { message: 'Testing…' },
   optTestOk: { message: 'Connected (aria2 $1).', placeholders: { 1: { content: '$1' } } },
@@ -187,7 +192,8 @@ async function loadOptions({ cfg = {}, storageGet = null } = {}) {
   page.click('saveBtn');
   await settle(20);
   assert.deepEqual(writes, [], 'a Save with no edits writes nothing');
-  assert.equal(page.byId('msg').textContent, 'Settings saved', 'and still reports success');
+  assert.equal(page.byId('msg').textContent, 'No changes to save.',
+    'and says so instead of claiming something was saved');
   page.close();
 }
 
@@ -267,8 +273,10 @@ async function loadOptions({ cfg = {}, storageGet = null } = {}) {
   page.byId('pollIntervalMs').value = '';
   page.click('saveBtn');
   await settle(20);
-  assert.equal(page.byId('msg').textContent, 'Settings saved', 'an empty interval is accepted');
-  assert.equal(page.byId('pollIntervalMs').value, '1500', 'and the field shows the default it stored');
+  assert.notEqual(page.byId('msg').textContent, 'Save failed: the refresh interval must be a positive number.',
+    'an empty interval is accepted');
+  assert.equal(page.byId('pollIntervalMs').value, '1500',
+    'and the field shows the default the empty value resolves to');
   page.byId('pollIntervalMs').value = '300';
   page.click('saveBtn');
   await settle(20);
@@ -287,6 +295,35 @@ async function loadOptions({ cfg = {}, storageGet = null } = {}) {
   await settle(20);
   assert.equal(box.checked, false, 'without a permission API the box cannot stay ticked');
   assert.equal(page.byId('msg').textContent, 'Cookie permission was not granted.', 'and the user is told why');
+  page.close();
+}
+
+// ------------------- excluded-domain lines that cannot become rules are named
+// The parser silently ignores a line it cannot turn into a hostname (an interior
+// wildcard, an opaque scheme, a control character), so the page used to say
+// "Settings saved" while the user believed that host was excluded.
+{
+  const page = await loadOptions({ cfg: { rpcUrl: 'http://a:1/jsonrpc', excludedDomains: 'ok.example' } });
+  page.byId('excludedDomains').value = 'good.example\na.*.com\ndata:text/html,x\n*.wild.example';
+  page.click('saveBtn');
+  await settle(20);
+  assert.match(page.byId('msg').textContent, /not valid domains/,
+    'a save that ignores lines says so');
+  assert.match(page.byId('msg').textContent, /a\.\*\.com/, 'and names them');
+  assert.match(page.byId('msg').textContent, /data:text\/html,x/, 'including the opaque-scheme one');
+  assert.equal(page.byId('msg').textContent.includes('good.example'), false,
+    'but not the lines that did become rules');
+  assert.equal(page.env.chrome.store.excludedDomains, 'good.example\na.*.com\ndata:text/html,x\n*.wild.example',
+    'the stored text is untouched: only the rules it yields are dropped');
+  page.close();
+}
+// ...and a clean save is unaffected.
+{
+  const page = await loadOptions({ cfg: { rpcUrl: 'http://a:1/jsonrpc' } });
+  page.byId('excludedDomains').value = 'a.example\n*.b.example\nhttps://c.example/path';
+  page.click('saveBtn');
+  await settle(20);
+  assert.equal(page.byId('msg').textContent, 'Settings saved', 'lines that all become rules save silently');
   page.close();
 }
 

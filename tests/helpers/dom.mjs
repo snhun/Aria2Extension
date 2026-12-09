@@ -431,6 +431,9 @@ export class FakeDocument {
  */
 export function createChrome({ messages = {}, manifest = { version: '9.9.9' }, lang = 'en' } = {}) {
   const store = {};
+  // `storage.session` (memory-only in the browser) backs the intercepted-header
+  // store in src/lib/headers.js. It never fires onChanged, exactly like the real one.
+  const session = {};
   const changeListeners = new Set();
   const sentMessages = [];
   const notifications = [];
@@ -484,6 +487,20 @@ export function createChrome({ messages = {}, manifest = { version: '9.9.9' }, l
           fireChanged(changes);
         }
       },
+      session: {
+        get: async (keys) => {
+          if (keys === undefined) return { ...session };
+          const out = {};
+          for (const key of (Array.isArray(keys) ? keys : [keys])) {
+            if (typeof key === 'string' && key in session) out[key] = session[key];
+          }
+          return out;
+        },
+        set: async (patch) => { Object.assign(session, patch); },
+        remove: async (keys) => {
+          for (const key of (Array.isArray(keys) ? keys : [keys])) delete session[key];
+        }
+      },
       onChanged: {
         addListener: (fn) => changeListeners.add(fn),
         removeListener: (fn) => changeListeners.delete(fn)
@@ -516,6 +533,7 @@ export function createChrome({ messages = {}, manifest = { version: '9.9.9' }, l
   return {
     api,
     store,
+    session,
     sentMessages,
     notifications,
     /** Push a config change as if another page had written it. */

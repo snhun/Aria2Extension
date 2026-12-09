@@ -5,8 +5,8 @@
   --surface-hover: #f1f5f9;
   --border: #e2e8f0;
   --text: #0f172a;
-  --muted: #64748b;
-  --accent: #2563eb;
+  --muted: #5f6e84;
+  --accent: #1d4ed8;
   --accent-soft: rgba(37, 99, 235, 0.12);
   --btn-primary-bg: #2563eb;
   --btn-primary-hover: #1d4ed8;
@@ -16,10 +16,17 @@
      #16a34a measured 2.89:1 on its own 12% tint and #d97706 2.81:1, i.e. every
      status badge and the "Settings saved" line failed in light mode. The darker
      shades below keep the same hue and reach 4.9-6.3:1 while the soft tints are
-     unchanged, so the badges still read as green/amber/red. */
-  --ok: #15803d;
+     unchanged, so the badges still read as green/amber/red.
+     The same measurement caught four more pairs that sat just under the line —
+     `--accent` on its own tint (4.37:1), `--muted` on `--surface-hover` (4.34:1)
+     and `--warn` on its tint (4.50:1) in light mode, `--danger` on its tint
+     (4.26:1) in dark mode — so those tokens were nudged as well (and `--ok`, at
+     4.51:1, was given a little margin); the tints themselves are unchanged. `tests/` has no contrast check, so re-measure after
+     touching a colour token (relative luminance, 4.5:1 for text below 18.66px
+     bold / 24px). */
+  --ok: #147a38;
   --ok-soft: rgba(21, 128, 61, 0.08);
-  --warn: #b45309;
+  --warn: #a14a08;
   --warn-soft: rgba(180, 83, 9, 0.08);
   --danger: #b91c1c;
   --danger-soft: rgba(185, 28, 28, 0.10);
@@ -44,7 +51,7 @@
     --ok-soft: rgba(74, 222, 128, 0.15);
     --warn: #fbbf24;
     --warn-soft: rgba(251, 191, 36, 0.15);
-    --danger: #f87171;
+    --danger: #f98080;
     --danger-soft: rgba(248, 113, 113, 0.15);
     --bar-bg: #334155;
     --shadow: 0 2px 6px rgba(0, 0, 0, 0.25);

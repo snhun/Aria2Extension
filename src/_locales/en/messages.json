@@ -365,8 +365,16 @@
       }
     }
   },
+  "toastPurgedTruncated": {
+    "message": "Cleared $1 record(s); more remain in Aria2 — click again to continue.",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
   "toastNothingToPurge": {
-    "message": "Nothing to clear."
+    "message": "Nothing to clear (failed records are kept so they can be retried)."
   },
   "popupRetryHint": {
     "message": "click to retry"
@@ -431,7 +439,7 @@
     }
   },
   "errNotTorrent": {
-    "message": "Only .torrent files can be dropped here."
+    "message": "Only .torrent files can be added."
   },
   "errTorrentTooBig": {
     "message": "That .torrent file is too large (1.5 MB max — Aria2's default RPC request limit is 2 MiB)."
@@ -585,6 +593,17 @@
   },
   "optSaveInvalidMinSize": {
     "message": "Save failed: the minimum file size must be 0 or more (0 means intercept everything)."
+  },
+  "optExcludedDomainsDropped": {
+    "message": "Settings saved, but these lines are not valid domains and were ignored: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optNoChanges": {
+    "message": "No changes to save."
   },
   "optSaveInvalidPollInterval": {
     "message": "Save failed: the refresh interval must be a positive number of milliseconds (500-60000)."

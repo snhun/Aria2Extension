@@ -215,6 +215,11 @@
       transform: scaleX(0);
       transition: transform 0.25s ease;
     }
+    /* Every poll animates the fill; a user who asks for reduced motion should not
+       get a transition per second. */
+    @media (prefers-reduced-motion: reduce) {
+      .fill, .name.editable, button { transition: none; }
+    }
     .fill.complete { background: var(--ok); }
     .fill.paused, .fill.waiting { background: var(--warn); }
     .fill.seeding { background: var(--ok); }
@@ -275,7 +280,9 @@
 <body>
   <header>
     <div class="brand">
-      <img src="icons/icon32.png" alt="Aria2" />
+      <!-- Decorative: the stats text beside it is the content, so an alt text
+           would only make a screen reader announce "Aria2" twice. -->
+      <img src="icons/icon32.png" alt="" />
       <span class="stats" id="globalStat" data-i18n="popupConnecting">Connecting...</span>
     </div>
     <div class="head-btns">
@@ -310,10 +317,10 @@
   <div id="list" tabindex="-1" role="region" data-i18n-aria-label="popupListLabel"></div>
   <div id="dropOverlay" aria-hidden="true"><span data-i18n="dropTorrentHint"></span></div>
 
-  <!-- `aria-describedby` on the dialog and on the field: without it a screen
-       reader announced only "Task Proxy Settings" and never said *which* task
-       was being edited. -->
-  <dialog id="proxyDialog" aria-labelledby="proxyDlgTitle" aria-describedby="proxyTaskName">
+  <!-- The task name is the field's description (below), which is what a screen
+       reader announces as soon as the dialog focuses it. Repeating it on the
+       dialog itself made it read out twice. -->
+  <dialog id="proxyDialog" aria-labelledby="proxyDlgTitle">
     <div class="dlg-title" id="proxyDlgTitle" data-i18n="proxyDlgTitle">Task Proxy Settings</div>
     <div class="dlg-sub" id="proxyTaskName"></div>
     <input id="taskProxyInput" type="text" autocomplete="off" spellcheck="false"

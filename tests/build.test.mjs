@@ -283,12 +283,14 @@ const htmlFailure = expectFailure('an HTML page referencing a missing asset', (r
   segments[segments.length - 1] = `missing-${segments[segments.length - 1]}`;
   fs.writeFileSync(file, html.replace(ref, segments.join('/')), 'utf8');
 }, /HTML references missing assets[\s\S]*missing-/);
-// The validators run before the manifest is written, so a failed target cannot
-// leave behind a manifest.json that claims the package is fine.
+// A failed build removes dist/ altogether (see the dist-cleanup cases at the end),
+// which subsumes the old invariant here — "a failed target cannot leave a
+// manifest.json that claims the package is fine" — so this only pins that nothing
+// is left behind at all.
 assert.equal(
-  fs.existsSync(path.join(htmlFailure.repo, 'dist', 'Aria2-Download-Chromium', 'manifest.json')),
+  fs.existsSync(path.join(htmlFailure.repo, 'dist')),
   false,
-  'a failed build does not write a manifest that claims success'
+  'a failed build leaves no dist/ at all, so nothing can be zipped by hand'
 );
 // 6. A relative import that does not resolve is only diagnosed by the browser at
 //    load time ("Failed to load extension") unless the build checks the specifier.
@@ -1011,12 +1013,19 @@ for (const [label, importer] of [
   ['a no-space named import of a missing module', "import{noSuchThing}from'./lib/does-not-exist.js';\n"],
   ['a no-space side-effect import of a missing module', "import'./lib/does-not-exist.js';\n"],
   ['a no-space re-export from a missing module', "export{thing}from'./lib/does-not-exist.js';\n"],
-  ['a no-space named import of a renamed export', "import{noSuchThing}from'./lib/ext.js';\n"]
+  ['a no-space named import of a renamed export', "import{noSuchThing}from'./ext.js';\n"]
 ]) {
+  // The specifier must resolve (the file lives in src/lib/), so the failure can
+  // only come from the binding check — an earlier version pointed it at
+  // './lib/ext.js', which does not exist from there, and the assertion passed for
+  // the wrong reason.
+  const expected = importer.includes('noSuchThing') && importer.includes("'./ext.js'")
+    ? /Unresolved module imports[\s\S]*no export named 'noSuchThing'/
+    : /Unresolved module imports/;
   expectFailure(label, (repo) => {
     const file = path.join(repo, 'src', 'lib', 'nospace.js');
     fs.writeFileSync(file, importer, 'utf8');
-  }, /Unresolved module imports/);
+  }, expected);
 }
 // ...and a no-space import of a real module is still accepted.
 {
@@ -1128,6 +1137,93 @@ expectFailure('an aria-label i18n attribute referencing a missing key', (repo) =
   assert.equal(rejected.ok, false, 'an invalid version is rejected');
   assert.equal(fs.existsSync(path.join(staleRepo, 'dist')), false,
     'and the previous version is not left behind to be packaged by mistake');
+}
+
+// ------------------- the loosened import scan must not read ordinary code as an import
+// `[^'"]*?` crossed newlines, so the `.from` of a property access followed by a
+// string statement looked like an import of that string and failed a valid module.
+{
+  const okRepo = makeRepo();
+  fs.writeFileSync(path.join(okRepo, 'src', 'lib', 'asi.js'),
+    "const obj = { from: 1 };\nexport const x = obj.from\n'./nope-not-real.js'\nexport const keep = 1;\n", 'utf8');
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `a property named "from" followed by a string statement is not an import (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
+// ...while a real multi-line named import is still validated.
+expectFailure('a multi-line named import of a renamed export', (repo) => {
+  fs.writeFileSync(path.join(repo, 'src', 'lib', 'multiline.js'),
+    "import {\n  noSuchThing\n} from './ext.js';\nexport const use = noSuchThing;\n", 'utf8');
+}, /Unresolved module imports[\s\S]*no export named 'noSuchThing'/);
+
+// ------------------- a dynamic import inside a template hole is real code
+// The mask blanks a `${…}` hole wholesale (the shape scanners need that), which
+// silently hid an `import()` inside one from the module validator.
+expectFailure('a dynamic import inside a template hole', (repo) => {
+  fs.writeFileSync(path.join(repo, 'src', 'lib', 'hole-import.js'),
+    "export const load = async (x) => `${await import('./missing-in-hole.js')}`;\n", 'utf8');
+}, /Unresolved module imports[\s\S]*missing-in-hole\.js/);
+// ...and an import-shaped *string* inside a hole is still not a dependency.
+{
+  const okRepo = makeRepo();
+  fs.writeFileSync(path.join(okRepo, 'src', 'lib', 'hole-string.js'),
+    "export const help = (x) => `${\"import { y } from './never-imported.js'\"}`;\n", 'utf8');
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `a quoted import example inside a hole must not fail the build (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
+
+// ------------------- inline scripts and script preloads are blocked by the CSP
+for (const [label, markup, expected] of [
+  ['an inline script', '<script>alert(document.cookie)</script>', /inline <script> \(blocked by script-src 'self'/],
+  ['an inline module script', '<script type="module">import { x } from "./x.js";</script>', /inline <script>/],
+  ['a data: modulepreload', '<link rel="modulepreload" href="data:text/javascript,alert(1)">', /<link href> data:text\/javascript,alert\(1\) \(not a package file/],
+  ['a data: script preload', '<link rel="preload" as="script" href="data:text/javascript,alert(1)">', /<link href> data:text\/javascript,alert\(1\) \(not a package file/]
+]) {
+  expectFailure(label, (repo) => {
+    const file = path.join(repo, 'src', 'popup.html');
+    const html = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, html.replace('<body>', `<body>\n  ${markup}`), 'utf8');
+  }, expected);
+}
+// ...and a script tag with no body (an empty inline script) is not flagged.
+{
+  const okRepo = makeRepo();
+  const file = path.join(okRepo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<body>', '<body>\n  <script></script>'), 'utf8');
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `an empty inline script must build (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
+
+// ------------------- a failure before the target loop clears dist/ too
+// The locale/manifest checks run before the per-target loop, so they used to leave
+// the previous run's complete package behind.
+{
+  const staleRepo = makeRepo();
+  assert.equal(runBuild(staleRepo, { version: '3.3.3' }).ok, true, 'a first good build');
+  const file = path.join(staleRepo, 'src', '_locales', 'zh_CN', 'messages.json');
+  const messages = readJson(file);
+  assert.ok(messages.popupGlobalStat?.placeholders?.['3'], 'zh_CN still has the third placeholder to drop');
+  delete messages.popupGlobalStat.placeholders['3'];
+  messages.popupGlobalStat.message = messages.popupGlobalStat.message.replace(/\s*\$3/, '');
+  writeJson(file, messages);
+  const failed = runBuild(staleRepo, { version: '4.4.4' });
+  assert.equal(failed.ok, false, 'a locale placeholder mismatch fails the build');
+  assert.equal(fs.existsSync(path.join(staleRepo, 'dist')), false,
+    'and the previous version is not left behind');
+}
+
+// ------------------- a stray .txt is skipped like a stray .md
+{
+  const txtRepo = makeRepo();
+  fs.writeFileSync(path.join(txtRepo, 'src', 'notes.txt'), 'scratch\n', 'utf8');
+  const built = runBuild(txtRepo);
+  assert.equal(built.ok, true, 'a stray text file does not fail the build');
+  assert.match(built.output, /Skipping stray file: notes\.txt/, 'and is reported as skipped');
+  assert.equal(fs.existsSync(path.join(txtRepo, 'dist', 'Aria2-Download-Chromium', 'notes.txt')), false,
+    'and is not packaged');
 }
 
 console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, root-absolute HTML references both accepted and rejected, renamed/missing export bindings and missing default exports, corrupt and mis-sized PNG icons, manifest references escaping the package, MV3-rejected CSP sources, remote script references, non-MV3 manifests, cross-locale placeholder parity, protocol-relative remote references in src, srcset and CSS url(), a `>` inside a quoted attribute or a media query not hiding a remote subresource, `<object data>` and CSS `@import` string form, srcset candidate splitting that keeps a data: URI whole and separates on a bare comma, nested template literals with `${}` holes, a t() call inside an interpolation, regex literals containing quote characters, a regex after a statement-head paren, an apostrophe inside an import comment not disabling the binding check, and destructured export names, and that the remote-subresource, CSP and export checks do not reject navigation links, data: images, inline styles, commented-out imports, quoted import/t() examples, default/multi-declarator exports, or a comma/brace inside a literal — plus raw-text element bodies, meta-refresh targets, the single-path default_icon form, content_scripts/sandbox/DNR paths, image-set() and single-quoted or unquoted i18n attributes)');

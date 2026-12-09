@@ -9,9 +9,11 @@ import {
   clampMinSizeMB,
   isValidMinSize,
   isValidPollInterval,
+  parseExcludedDomains,
   hasCookiePermission,
   getErrorMessage
 } from './lib/ext.js';
+import { clearTaskHeaders } from './lib/headers.js';
 import { t, applyI18n } from './lib/i18n.js';
 import { Aria2RPC } from './lib/rpc.js';
 
@@ -35,6 +37,10 @@ function setMsg(text, isErr = false) {
  * attempt.
  */
 async function revokeCookiePermission() {
+  // Whatever cookie was captured for a retry (lib/headers.js) must not stay in
+  // memory once forwarding is off. Independent of the permission call below, so
+  // it runs even where `permissions.remove` does not exist.
+  clearTaskHeaders().catch(() => {});
   if (!ext.permissions?.remove) return;
   try {
     if (await hasCookiePermission()) {
@@ -223,6 +229,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       return setMsg(t('optSaveInvalidPollInterval'), true);
     }
 
+    // A line that cannot become a rule is ignored by the parser — an interior
+    // wildcard, an opaque scheme, a control character — and until now the page
+    // said "Settings saved" while the user believed that host was excluded. The
+    // ignored lines are collected so the save can name them.
+    const droppedRules = [];
+    parseExcludedDomains(next.excludedDomains, droppedRules);
+
     saving = true;
     syncSaveEnabled();
     try {
@@ -252,7 +265,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       for (const k of [...fields, ...checks]) {
         if (next[k] !== loaded[k]) patch[k] = next[k];
       }
-      if (Object.keys(patch).length) await saveConfig(patch);
+      const wrote = Object.keys(patch).length > 0;
+      if (wrote) await saveConfig(patch);
       // Advance the baseline to what this page now knows. Without it the second
       // Save in a session re-sent every field the first one had changed, so a
       // value another tab wrote in between was silently overwritten by this tab's
@@ -266,7 +280,19 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!next.forwardCookies && Object.hasOwn(patch, 'forwardCookies')) {
         await revokeCookiePermission();
       }
-      setMsg(cookiePermMissing ? t('optCookiePermDenied') : t('optSaved'), cookiePermMissing);
+      if (cookiePermMissing) {
+        setMsg(t('optCookiePermDenied'), true);
+      } else if (droppedRules.length) {
+        // Kept visible and styled as a problem: the settings *were* saved, but
+        // part of what the user wrote does nothing.
+        const shown = droppedRules.slice(0, 5).join(' · ');
+        const more = droppedRules.length > 5 ? ` (+${droppedRules.length - 5})` : '';
+        setMsg(t('optExcludedDomainsDropped', `${shown}${more}`), true);
+      } else if (!wrote) {
+        setMsg(t('optNoChanges'));
+      } else {
+        setMsg(t('optSaved'));
+      }
     } catch (err) {
       setMsg(getErrorMessage(err, t('errUnknown')), true);
     } finally {

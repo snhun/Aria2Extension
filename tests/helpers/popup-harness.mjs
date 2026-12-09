@@ -178,7 +178,20 @@ export async function loadPopup({
     requests.push({ url: String(url), body, init });
     const r = await handler(body, requests.length);
     if (r instanceof Error) throw r;
-    return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: body?.id ?? '1', result: r }) };
+    let result = r;
+    // Every dashboard fixture in the suite models the five-call batch (stat,
+    // active, waiting-tail, waiting-head, stopped). The client now asks for a
+    // single waiting window when the previous poll showed a short queue, so the
+    // answer is reshaped to match the request: the two waiting slots become one,
+    // exactly as aria2 would answer `tellWaiting(0, 40)`.
+    const batch = body?.method === 'system.multicall' ? body.params?.[0] : null;
+    if (Array.isArray(batch) && Array.isArray(result) && result.length === 5 && batch.length === 4
+      && batch[0]?.methodName === 'aria2.getGlobalStat') {
+      const tail = Array.isArray(result[2]?.[0]) ? result[2][0] : [];
+      const head = Array.isArray(result[3]?.[0]) ? result[3][0] : [];
+      result = [result[0], result[1], [[...head, ...tail]], result[4]];
+    }
+    return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: body?.id ?? '1', result }) };
   };
   globalThis.fetch = makeFetch(rpcHandler);
 

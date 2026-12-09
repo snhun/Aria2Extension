@@ -109,6 +109,10 @@ async function tick(ms = 5) {
   assert.equal(a1.size, '500 B / 1000 B (50.0%)', 'size shows done / total with a percentage');
   assert.equal(a1.speed, '↓ 1.0 KB/s', 'an active task shows its download speed');
   assert.equal(a1.scale, 'scaleX(0.5000)', 'the progress bar is driven by a scaleX transform');
+  const a1Bar = cardFor(env.dom.list, 'a1').children.find((c) => c.classList.contains('bar'));
+  assert.equal(a1Bar.getAttribute('role'), 'progressbar', 'the progress bar exposes its role');
+  assert.equal(a1Bar.getAttribute('aria-valuenow'), '50', 'and its value as a whole percent, so it is not a decorative div');
+  assert.equal(a1Bar.getAttribute('aria-label'), 'a1.bin', 'named after the task it belongs to');
 
   const w1 = readCard(cardFor(env.dom.list, 'w1'));
   assert.equal(w1.speed, '', 'a waiting task shows no speed even if aria2 reports one');
@@ -321,18 +325,26 @@ async function tick(ms = 5) {
   const env = await loadPopup({
     rpcHandler: (body) => {
       if (isDetailRequest(body)) {
-        return body.params[0].map(() => [{ files: many, bittorrent: { info: { name: 'big' } } }]);
+        // Only `files` is asked for any more: the poll row already carries the
+        // torrent name, and re-requesting the whole `bittorrent` struct doubled
+        // the payload for a value nothing read.
+        return body.params[0].map(() => [{ files: many }]);
       }
       if (body.method === 'system.multicall') {
-        return dashboard({ stopped: [task('big', { status: 'error', errorCode: '1', files: undefined })] });
+        return dashboard({
+          stopped: [task('big', {
+            status: 'error', errorCode: '1', files: undefined,
+            bittorrent: { info: { name: 'big' } }
+          })]
+        });
       }
       return 'OK';
     }
   });
   await tick(); await tick();
-  // The card is titled from `bittorrent.info.name`, so the detail still landed.
+  // The card is titled from `bittorrent.info.name`, which the poll carries.
   assert.equal(readCard(cardFor(env.dom.list, 'big')).name, 'big',
-    'the torrent name still comes from the detail');
+    'the torrent name comes from the poll row, so the detail does not have to ask for it');
   // A 500-entry torrent is multi-file, so Retry stays hidden AND the reason is
   // exposed — which needs the real count, not the compacted one-element array.
   const card = cardFor(env.dom.list, 'big');
@@ -2157,6 +2169,7 @@ async function tick(ms = 5) {
       if (body.method === 'aria2.tellStopped') {
         return [{ gid: 'done1', status: 'complete' }, { gid: 'gone', status: 'removed' }];
       }
+      // (the client turns the pages into {rows, truncated})
       if (body.method === 'system.multicall'
         && body.params[0].every((c) => c.methodName === 'aria2.removeDownloadResult')) {
         return [[0], { code: 1, message: 'GID not found' }];
@@ -2174,6 +2187,267 @@ async function tick(ms = 5) {
   assert.match(env.dom.toast.textContent, /Cleared 1; 1 could not be cleared/,
     'the toast counts what was really cleared, not what was asked for');
   assert.equal(env.dom.toast.className, 'err', 'a partial purge is reported as a problem');
+  env.close();
+}
+
+// ------------------- a retry replays the headers the download was intercepted with
+// aria2 keeps the `Referer`/`Cookie` an intercepted download was queued with only
+// inside the task, and `getOption` does not answer for a stopped gid — so a retry
+// used to re-queue the URI without them and a login-gated download failed again
+// every time. The headers are remembered per gid (memory-only session storage,
+// see lib/headers.js) and carried over to the gid the retry creates.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        return detailResponse(body, { 'err-1': [{ path: '/d/one.bin', uris: [{ uri: 'http://h/one.bin' }] }] });
+      }
+      if (body.method === 'aria2.addUri') return 'newgid0000000001';
+      if (body.method === 'system.multicall') {
+        return dashboard({ stopped: [task('err-1', { status: 'error', errorCode: '1' })] });
+      }
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  await env.chrome.api.storage.session.set({
+    aria2TaskHeaders: {
+      'err-1': { h: ['Referer: https://page.example/', 'Cookie: sid=SECRET'], at: Date.now() }
+    }
+  });
+  env.requests.length = 0;
+  const retryBtn = cardFor(env.dom.list, 'err-1').children
+    .find((c) => c.classList.contains('actions')).children.find((b) => b.dataset.act === 'retry');
+  retryBtn.dispatchEvent({ type: 'click', target: retryBtn });
+  await tick(20);
+  const add = env.requests.find((r) => r.body.method === 'aria2.addUri');
+  assert.ok(add, 'the retry re-queues the failed download');
+  assert.deepEqual(add.body.params[1].header, ['Referer: https://page.example/', 'Cookie: sid=SECRET'],
+    'and replays the headers it was intercepted with');
+  const stored = env.chrome.session.aria2TaskHeaders;
+  assert.deepEqual(stored.newgid0000000001?.h, ['Referer: https://page.example/', 'Cookie: sid=SECRET'],
+    'the new gid inherits them, so a second failure can be retried too');
+  env.close();
+}
+// ...and a download that was never intercepted retries exactly as before.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        return detailResponse(body, { 'err-2': [{ path: '/d/two.bin', uris: [{ uri: 'http://h/two.bin' }] }] });
+      }
+      if (body.method === 'aria2.addUri') return 'newgid0000000002';
+      if (body.method === 'system.multicall') {
+        return dashboard({ stopped: [task('err-2', { status: 'error', errorCode: '1' })] });
+      }
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  env.requests.length = 0;
+  const retryBtn = cardFor(env.dom.list, 'err-2').children
+    .find((c) => c.classList.contains('actions')).children.find((b) => b.dataset.act === 'retry');
+  retryBtn.dispatchEvent({ type: 'click', target: retryBtn });
+  await tick(20);
+  const add = env.requests.find((r) => r.body.method === 'aria2.addUri');
+  assert.equal(add.body.params[1].header, undefined,
+    'a task with no remembered headers is re-queued without a header option');
+  env.close();
+}
+
+// ------------------- a multi-line paste is flattened before it reaches the input
+// A single-line <input> cannot hold a newline and browsers disagree on what a
+// paste of multi-line text becomes: Chrome replaces newlines with spaces, others
+// strip them — which joins two links into `https://a/1.binhttps://b/2.bin`, still
+// a valid URL, so the batch queued one bogus download and lost both real ones.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall'
+        && body.params[0].every((c) => c.methodName === 'aria2.addUri')) {
+        return body.params[0].map((_, i) => [`gid${i}`]);
+      }
+      if (body.method === 'system.multicall') return dashboard({});
+      return 'ok';
+    }
+  });
+  await tick();
+  env.requests.length = 0;
+  let prevented = 0;
+  env.dom.uriInput.dispatchEvent({
+    type: 'paste',
+    clipboardData: { getData: () => 'https://a.example/1.bin\nhttps://a.example/2.bin' },
+    preventDefault() { prevented++; }
+  });
+  assert.equal(prevented, 1, 'a multi-line paste is handled instead of being normalised by the browser');
+  assert.equal(env.dom.uriInput.value, 'https://a.example/1.bin https://a.example/2.bin',
+    'the newlines become spaces, whatever the browser would have done with them');
+  env.dom.addBtn.click();
+  await tick(20);
+  const batch = env.requests.find((r) => r.body.method === 'system.multicall'
+    && r.body.params[0].every((c) => c.methodName === 'aria2.addUri'));
+  assert.deepEqual(batch.body.params[0].map((c) => c.params[0][0]),
+    ['https://a.example/1.bin', 'https://a.example/2.bin'],
+    'so both links are queued as two downloads');
+  // A paste without newlines is left to the browser (no preventDefault).
+  let preventedPlain = 0;
+  env.dom.uriInput.dispatchEvent({
+    type: 'paste',
+    clipboardData: { getData: () => 'https://a.example/3.bin' },
+    preventDefault() { preventedPlain++; }
+  });
+  assert.equal(preventedPlain, 0, 'a single-line paste is left to the browser');
+  env.close();
+}
+
+// ------------------- a detail request that keeps failing is backed off
+// Nobody is charged for a whole-request failure (it says nothing about any gid),
+// so the request used to be re-issued on every poll for ever — with four torrents
+// in the batch that was ~9 MB per poll and the cards never got a Retry button.
+{
+  const bare = (gid, over) => { const row = task(gid, over); delete row.files; return row; };
+  let detailCalls = 0;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        detailCalls++;
+        throw new Error('transport down');
+      }
+      if (body.method === 'system.multicall') return dashboard({ active: [bare('t1')] });
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  assert.equal(detailCalls >= 1, true, 'the first poll asks for the detail');
+  const before = detailCalls;
+  for (let i = 0; i < 6; i++) await env.refresh();
+  assert.ok(detailCalls - before <= 3,
+    `six polls must not re-issue a failing detail request six times (saw ${detailCalls - before})`);
+  assert.ok(detailCalls - before >= 1, 'but it is still retried, just less often');
+  env.close();
+}
+
+// ------------------- a stale detail with a spent budget must not supply Retry's `out`
+// aria2 keys resumption off `<path>.aria2`, so a basename from before a rename
+// starts a second file from zero and orphans the partial one. The URI list is
+// unaffected by a rename, so Retry stays available and aria2 names the file again.
+{
+  const bare = (gid, over) => { const row = task(gid, over); delete row.files; return row; };
+  let status = 'active';
+  let answerFiles = [{ path: '/d/name-A.bin', uris: [{ uri: 'http://h/a.bin' }] }];
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return body.params[0].map(() => [{ files: answerFiles }]);
+      if (body.method === 'system.multicall') return dashboard({ active: [bare('t1', { status })] });
+      if (body.method === 'aria2.addUri') return 'newgid0000000009';
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  assert.equal(readCard(cardFor(env.dom.list, 't1')).name, 'name-A.bin', 'the first detail names the card');
+  status = 'error';
+  answerFiles = []; // aria2 now answers with nothing usable, three times
+  for (let i = 0; i < 5; i++) await env.refresh();
+  assert.equal(readCard(cardFor(env.dom.list, 't1')).name, 'name-A.bin',
+    'the last known name is still shown rather than a raw gid');
+  env.requests.length = 0;
+  const retryBtn = cardFor(env.dom.list, 't1').children
+    .find((c) => c.classList.contains('actions')).children.find((b) => b.dataset.act === 'retry');
+  assert.equal(retryBtn.style.display, '', 'Retry is still offered: the URI list is still valid');
+  retryBtn.dispatchEvent({ type: 'click', target: retryBtn });
+  await tick(20);
+  const add = env.requests.find((r) => r.body.method === 'aria2.addUri');
+  assert.ok(add, 'the retry re-queues the download');
+  assert.equal(add.body.params[1].out, undefined,
+    'without `out`: a basename from before a rename would start a second file from zero');
+  env.close();
+}
+
+// ------------------- a key-projected dashboard renders the same cards
+// The client now asks each list only for the fields a task of that status can
+// show. Emulating aria2's projection in the fixture pins that nothing the card
+// reads is missing.
+{
+  const project = (rows, keys) => rows.map((row) => Object.fromEntries(keys.map((k) => [k, row[k]])));
+  const fixtures = {
+    active: [task('a1', { downloadSpeed: '2048', uploadSpeed: '0', seeder: 'false' })],
+    waiting: [task('w1', { status: 'waiting' }), task('p1', { status: 'paused' })],
+    stopped: [
+      task('c1', { status: 'complete', completedLength: '1000' }),
+      task('e1', { status: 'error', errorCode: '9', errorMessage: '' })
+    ]
+  };
+  const env = await loadPopup({
+    // A real catalogue entry, so the assertion proves `errorCode` survived the
+    // projection rather than only that a key was printed.
+    messages: {
+      aria2Err9: { message: 'Not enough disk space' },
+      errCode: { message: 'Error code $1', placeholders: { 1: { content: '$1' } } }
+    },
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        return body.params[0].map((call) => {
+          const gid = call.params[call.params.length - 2];
+          const row = [...fixtures.active, ...fixtures.waiting, ...fixtures.stopped].find((t) => t.gid === gid);
+          return [{ files: row.files }];
+        });
+      }
+      if (body.method !== 'system.multicall') return 'OK';
+      const calls = body.params[0];
+      const keysOf = (i) => calls[i].params[calls[i].params.length - 1];
+      const stat = { downloadSpeed: '2048', uploadSpeed: '0', numActive: '1', numWaiting: '2', numStopped: '2' };
+      const slots = [
+        [stat],
+        [project(fixtures.active, keysOf(1))],
+        [project(fixtures.waiting, keysOf(2))],
+        [[]],
+        [project(fixtures.stopped, keysOf(4))]
+      ];
+      // The waiting list may be asked as one window; the harness collapses slots
+      // for the four-call form, so answer with the same projection either way.
+      return slots;
+    }
+  });
+  await tick(); await tick();
+  const read = (gid) => readCard(cardFor(env.dom.list, gid));
+  assert.equal(read('a1').badge, 'statusActive', 'an active card still shows its status');
+  assert.equal(read('a1').speed, '↓ 2.0 KB/s', 'and its download speed');
+  assert.equal(read('a1').size, '500 B / 1000 B (50.0%)', 'and its progress');
+  assert.equal(read('w1').badge, 'statusWaiting', 'a queued card still shows its status');
+  assert.equal(read('p1').badge, 'statusPaused', 'and a paused one');
+  assert.equal(read('c1').badge, 'statusComplete', 'a finished card still shows its status');
+  assert.equal(read('c1').size, '1000 B / 1000 B (100.0%)', 'and its final size');
+  assert.equal(read('e1').badge, 'statusError', 'a failed card still shows its status');
+  assert.equal(read('e1').size, 'Not enough disk space (Error code 9)',
+    'and its translated failure reason, which needs errorCode from the stopped projection');
+  env.close();
+}
+
+// ------------------- a listing that hit its page ceiling says so
+{
+  const env = await loadPopup({
+    messages: {
+      toastPurgedTruncated: { message: 'Cleared $1; more remain.', placeholders: { 1: { content: '$1' } } }
+    },
+    rpcHandler: (body) => {
+      if (body.method === 'aria2.tellStopped') {
+        // 20 full pages: the ceiling, so records may still be behind it.
+        return Array.from({ length: 1000 }, (_, i) => ({ gid: `g${i}`, status: 'complete' }));
+      }
+      if (body.method === 'system.multicall'
+        && body.params[0].every((c) => c.methodName === 'aria2.removeDownloadResult')) {
+        return body.params[0].map(() => [0]);
+      }
+      if (body.method === 'system.multicall') return dashboard({});
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  env.dom.purgeBtn.click();
+  await tick(60);
+  assert.match(env.dom.toast.textContent, /Cleared 20000; more remain/,
+    'a truncated listing is reported instead of claiming a complete clear');
+  assert.equal(env.dom.toast.className, 'err', 'and styled as something to act on');
   env.close();
 }
 

@@ -365,8 +365,16 @@
       }
     }
   },
+  "toastPurgedTruncated": {
+    "message": "已清理 $1 条记录，Aria2 中还有更多，请再点一次继续。",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
   "toastNothingToPurge": {
-    "message": "没有可清理的记录"
+    "message": "没有可清理的记录（出错记录会保留以便重试）。"
   },
   "popupRetryHint": {
     "message": "点击重试"
@@ -431,7 +439,7 @@
     }
   },
   "errNotTorrent": {
-    "message": "此处仅支持拖入 .torrent 文件"
+    "message": "仅支持 .torrent 文件。"
   },
   "errTorrentTooBig": {
     "message": "种子文件过大（上限 1.5 MB；Aria2 默认的 RPC 请求上限为 2 MiB）"
@@ -585,6 +593,17 @@
   },
   "optSaveInvalidMinSize": {
     "message": "保存失败：最小拦截体积必须为 0 或更大（0 表示拦截全部）。"
+  },
+  "optExcludedDomainsDropped": {
+    "message": "配置已保存，但以下行不是有效域名，已忽略：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optNoChanges": {
+    "message": "没有需要保存的改动。"
   },
   "optSaveInvalidPollInterval": {
     "message": "保存失败：刷新间隔必须是大于 0 的毫秒数（500–60000）。"

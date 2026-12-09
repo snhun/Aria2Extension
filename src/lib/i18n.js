@@ -6,9 +6,9 @@ export function t(key, substitutions) {
     // anything else, so the most natural call for a code or a count
     // (`t('errCode', 9)`) would fall through to the raw key instead of the
     // message. Coerce instead of losing the translation.
-    const subs = Array.isArray(substitutions)
-      ? substitutions.map((s) => (typeof s === 'string' ? s : String(s)))
-      : (typeof substitutions === 'string' ? substitutions : undefined);
+    const subs = substitutions === undefined || substitutions === null
+      ? undefined
+      : (Array.isArray(substitutions) ? substitutions.map(String) : String(substitutions));
     return ext.i18n?.getMessage(key, subs) || key;
   } catch {
     return key;
