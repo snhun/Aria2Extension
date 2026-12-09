@@ -43,7 +43,7 @@ const firefox = ${JSON.stringify(firefox)};
 let storageReads = 0;
 const calls = [];
 const requests = [];
-const listeners = { determining: [], created: [], message: [], menu: [] };
+const listeners = { determining: [], created: [], message: [], menu: [], installed: [] };
 // Memory-only area backing the intercepted-header store (src/lib/headers.js).
 const sessionStore = {};
 
@@ -88,7 +88,7 @@ Object.assign(globalThis.chrome, {
   runtime: {
     id: 'test-extension-id', lastError: undefined,
     getURL: (p) => 'chrome-extension://test/' + p,
-    onMessage: { addListener: (f) => listeners.message.push(f) }, onInstalled: { addListener() {} }, onStartup: { addListener() {} }
+    onMessage: { addListener: (f) => listeners.message.push(f) }, onInstalled: { addListener: (f) => listeners.installed.push(f) }, onStartup: { addListener() {} }
   },
   notifications: { create: (n) => { calls.push(['notify', n.title, n.message]); return 'n1'; } },
   // Cookie forwarding is opt-in; permissions.contains reports the grant and
@@ -499,6 +499,40 @@ const scenarios = {
     await menuListener({ menuItemId: 'send-to-aria2', srcUrl: 'data:image/png;base64,AAAA' }, { url: 'https://page.example/' });
     await settle(40);
     return { requests, calls };
+  },
+  menuSlowRemove: async () => {
+    // removeAll() answers *after* the setup deadline. It deletes whatever exists
+    // at that moment — including the menu created at the deadline — so the menu
+    // has to be created again once the removal has really finished.
+    let created = 0;
+    let removed = 0;
+    globalThis.chrome.contextMenus.removeAll = () => new Promise((resolve) => {
+      setTimeout(() => { removed++; resolve(); }, 2600);
+    });
+    globalThis.chrome.contextMenus.create = () => { created++; return undefined; };
+    listeners.installed[0]();
+    await settle(3600);
+    return { created, removed };
+  },
+  cleanupRefused: async () => {
+    // The aria2 copy is already gone (it finished, or its record was cleared):
+    // forceRemove answers with a refusal, which is the state the cleanup wants,
+    // so it must not be announced as a leftover duplicate.
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      if (b.method === 'aria2.forceRemove') {
+        return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, error: { code: 1, message: 'No such download for GID#x' } }) };
+      }
+      const result = b.method === 'aria2.addUri' ? 'gid-added' : 'OK';
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result }) };
+    };
+    const suggests = await fire(41);
+    return {
+      suggests,
+      notifications: calls.filter(([n]) => n === 'notify').map(([, , message]) => message),
+      requests
+    };
   },
   headersRemembered: async () => {
     // An intercepted download is queued with a Referer (and, when the user opted
@@ -1040,6 +1074,27 @@ const methods = (requests) => requests.map((r) => r.body.method);
     'an unsupported srcUrl (data:) is refused instead of being queued');
   assert.equal(r.calls.some(([name, , message]) => name === 'notify' && message === 'errUnsupportedUrl'), true,
     'and says why');
+}
+
+// ------------------------- a late removeAll() must not take the new menu with it
+{
+  const r = runScenario('menuSlowRemove');
+  assert.equal(r.removed, 1, 'the removal did answer, after the setup deadline');
+  assert.equal(r.created, 2,
+    'so the menu is created again once the removal has really finished (it was created once at the deadline)');
+}
+
+// ------------------------- an already-removed aria2 copy is not a leftover duplicate
+{
+  const r = runScenario('cleanupRefused', {
+    storage: { interceptEnabled: true, minSizeMB: 10 },
+    cancelThrows: true
+  });
+  assert.equal(r.suggests, 1, 'the browser keeps its copy when the cancel fails');
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.forceRemove'), true,
+    'the cleanup is attempted');
+  assert.equal(r.notifications.includes('notifyDuplicateLeft'), false,
+    "a refusal means aria2 has no such download any more, so nothing is announced as a duplicate");
 }
 
 console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, an unanswerable reconciliation and a stale same-URI task neither invent nor delete a gid, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working, \"Task added\" is announced only once ownership is settled so a fallback never claims success, an unreadable status is reported as unconfirmed rather than as a definite \"not resumed\", a non-string proxy in an applyTaskProxy message is refused instead of clearing the task\u2019s proxy, a watchdog release that races a winning cancel keeps the aria2 copy (the only one left) and announces it instead of deleting both, the proxy handler answering on its own config budget, a dropped changeOption reply still repairing a parked task, zero observations being reported as unconfirmed rather than as "not resumed", and a failed cleanup or an unreadable config being announced instead of silently leaving a duplicate)');

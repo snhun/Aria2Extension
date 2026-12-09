@@ -983,16 +983,28 @@ async function tick(ms = 5) {
     && r.body.params[0].every((c) => c.methodName === 'aria2.addUri'));
   assert.equal(batch.body.params[0].length, 2, 'the unsupported local path is not sent to aria2');
   // Both leftovers stay editable in the box, in the order the user pasted them,
-  // joined by a SPACE: a single-line <input> strips newlines from its value
-  // (HTML value sanitization), so joining with '\n' merged the two into one
-  // string in the real page — and two http links merged that way are still a
-  // "valid" URL, so pressing Enter queued one bogus download and lost both.
-  assert.equal(env.dom.uriInput.value, 'https://a.example/2.bin file:///etc/passwd',
-    'a rejected and an unsupported link are both kept in the input, in paste order, and survive a re-read');
-  assert.equal(env.dom.uriInput.value.includes('\n'), false, 'no newline is written into a single-line input');
+  // one per line. The box is a textarea, so the newlines survive and the next
+  // submit splits them back into the same two candidates — a single-line input
+  // could not: it stripped the newlines, and the two merged into one string that
+  // `new URL` still accepted, so pressing Enter queued one bogus download and
+  // lost both real links.
+  assert.equal(env.dom.uriInput.value, 'https://a.example/2.bin\nfile:///etc/passwd',
+    'a rejected and an unsupported link are both kept in the input, in paste order, one per line');
   assert.equal(env.dom.toast.className, 'err', 'a partial add is reported as a problem, not a plain success');
   assert.match(env.dom.toast.textContent, /Duplicate download/,
     'the toast carries aria2\'s own reason for the refused link');
+  // Re-submitting the leftovers must not merge them into one download.
+  env.requests.length = 0;
+  env.dom.addBtn.click();
+  await tick(20);
+  // One supported candidate left, so this is a plain addUri (the batch path
+  // short-circuits for a single link).
+  const resubmitted = env.requests.find((r) => r.body.method === 'aria2.addUri');
+  assert.ok(resubmitted, 'the second submit re-queues the leftover link');
+  assert.deepEqual(resubmitted.body.params[0], ['https://a.example/2.bin'],
+    'and only that link, never a merged "url file:///..." string');
+  assert.ok(env.dom.uriInput.value.includes('file:///etc/passwd'),
+    'and the unsupported line is still there, on its own line');
   env.close();
 }
 
@@ -2260,11 +2272,79 @@ async function tick(ms = 5) {
   env.close();
 }
 
-// ------------------- a multi-line paste is flattened before it reaches the input
-// A single-line <input> cannot hold a newline and browsers disagree on what a
-// paste of multi-line text becomes: Chrome replaces newlines with spaces, others
-// strip them — which joins two links into `https://a/1.binhttps://b/2.bin`, still
-// a valid URL, so the batch queued one bogus download and lost both real ones.
+// ------------------- the link box keeps pasted line breaks
+// The box is a one-row <textarea>. A single-line <input> rewrote a pasted
+// multi-line list — Chrome turned the newlines into spaces, other engines
+// stripped them — which glued a note onto the previous link, merged two links
+// into one bogus URL, and made the `#` comment rule unreachable.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall'
+        && body.params[0].every((c) => c.methodName === 'aria2.addUri')) {
+        return body.params[0].map((_, i) => [`gid${i}`]);
+      }
+      if (body.method === 'system.multicall') return dashboard({});
+      return 'ok';
+    }
+  });
+  await tick();
+  assert.equal(env.dom.uriInput.tagName, 'TEXTAREA',
+    'the link box is a textarea, so pasted line breaks survive');
+  env.requests.length = 0;
+  env.dom.uriInput.value = 'https://a.example/1.bin\n# https://off.example/x.zip\nhttps://a.example/2.bin\nsave it to /tmp please';
+  env.dom.addBtn.click();
+  await tick(20);
+  const batch = env.requests.find((r) => r.body.method === 'system.multicall'
+    && r.body.params[0].every((c) => c.methodName === 'aria2.addUri'));
+  assert.deepEqual(batch.body.params[0].map((c) => c.params[0][0]),
+    ['https://a.example/1.bin', 'https://a.example/2.bin'],
+    'both links are queued; the commented-out link and the note line are not');
+  assert.equal(env.dom.uriInput.value, 'save it to /tmp please',
+    'the note stays in the box on its own line (a comment line is not a link, so it is simply dropped)');
+  // Shift+Enter must not submit.
+  let submitted = 0;
+  const realClick = env.dom.addBtn.click;
+  env.dom.addBtn.click = () => { submitted++; realClick(); };
+  env.dom.uriInput.dispatchEvent({ type: 'keydown', key: 'Enter', shiftKey: true, target: env.dom.uriInput, preventDefault() {} });
+  await tick(10);
+  assert.equal(submitted, 0, 'Shift+Enter inserts a line break instead of submitting');
+  env.close();
+}
+
+// ------------------- a multi-file drop adds every .torrent
+// Only `files[0]` used to be added and the rest were discarded without a word —
+// and in a mixed selection the "only .torrent files" message hid the fact that a
+// real .torrent beside the .zip had been thrown away.
+{
+  const env = await loadPopup({
+    messages: {
+      toastTorrentAddedMany: { message: 'Queued $1 torrent(s).', placeholders: { 1: { content: '$1' } } },
+      toastTorrentAddedManyPartial: {
+        message: 'Queued $1 torrent(s); $2 could not be added — $3',
+        placeholders: { 1: { content: '$1' }, 2: { content: '$2' }, 3: { content: '$3' } }
+      },
+      errNotTorrent: { message: 'Only .torrent files can be dropped here.' }
+    },
+    rpcHandler: (body) => (body.method === 'aria2.addTorrent' ? 'tgid' : dashboard({}))
+  });
+  await tick();
+  env.requests.length = 0;
+  const mk = (name, type = 'application/x-bittorrent') => ({
+    name, type, size: 1024, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer
+  });
+  const files = [mk('a.torrent'), mk('b.torrent'), mk('notes.zip', 'application/zip')];
+  env.document.dispatchEvent({ type: 'drop', dataTransfer: { types: ['Files'], files }, preventDefault() {} });
+  await tick(30);
+  assert.equal(env.requests.filter((r) => r.body.method === 'aria2.addTorrent').length, 2,
+    'every .torrent of a multi-file drop is queued, not only the first');
+  assert.equal(env.dom.toast.className, 'err', 'the file that could not be added is reported');
+  assert.match(env.dom.toast.textContent, /Queued 2 torrent\(s\); 1 could not be added/,
+    'one sentence reports the whole selection, with the reason for the odd one out');
+  env.close();
+}
+
+// ------------------- a drop carrying several links queues them all
 {
   const env = await loadPopup({
     rpcHandler: (body) => {
@@ -2278,30 +2358,312 @@ async function tick(ms = 5) {
   });
   await tick();
   env.requests.length = 0;
-  let prevented = 0;
-  env.dom.uriInput.dispatchEvent({
-    type: 'paste',
-    clipboardData: { getData: () => 'https://a.example/1.bin\nhttps://a.example/2.bin' },
-    preventDefault() { prevented++; }
-  });
-  assert.equal(prevented, 1, 'a multi-line paste is handled instead of being normalised by the browser');
-  assert.equal(env.dom.uriInput.value, 'https://a.example/1.bin https://a.example/2.bin',
-    'the newlines become spaces, whatever the browser would have done with them');
-  env.dom.addBtn.click();
+  const dataTransfer = {
+    types: ['text/uri-list'],
+    getData: (type) => (type === 'text/uri-list'
+      ? '# mirrors\nhttps://a/1.bin\nhttps://a/2.bin\nhttps://a/3.bin'
+      : '')
+  };
+  env.document.dispatchEvent({ type: 'drop', dataTransfer, preventDefault() {} });
   await tick(20);
   const batch = env.requests.find((r) => r.body.method === 'system.multicall'
     && r.body.params[0].every((c) => c.methodName === 'aria2.addUri'));
-  assert.deepEqual(batch.body.params[0].map((c) => c.params[0][0]),
-    ['https://a.example/1.bin', 'https://a.example/2.bin'],
-    'so both links are queued as two downloads');
-  // A paste without newlines is left to the browser (no preventDefault).
-  let preventedPlain = 0;
-  env.dom.uriInput.dispatchEvent({
-    type: 'paste',
-    clipboardData: { getData: () => 'https://a.example/3.bin' },
-    preventDefault() { preventedPlain++; }
+  assert.ok(batch, 'a drop carrying several links queues them');
+  assert.equal(batch.body.params[0].length, 3, 'all three links are queued and the comment line is not');
+  env.close();
+}
+
+// ------------------- the .torrent picker is reachable without a mouse
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => (body.method === 'aria2.addTorrent' ? 'tgid' : dashboard({}))
   });
-  assert.equal(preventedPlain, 0, 'a single-line paste is left to the browser');
+  await tick();
+  env.requests.length = 0;
+  let opened = 0;
+  env.dom.torrentFileInput.click = () => { opened++; };
+  env.dom.pickTorrentBtn.click();
+  assert.equal(opened, 1, 'the picker button opens the file chooser');
+  const file = {
+    name: 'a.torrent', type: 'application/x-bittorrent', size: 2048,
+    arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer
+  };
+  env.dom.torrentFileInput.files = [file];
+  env.dom.torrentFileInput.dispatchEvent({ type: 'change', target: env.dom.torrentFileInput });
+  await tick(20);
+  assert.ok(env.requests.find((r) => r.body.method === 'aria2.addTorrent'),
+    'a file chosen in the picker is queued, which is the keyboard path to a .torrent');
+  assert.equal(env.dom.torrentFileInput.value, '', 'the selection is cleared so the same file can be picked again');
+  env.close();
+}
+
+// ------------------- a torrent aria2 would drop the connection for is refused
+// `--rpc-max-request-size` defaults to 2 MiB and aria2 *drops the connection* on a
+// larger request, so a torrent whose base64 payload would exceed it could never
+// be added — and the failure surfaced as "cannot connect to Aria2".
+{
+  const env = await loadPopup({
+    messages: { errTorrentTooBig: { message: 'too big' } },
+    rpcHandler: () => dashboard({})
+  });
+  await tick();
+  env.requests.length = 0;
+  const file = {
+    name: 'huge.torrent', type: 'application/x-bittorrent', size: 2 * 1024 * 1024,
+    arrayBuffer: async () => new Uint8Array(8).buffer
+  };
+  env.document.dispatchEvent({ type: 'drop', dataTransfer: { types: ['Files'], files: [file] }, preventDefault() {} });
+  await tick(20);
+  assert.equal(env.requests.length, 0, 'a torrent that cannot fit aria2\'s default request limit is not sent');
+  assert.equal(env.dom.toast.textContent, 'too big', 'and the reason is the size, not a connection failure');
+  env.close();
+}
+
+// ------------------- an unchanged proxy is not sent to the worker
+// `changeOption` on an active download makes aria2 pause the group, swap the
+// option and restart it — so re-sending the value the task already has drops every
+// live connection for nothing. aria2's own normalisation is applied, so a
+// differently spelled but identical proxy counts as unchanged.
+{
+  const env = await loadPopup({
+    messages: { toastProxyUnchanged: { message: 'Proxy unchanged' } },
+    rpcHandler: (body) => {
+      if (body.method === 'aria2.getOption') return { 'all-proxy': 'http://proxy:8080' };
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') return dashboard({ active: [task('p1')] });
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+  let sent = 0;
+  env.setSendMessage(async () => { sent++; return { ok: true, proxy: 'http://proxy:8080', resumed: true }; });
+  const nameEl = cardFor(env.dom.list, 'p1').children
+    .find((c) => c.classList.contains('task-head')).children.find((c) => c.classList.contains('name'));
+  nameEl.click();
+  await tick(10);
+  assert.equal(env.dom.proxyInput.value, 'http://proxy:8080', 'the dialog shows the proxy the task already has');
+  env.dom.proxyInput.value = 'proxy:8080';
+  env.dom.proxySaveBtn.click();
+  await tick(20);
+  assert.equal(sent, 0, 'an unchanged proxy is never sent, so aria2 does not restart the download');
+  assert.match(env.dom.toast.textContent, /unchanged/, 'and the user is told nothing was changed');
+  assert.equal(env.dom.toast.className, '', 'not as an error');
+  // Control: a real change does go to the worker, so the skip above is a decision
+  // and not a dialog that never armed its Save button.
+  nameEl.click();
+  await tick(10);
+  env.dom.proxyInput.value = 'http://other:3128';
+  env.dom.proxySaveBtn.click();
+  await tick(20);
+  assert.equal(sent, 1, 'a changed proxy is sent to the worker');
+  env.close();
+}
+
+// ------------------- clicking a busy task name explains itself
+{
+  let hang = false;
+  const env = await loadPopup({
+    messages: { toastTaskBusy: { message: 'Another action is still running' } },
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') return dashboard({ active: [task('p1')] });
+      if (hang && body.method === 'aria2.forceRemove') return new Promise(() => {});
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+  hang = true;
+  const card = cardFor(env.dom.list, 'p1');
+  const del = card.children.find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'delete');
+  del.dispatchEvent({ type: 'click', target: del });
+  await tick(10);
+  const nameEl = card.children.find((c) => c.classList.contains('task-head')).children
+    .find((c) => c.classList.contains('name'));
+  nameEl.dispatchEvent({ type: 'click', target: nameEl });
+  await tick(10);
+  assert.match(env.dom.toast.textContent, /still running/, 'a click on a busy task says why nothing happened');
+  assert.equal(env.dom.proxyDlg.open, false, 'and does not open the dialog');
+  env.close();
+}
+
+// ------------------- a status transition keeps the name and the retry data
+// The poll renders before the detail request it triggers, so deleting the cached
+// answer on a transition made every pause and every failure flash a raw gid — and a
+// task that had just failed showed a false "no recoverable source" explanation with
+// no Retry button, for a whole poll interval.
+{
+  const bare = (gid, over) => {
+    const row = task(gid, over);
+    delete row.files;
+    return row;
+  };
+  let status = 'active';
+  let detailCalls = 0;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        detailCalls++;
+        return detailResponse(body, { t1: [{ path: '/d/report.pdf', uris: [{ uri: 'http://h/report.pdf' }] }] });
+      }
+      if (body.method === 'system.multicall') return dashboard({ active: [bare('t1', { status })] });
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  assert.equal(readCard(cardFor(env.dom.list, 't1')).name, 'report.pdf', 'the name comes from the cached file detail');
+  assert.equal(detailCalls >= 1, true, 'the detail really was fetched for a poll row that carries no files');
+  const before = detailCalls;
+  status = 'paused';
+  await env.refresh();
+  assert.equal(detailCalls > before, true, 'the transition re-reads the detail in the same poll');
+  assert.equal(readCard(cardFor(env.dom.list, 't1')).name, 'report.pdf',
+    'pausing a task does not flash its raw gid while the new detail is in flight');
+  status = 'error';
+  await env.refresh();
+  const failed = readCard(cardFor(env.dom.list, 't1'));
+  assert.equal(failed.name, 'report.pdf', 'a task that just failed keeps its name');
+  assert.notEqual(failed.buttons.find((b) => b.act === 'retry').display, 'none',
+    'and keeps its Retry button');
+  assert.equal(cardFor(env.dom.list, 't1').getAttribute('aria-description'), null,
+    'without the false "no recoverable source" explanation');
+  env.close();
+}
+
+// ------------------- a status that is not a string still renders
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') return dashboard({ active: [task('weird', { status: 42 })] });
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  const card = readCard(cardFor(env.dom.list, 'weird'));
+  assert.equal(card.badge, 'statusUnknown', 'a status that is not a string renders a translated badge');
+  assert.equal(card.buttons.find((b) => b.act === 'toggle').display, 'none',
+    'and no visible, unlabelled toggle button that would do nothing when clicked');
+  env.close();
+}
+
+// ------------------- an endpoint swap drops the previous daemon's cards
+{
+  let swapped = false;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (swapped) throw new TypeError('Failed to fetch');
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') return dashboard({ active: [task('a1')] });
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  assert.equal(cardGids(env.dom.list).length, 1, 'a card from the first endpoint is on screen');
+  swapped = true;
+  await env.chrome.api.storage.local.set({ rpcUrl: 'http://other:6800/jsonrpc' });
+  await tick(20);
+  assert.equal(cardGids(env.dom.list).length, 0,
+    'the previous daemon\'s cards are dropped, so their buttons cannot act on the new endpoint');
+  env.close();
+}
+
+// ------------------- purge reports what was really cleared
+{
+  const env = await loadPopup({
+    messages: {
+      toastPurgedPartial: {
+        message: 'Cleared $1; $2 could not be cleared.',
+        placeholders: { 1: { content: '$1' }, 2: { content: '$2' } }
+      }
+    },
+    rpcHandler: (body) => {
+      if (body.method === 'aria2.tellStopped') {
+        return [{ gid: 'done1', status: 'complete' }, { gid: 'gone', status: 'removed' }];
+      }
+      // (the client turns the pages into {rows, truncated})
+      if (body.method === 'system.multicall'
+        && body.params[0].every((c) => c.methodName === 'aria2.removeDownloadResult')) {
+        return [[0], { code: 1, message: 'GID not found' }];
+      }
+      if (body.method === 'system.multicall') return dashboard({});
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  env.requests.length = 0;
+  env.dom.purgeBtn.click();
+  await tick(20);
+  assert.equal(env.requests.filter((r) => r.body.method === 'aria2.tellStopped').length, 1,
+    'purge lists the stopped records itself instead of trusting the page');
+  assert.match(env.dom.toast.textContent, /Cleared 1; 1 could not be cleared/,
+    'the toast counts what was really cleared, not what was asked for');
+  assert.equal(env.dom.toast.className, 'err', 'a partial purge is reported as a problem');
+  env.close();
+}
+
+// ------------------- a retry replays the headers the download was intercepted with
+// aria2 keeps the `Referer`/`Cookie` an intercepted download was queued with only
+// inside the task, and `getOption` does not answer for a stopped gid — so a retry
+// used to re-queue the URI without them and a login-gated download failed again
+// every time. The headers are remembered per gid (memory-only session storage,
+// see lib/headers.js) and carried over to the gid the retry creates.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        return detailResponse(body, { 'err-1': [{ path: '/d/one.bin', uris: [{ uri: 'http://h/one.bin' }] }] });
+      }
+      if (body.method === 'aria2.addUri') return 'newgid0000000001';
+      if (body.method === 'system.multicall') {
+        return dashboard({ stopped: [task('err-1', { status: 'error', errorCode: '1' })] });
+      }
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  await env.chrome.api.storage.session.set({
+    aria2TaskHeaders: {
+      'err-1': { h: ['Referer: https://page.example/', 'Cookie: sid=SECRET'], at: Date.now() }
+    }
+  });
+  env.requests.length = 0;
+  const retryBtn = cardFor(env.dom.list, 'err-1').children
+    .find((c) => c.classList.contains('actions')).children.find((b) => b.dataset.act === 'retry');
+  retryBtn.dispatchEvent({ type: 'click', target: retryBtn });
+  await tick(20);
+  const add = env.requests.find((r) => r.body.method === 'aria2.addUri');
+  assert.ok(add, 'the retry re-queues the failed download');
+  assert.deepEqual(add.body.params[1].header, ['Referer: https://page.example/', 'Cookie: sid=SECRET'],
+    'and replays the headers it was intercepted with');
+  const stored = env.chrome.session.aria2TaskHeaders;
+  assert.deepEqual(stored.newgid0000000001?.h, ['Referer: https://page.example/', 'Cookie: sid=SECRET'],
+    'the new gid inherits them, so a second failure can be retried too');
+  env.close();
+}
+// ...and a download that was never intercepted retries exactly as before.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        return detailResponse(body, { 'err-2': [{ path: '/d/two.bin', uris: [{ uri: 'http://h/two.bin' }] }] });
+      }
+      if (body.method === 'aria2.addUri') return 'newgid0000000002';
+      if (body.method === 'system.multicall') {
+        return dashboard({ stopped: [task('err-2', { status: 'error', errorCode: '1' })] });
+      }
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  env.requests.length = 0;
+  const retryBtn = cardFor(env.dom.list, 'err-2').children
+    .find((c) => c.classList.contains('actions')).children.find((b) => b.dataset.act === 'retry');
+  retryBtn.dispatchEvent({ type: 'click', target: retryBtn });
+  await tick(20);
+  const add = env.requests.find((r) => r.body.method === 'aria2.addUri');
+  assert.equal(add.body.params[1].header, undefined,
+    'a task with no remembered headers is re-queued without a header option');
   env.close();
 }
 
@@ -2453,6 +2815,103 @@ async function tick(ms = 5) {
   assert.match(env.dom.toast.textContent, /Cleared 20000; more remain/,
     'a truncated listing is reported instead of claiming a complete clear');
   assert.equal(env.dom.toast.className, 'err', 'and styled as something to act on');
+  env.close();
+}
+
+// ------------------- a stale name is never used as `out`, even while the re-read fails
+// The per-gid budget is not charged for a whole-request failure (it says nothing
+// about any gid), so "budget spent" alone never suppressed the stale `out` — and
+// Retry re-queued the download under the name it had *before* a rename, which
+// aria2 cannot resume (it keys resumption off `<path>.aria2`).
+{
+  const bare = (gid, over) => { const row = task(gid, over); delete row.files; return row; };
+  let status = 'active';
+  let answer = [{ path: '/d/RUNNING-name.bin', uris: [{ uri: 'http://h/a.bin' }] }];
+  let detailCalls = 0;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        detailCalls++;
+        if (status === 'error') throw new Error('detail request timed out');
+        return body.params[0].map(() => [{ files: answer }]);
+      }
+      if (body.method === 'aria2.addUri') return 'newgid0000000011';
+      if (body.method === 'system.multicall') return dashboard({ active: [bare('t1', { status })] });
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  assert.equal(readCard(cardFor(env.dom.list, 't1')).name, 'RUNNING-name.bin', 'the first detail names the card');
+  status = 'error';
+  for (let i = 0; i < 4; i++) await env.refresh();
+  assert.equal(detailCalls >= 2, true, 'the transition asks for a fresh detail');
+  env.requests.length = 0;
+  const retryBtn = cardFor(env.dom.list, 't1').children
+    .find((c) => c.classList.contains('actions')).children.find((b) => b.dataset.act === 'retry');
+  retryBtn.dispatchEvent({ type: 'click', target: retryBtn });
+  await tick(20);
+  const add = env.requests.find((r) => r.body.method === 'aria2.addUri');
+  assert.ok(add, 'the retry re-queues the download');
+  assert.equal(add.body.params[1].out, undefined,
+    'without the pre-rename `out`, although the re-read never succeeded');
+  env.close();
+}
+
+// ------------------- a spent per-gid budget is retried at a low rate, not abandoned
+{
+  const bare = (gid, over) => { const row = task(gid, over); delete row.files; return row; };
+  let detailCalls = 0;
+  let ready = false;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        detailCalls++;
+        return body.params[0].map(() => [{ files: ready ? [{ path: '/d/one.bin', uris: [{ uri: 'http://h/one.bin' }] }] : [] }]);
+      }
+      if (body.method === 'system.multicall') return dashboard({ active: [bare('t1')] });
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  for (let i = 0; i < 4; i++) await env.refresh();
+  const spent = detailCalls;
+  assert.equal(spent, 3, 'three unusable answers spend the per-gid budget');
+  assert.equal(readCard(cardFor(env.dom.list, 't1')).name, 't1', 'with no usable name the card shows its gid');
+  // The daemon recovers: the card must catch up without reopening the popup.
+  ready = true;
+  for (let i = 0; i < 12; i++) await env.refresh();
+  assert.equal(detailCalls > spent, true, 'a spent budget is retried at a low rate');
+  assert.equal(readCard(cardFor(env.dom.list, 't1')).name, 'one.bin',
+    'so the card recovers its name once aria2 can answer');
+  env.close();
+}
+
+// ------------------- the torrent detail cap rotates instead of starving the tail
+// When the (expensive) torrent detail request fails as a whole, no gid is charged,
+// so the same first few would be picked on every poll and the rest would never get
+// a Retry button.
+{
+  const bare = (gid, over) => { const row = task(gid, over); delete row.files; return row; };
+  const torrents = Array.from({ length: 8 }, (_, i) => bare(`t${i}`, {
+    status: 'error', errorCode: '1', bittorrent: { info: { name: `set${i}` } }
+  }));
+  const asked = [];
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        asked.push(body.params[0].map((c) => c.params[c.params.length - 2]).join(','));
+        throw new Error('detail request timed out');
+      }
+      if (body.method === 'system.multicall') return dashboard({ stopped: torrents });
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  for (let i = 0; i < 3; i++) await env.refresh();
+  const distinct = new Set(asked.flatMap((batch) => batch.split(',')));
+  assert.ok(distinct.size > 4,
+    `the cap must rotate, not re-ask the same first four (asked: ${JSON.stringify([...distinct])})`);
+  assert.equal(distinct.size <= 8, true, 'and never asks for more than exist');
   env.close();
 }
 

@@ -92,12 +92,16 @@ const fileDetails = new Map();
  * in the same poll that observed the transition.
  */
 const detailStale = new Set();
+/** gid -> the poll from which a spent per-gid budget may be tried again. */
+const detailRetryAt = new Map();
 // How many times a gid's detail has been requested without success. A gid that
 // aria2 keeps failing to describe (or that vanishes between the poll and the
 // detail call) would otherwise sit at the front of the queue on every poll and
 // starve the cards behind it.
 const detailAttempts = new Map();
 const MAX_DETAIL_ATTEMPTS = 3;
+// How many polls to wait before trying a gid whose per-gid budget ran out.
+const DETAIL_LOW_RATE_POLLS = 8;
 let labels = null;
 
 let rpc = null;
@@ -260,10 +264,12 @@ function getTaskName(task) {
 // own page sizes: 20 stopped, up to 40 waiting (the head and tail windows in
 // `fetchDashboard()` can each return 20 and are deduped) plus *every* active task.
 // The cap therefore only has to be big enough not to starve the tail of a busy
-// list, and 96 covers a realistic queue. Starvation would not be a correctness bug
-// anyway — a satisfied gid drops out of `needDetail`, so the tail is reached on a
-// later poll — but it delays the name and the Retry button of exactly the cards a
-// busy queue pushes last. Bounding the multicall still matters: one request/poll.
+// list, and 96 covers a realistic queue. A gid whose answer is unusable drops out
+// of `needDetail` once its budget is spent, so the tail is reached on a later
+// poll; while it is still wanted it only delays the name and the Retry button of
+// exactly the cards a busy queue pushes last. Bounding the multicall still
+// matters: one request/poll. (The torrent cap below is the one place where
+// starvation could be permanent, which is why it rotates.)
 const DETAIL_BATCH_SIZE = 96;
 // How many *torrents* may be asked for in one poll. Every other detail answer is a
 // single file entry; a torrent's is its whole file set, so a handful of them can
@@ -278,6 +284,8 @@ const MAX_TORRENT_DETAILS_PER_POLL = 4;
 let detailFailStreak = 0;
 let detailRetryAtPoll = 0;
 let pollSeq = 0;
+/** The torrent gids the previous poll asked for; see the rotation note below. */
+let lastAskedTorrents = new Set();
 
 /**
  * Reduce a `files` answer to the parts the card actually reads.
@@ -406,6 +414,8 @@ function applyActionLabels(ref) {
   // block in updateTaskNode). A control that is itself `display:none` is not in
   // the accessibility tree, so there is nothing to label — and re-deriving
   // "Pause" from the *cleared* text would only invent a name for it.
+  // (`visibility:hidden`/`opacity:0` would *not* remove it, which is why the
+  // toggle is hidden with `display` rather than either of those.)
   const toggleVisible = ref.toggleBtn.style.display !== 'none';
   for (const [btn, label] of [
     [toggleVisible ? ref.toggleBtn : null, ref.toggleBtn.textContent],
@@ -438,8 +448,9 @@ function toBase64(bytes) {
 // "cannot connect to Aria2".
 const MAX_TORRENT_BYTES = 1500000;
 
-// The worker's proxy handler budgets itself at ~1.2s per request with a 3.5s
-// RPC timeout, so a reply that takes longer than this is not coming.
+// The worker's proxy handler bounds itself at 1.5s (config) + 3s (status and
+// option change) + ~2s (resume repair) with a 3.5s RPC timeout, so a reply that
+// takes longer than this is not coming.
 const SEND_MESSAGE_TIMEOUT_MS = 8000;
 
 // A `storage.local.get()` that never settles is the one failure that takes the
@@ -689,12 +700,9 @@ function createTaskNode(gid) {
     uris: [], retryOut: '', retryDir: '', canRetry: false, proxyMode: 'none',
     // The gid the last retry queued, or '' when nothing is pending. The guard
     // must lift once that re-queued download is gone, otherwise the card stays
-    // permanently inert after the user deletes the new download.
-    // Never armed with the card's own gid: a peer that answers `addUri` with a
-    // non-string would then arm the guard with a gid the poll always contains,
-    // so `retriedSeen` resets every poll and the guard never lifts. The
-    // `?`-prefixed sentinel is not a valid gid, so it is never seen and the
-    // counter releases it after RETRY_GRACE_POLLS like any vanished download.
+    // permanently inert after the user deletes the new download. `addUri()`
+    // answers with the real gid or throws, so there is no "unknown gid" case
+    // that would need a sentinel here.
     retriedGid: '',
     // Polls since the re-queued gid was last seen; the guard lifts once it
     // exceeds RETRY_GRACE_POLLS.
@@ -1040,6 +1048,7 @@ function showMessageState(message, isErr = false, onActivate = null) {
   fileDetails.clear();
   detailAttempts.clear();
   detailStale.clear();
+  detailRetryAt.clear();
   // `busyGids` is deliberately NOT cleared here. Each action removes its own
   // gid in its finally block, so entries cannot leak; wiping them here would
   // forget an action that is still in flight if its card comes back later.
@@ -1421,6 +1430,7 @@ async function refreshOnce() {
         fileDetails.delete(gid);
         detailAttempts.delete(gid);
         detailStale.delete(gid);
+        detailRetryAt.delete(gid);
         // `busyGids` is intentionally left alone: an action can still be in
         // flight for a card that just dropped out of the poll, and the task
         // may reappear later — it must come back disabled. The action's own
@@ -1441,6 +1451,13 @@ async function refreshOnce() {
     // re-requests the same batch on *every* poll and never produces a Retry
     // button; the remaining torrents are picked up by later polls.
     let torrentDetails = 0;
+    // Torrents are the expensive answers, so only a few are asked per poll. When
+    // the request then fails as a whole, no gid is charged and the *same* first
+    // few would be picked again on every poll, starving the rest for ever. The
+    // ones asked last poll are therefore pushed to the back of this poll's
+    // selection (a stable reordering, so the visible order is unaffected).
+    const askedTorrents = new Set();
+    const wantedTorrents = [];
     for (const { gid, item } of orderedTasks) {
       const status = text(item.status);
       const cached = fileDetails.get(gid);
@@ -1471,6 +1488,7 @@ async function refreshOnce() {
       const prevStatus = ref ? (ref.status ?? '') : '';
       if (prevStatus !== '' && prevStatus !== status) {
         detailAttempts.delete(gid);
+        detailRetryAt.delete(gid);
         // The detail must be re-read on a transition too, not just the budget
         // reset. aria2 renames a file mid-download (redirect, Content-Disposition,
         // --auto-file-renaming), and a task that has now *failed* is the one case
@@ -1492,15 +1510,25 @@ async function refreshOnce() {
         usable = false;
       }
       const attempts = detailAttempts.get(gid) ?? 0;
-      if (attempts >= MAX_DETAIL_ATTEMPTS) continue;
+      if (pollSeq < (detailRetryAt.get(gid) ?? 0)) continue;
+      if (attempts >= MAX_DETAIL_ATTEMPTS) {
+        // The budget is spent, but giving up for the rest of the popup's life is
+        // what left a card permanently titled with its gid and permanently
+        // without a Retry button — even after aria2 recovered, or after a
+        // "metadata not ready yet" answer became ready. Ask again at a low rate
+        // instead: the next attempt is one full cycle away.
+        detailAttempts.set(gid, 0);
+        detailRetryAt.set(gid, pollSeq + DETAIL_LOW_RATE_POLLS);
+        continue;
+      }
       // Retry needs `files[0].uris`, so an unusable answer for an error task must
       // be re-asked — this is the one case where the detail is load-bearing, not
       // cosmetic. Anything else is asked only while its name is still a fallback.
       const wanted = !usable && (status === 'error' || isFallbackName(item));
       if (!wanted) continue;
       if (item.bittorrent) {
-        if (torrentDetails >= MAX_TORRENT_DETAILS_PER_POLL) continue;
-        torrentDetails++;
+        wantedTorrents.push(gid);
+        continue;
       }
       needDetail.push(gid);
       // A *usable* answer for a still-running task is kept as-is. aria2 can
@@ -1510,6 +1538,15 @@ async function refreshOnce() {
       // in-progress download is far cheaper than that. A settled task's name is
       // final, so its cached entry is always right.
     }
+    if (wantedTorrents.length) {
+      const ordered = [...wantedTorrents].sort((a, b) => (lastAskedTorrents.has(a) ? 1 : 0) - (lastAskedTorrents.has(b) ? 1 : 0));
+      for (const gid of ordered.slice(0, MAX_TORRENT_DETAILS_PER_POLL)) {
+        needDetail.push(gid);
+        askedTorrents.add(gid);
+      }
+    }
+    lastAskedTorrents = askedTorrents;
+
     /**
      * Reconcile every card against `orderedTasks`, in order.
      *
@@ -1539,14 +1576,16 @@ async function refreshOnce() {
           // Only splice in a *usable* answer: a detail object without `files` must
           // not overwrite whatever the poll already provided.
           const cachedFiles = Array.isArray(cachedDetail?.files) ? cachedDetail.files : null;
-          // A cached answer that is known to be stale and whose re-read budget is
-          // spent must not supply Retry's `out`: aria2 keys resumption off
-          // `<path>.aria2`, so a basename from before a rename starts a second file
-          // from zero and orphans the partial one. The URI list is still correct
-          // (a rename does not change where the download came from), so Retry
-          // stays available and lets aria2 name the file again.
-          const outSuppressed = detailStale.has(gid)
-            && (detailAttempts.get(gid) ?? 0) >= MAX_DETAIL_ATTEMPTS;
+          // A cached answer that is known to be stale must not supply Retry's
+          // `out`: aria2 keys resumption off `<path>.aria2`, so a basename from
+          // before a rename starts a second file from zero and orphans the partial
+          // one. Staleness is cleared only by a *successful* re-read, so this also
+          // covers the case where that re-read keeps failing (a whole-request
+          // timeout charges no gid, so the per-gid budget never runs out and the
+          // old name would otherwise be replayed for ever). The URI list is still
+          // correct — a rename does not change where the download came from — so
+          // Retry stays available and lets aria2 name the file again.
+          const outSuppressed = detailStale.has(gid);
           const taskForRender = cachedFiles
             ? {
               ...item,
@@ -1638,6 +1677,7 @@ async function refreshOnce() {
             // must not be re-asked forever either — it is charged as a miss below.
             fileDetails.set(gid, compact);
             detailAttempts.delete(gid);
+            detailRetryAt.delete(gid);
             // A fresh answer also ends the "stale" state a status transition put
             // this gid in: the card may now show the new name.
             detailStale.delete(gid);
@@ -1724,6 +1764,11 @@ function resetTaskList() {
   fileDetails.clear();
   detailAttempts.clear();
   detailStale.clear();
+  detailRetryAt.clear();
+  lastAskedTorrents = new Set();
+  // The backoff belongs to the daemon that failed; a new endpoint starts clean.
+  detailFailStreak = 0;
+  detailRetryAtPoll = 0;
   lastMessageKey = '';
   if (dom?.listFooter) {
     dom.listFooter.remove();
@@ -2134,9 +2179,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   /** Keep links that did not make it in the input box, without losing what is there. */
   function appendLeftover(links) {
     if (!links.length) return;
-    const existing = dom.uriInput.value.trim();
-    const joined = links.join(' ');
-    dom.uriInput.value = existing ? `${existing} ${joined}` : joined;
+    const existing = dom.uriInput.value.replace(/\s+$/, '');
+    const joined = links.join('\n');
+    dom.uriInput.value = existing ? `${existing}\n${joined}` : joined;
   }
 
   async function submitUri() {
@@ -2153,17 +2198,28 @@ document.addEventListener('DOMContentLoaded', async () => {
         // documented default setup — with no secret and no user consent.
         await addLinks(candidates, {
           putLeftover: (leftover) => {
-            // Only rewrite the box while it still holds exactly what was
-            // submitted. A batch can take seconds, and overwriting text the user
-            // typed in the meantime destroys it — on the very path whose comment
-            // promises never to destroy the user's only copy of a link.
-            if (dom.uriInput.value.trim() !== raw) return;
-            // A single-line input strips newlines from its value (HTML value
-            // sanitization), so joining with '\n' silently *merged* the leftover
-            // links into one string — and two http links merged that way are
-            // still a "valid" URL, so pressing Enter queued one bogus download
-            // and lost both real ones. A space round-trips through the splitter.
-            dom.uriInput.value = leftover.join(' ');
+            const unchanged = dom.uriInput.value.trim() === raw;
+            if (!leftover.length) {
+              // Everything made it: clear the box, unless the user has typed
+              // something in the meantime (that text is theirs).
+              if (unchanged) dom.uriInput.value = '';
+              return;
+            }
+            // One per line: the box is a textarea now, so the newlines survive
+            // and the next submit splits the leftovers back into the same
+            // candidates — including the ones that are not links at all, which a
+            // space join glued onto the previous entry and turned into one bogus
+            // download.
+            if (unchanged) {
+              dom.uriInput.value = leftover.join('\n');
+              return;
+            }
+            // The user typed something while the batch was in flight. Their text
+            // must survive, and so must the links that did not make it (this is
+            // the path that promises never to destroy the user's only copy), so
+            // the leftovers are appended rather than dropped.
+            const existing = dom.uriInput.value.replace(/\s+$/, '');
+            dom.uriInput.value = existing ? `${existing}\n${leftover.join('\n')}` : leftover.join('\n');
           }
         });
         return;
@@ -2175,33 +2231,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
   dom.addBtn.addEventListener('click', submitUri);
+  // Enter submits; Shift+Enter inserts a line break, which the textarea keeps and
+  // `splitLinks()` treats as a separator. (A single-line <input> used to be here,
+  // and it rewrote a pasted multi-line list: Chrome turned the newlines into
+  // spaces and other engines stripped them, so a note glued itself onto the
+  // previous link and two links merged into one bogus URL.)
   dom.uriInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.isComposing) submitUri();
-  });
-  // A single-line <input> cannot hold a newline, and browsers disagree on what a
-  // paste of multi-line text becomes: Chrome replaces the newlines with spaces,
-  // while others *strip* them — which joins two pasted links into
-  // `https://a/1.binhttps://b/2.bin`, still a perfectly valid URL, so the batch
-  // would queue one bogus download and lose both real ones. Flattening the pasted
-  // text here makes the outcome identical everywhere and keeps `splitLinks()`
-  // (which splits on whitespace before a scheme) correct.
-  dom.uriInput.addEventListener('paste', (e) => {
-    let text = '';
-    try {
-      text = e.clipboardData?.getData('text/plain') ?? '';
-    } catch {
-      return;
-    }
-    if (!/[\r\n]/.test(text)) return; // nothing to flatten: let the browser paste it
+    if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
     e.preventDefault();
-    const flat = text.replace(/\r\n|\r|\n/g, ' ');
-    const el = dom.uriInput;
-    const value = el.value;
-    const start = typeof el.selectionStart === 'number' ? el.selectionStart : value.length;
-    const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : value.length;
-    el.value = value.slice(0, start) + flat + value.slice(end);
-    const caret = start + flat.length;
-    try { el.setSelectionRange?.(caret, caret); } catch {}
+    submitUri();
   });
 
   /**

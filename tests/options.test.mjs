@@ -327,4 +327,42 @@ async function loadOptions({ cfg = {}, storageGet = null } = {}) {
   page.close();
 }
 
+// ------------------- an untouched Save never writes, even for un-normalised storage
+// A stored value whose spelling differs from its normalised form (trailing
+// whitespace, an uppercase proxy scheme) used to look like an edit, so an
+// untouched Save wrote it back — over a value another tab had just changed.
+{
+  const page = await loadOptions({
+    cfg: {
+      rpcUrl: '  http://a:1/jsonrpc  ', excludedDomains: 'a.com\n\n',
+      globalProxy: 'HTTP://127.0.0.1:7890', minSizeMB: 10, pollIntervalMs: 1500
+    }
+  });
+  const writes = [];
+  const realSet = page.env.chrome.api.storage.local.set;
+  page.env.chrome.api.storage.local.set = async (patch) => { writes.push(patch); return realSet(patch); };
+  page.click('saveBtn');
+  await settle(20);
+  assert.deepEqual(writes, [], 'nothing is written when no field was edited');
+  assert.equal(page.byId('msg').textContent, 'No changes to save.', 'and the page says so');
+  page.close();
+}
+
+// ------------------- Reset and Test are locked while a Save is in flight
+{
+  const page = await loadOptions({ cfg: { rpcUrl: 'http://a:1/jsonrpc' } });
+  let release = () => {};
+  page.env.chrome.api.storage.local.set = () => new Promise((r) => { release = () => r(); });
+  page.byId('minSizeMB').value = '20';
+  page.click('saveBtn');
+  await settle(10);
+  assert.equal(page.byId('resetBtn').disabled, true, 'Reset is locked while a Save is in flight');
+  assert.equal(page.byId('testBtn').disabled, true, 'and so is Test');
+  release();
+  await settle(20);
+  assert.equal(page.byId('resetBtn').disabled, false, 'both are released once the write is done');
+  assert.equal(page.byId('testBtn').disabled, false, 'including Test');
+  page.close();
+}
+
 console.log('ALL TESTS PASSED: options (healthy load fills the form from stored settings and reports the manifest version, an unreadable config is surfaced and disables Save/Reset/fields instead of presenting the factory defaults as the stored values — the failure that would otherwise let a Save overwrite a real endpoint and secret, a transient read failure is retried and recovers the real configuration, Save rejects an invalid endpoint without writing, Reset only repopulates the form without persisting, a Save writes only the keys this page actually changed so a stale tab cannot revert the endpoint or secret set by another tab (including on a second Save in the same tab), a Save with no edits writes nothing, a cookie permission revoked elsewhere is not silently rewritten, the cookie box is locked while a Save is in flight, a zero or negative refresh interval is refused instead of being stored as the default, a missing permission API is reported as denied, and Test is withheld when the settings cannot be read)');

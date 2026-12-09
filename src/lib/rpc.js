@@ -59,7 +59,7 @@ const FILE_KEYS = Object.freeze(['files']);
 const TASK_STATUS_KEYS = Object.freeze(['status']);
 
 class RpcError extends Error {
-  constructor(message, { isTimeout = false, isRefusal = false } = {}) {
+  constructor(message, { isTimeout = false, isRefusal = false, isUnsent = false } = {}) {
     super(message);
     this.name = 'RpcError';
     this.isFormatted = true;
@@ -73,6 +73,10 @@ class RpcError extends Error {
     // `add*` methods below and `handleApplyTaskProxy` in background.js.
     this.isTimeout = isTimeout;
     this.isRefusal = isRefusal;
+    // `isUnsent`: the request never left the client (an invalid endpoint, a
+    // signal that was already aborted). There is nothing to reconcile and
+    // nothing to repair, so callers must treat it as a plain failure.
+    this.isUnsent = isUnsent;
   }
 }
 
@@ -211,7 +215,7 @@ export class Aria2RPC {
 
   async call(method, params = [], signal = null) {
     if (!this._isValidUrl) {
-      throw new RpcError(t('errInvalidRpcUrl'));
+      throw new RpcError(t('errInvalidRpcUrl'), { isUnsent: true });
     }
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
@@ -251,15 +255,16 @@ export class Aria2RPC {
       if (!res.ok) {
         let detail = res.status === 401 ? 'Unauthorized' : `HTTP ${res.status}`;
         // A 401 is the RPC layer rejecting the request before it was dispatched,
-        // and a JSON-RPC error object in the body is aria2's own answer: both
-        // prove nothing was changed. A bare 5xx/HTML error page from a reverse
-        // proxy proves nothing at all — it may have forwarded the request first.
+        // and *aria2's own* JSON-RPC error object in the body is its answer: both
+        // prove nothing was changed. A reverse proxy's 5xx body
+        // (`{"error":"upstream timeout"}`) proves nothing at all — it may have
+        // forwarded the request first — so only a real JSON-RPC envelope counts.
         let refusal = res.status === 401;
         try {
           const errJson = await res.json();
           if (errJson?.error) {
             detail = formatRpcErrorDetail(errJson.error, detail);
-            refusal = true;
+            refusal = refusal || (errJson.jsonrpc === '2.0' && typeof errJson.error === 'object');
           }
         } catch {}
         throw toRpcError(detail, { refusal });
@@ -413,7 +418,9 @@ export class Aria2RPC {
       // (background.js cancels and erases the browser copy on a returned gid).
       throw new RpcError(t('errBadRpcResponse'));
     } catch (err) {
-      if (err?.isRefusal) throw err;
+      // A refusal means aria2 answered "no"; `isUnsent` means nothing left the
+      // client. Neither can have created a task, so neither is worth a probe.
+      if (err?.isRefusal || err?.isUnsent) throw err;
       // A probe that cannot answer leaves the outcome unknown: report the original
       // failure rather than inventing either answer.
       const found = await this.findAddedGid(wantedGid, signal).catch(() => '');
@@ -470,9 +477,10 @@ export class Aria2RPC {
         throw new RpcError(t('errBadRpcResponse'));
       }
     } catch (err) {
-      // Only a refusal is conclusive; anything else means the reply was lost and
-      // the daemon may have created some of the tasks.
-      if (err?.isRefusal) throw err;
+      // Only a refusal (aria2 answered "no") or an unsent request is conclusive;
+      // anything else means the reply was lost and the daemon may have created
+      // some of the tasks.
+      if (err?.isRefusal || err?.isUnsent) throw err;
       // Ask aria2 which of the chosen gids exist. A probe that cannot answer
       // leaves the whole batch unknown, so the original timeout is rethrown and
       // nothing is claimed either way — as does a probe that confirms *nothing*
@@ -538,7 +546,7 @@ export class Aria2RPC {
       if (typeof gid === 'string' && gid) return gid;
       throw new RpcError(t('errBadRpcResponse'));
     } catch (err) {
-      if (err?.isRefusal) throw err;
+      if (err?.isRefusal || err?.isUnsent) throw err;
       const found = await this.findAddedGid(wantedGid, signal).catch(() => '');
       if (!found) throw err;
       return found;

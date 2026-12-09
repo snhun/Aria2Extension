@@ -396,6 +396,17 @@ installFetch(() => nonJsonResponse({ ok: false, status: 401 }));
 assert.equal((await capture(new Aria2RPC(RPC_URL).getVersion())).error?.message, 'errUnauthorized', 'HTTP 401 without a JSON body reports the unauthorized message');
 installFetch(() => jsonResponse({ error: { code: 1, message: 'Unauthorized' } }, { ok: false, status: 401 }));
 assert.equal((await capture(new Aria2RPC(RPC_URL).getVersion())).error?.message, 'errUnauthorized', 'HTTP 401 with a JSON body still reports the unauthorized message');
+// A reverse proxy's own 5xx body is NOT aria2's answer: it may have forwarded the
+// request first, so the outcome is unknown and an add must be reconciled. Only a
+// real JSON-RPC envelope (`jsonrpc: "2.0"` plus an error object) proves a refusal.
+installFetch(() => jsonResponse({ error: 'upstream timeout' }, { ok: false, status: 502 }));
+const proxyBodyAdd = await capture(new Aria2RPC(RPC_URL).addUri('https://a/1'));
+assert.equal(proxyBodyAdd.error?.isRefusal, false, "a proxy's 5xx JSON body is not a refusal");
+assert.equal(captured.length, 2, 'so the add is reconciled instead of being reported as refused');
+installFetch(() => jsonResponse({ jsonrpc: '2.0', id: '1', error: { code: 1, message: 'Unauthorized' } }, { ok: false, status: 400 }));
+const ariaBodyAdd = await capture(new Aria2RPC(RPC_URL).addUri('https://a/1'));
+assert.equal(ariaBodyAdd.error?.isRefusal, true, "aria2's own JSON-RPC error object is a refusal");
+assert.equal(captured.length, 1, 'and is never probed');
 // For any other status the JSON error detail from the reverse proxy wins, because
 // that is the only text that says *why* ("no route to host", ...).
 installFetch(() => jsonResponse({ error: { message: 'aria2 is not running' } }, { ok: false, status: 502 }));
@@ -505,6 +516,7 @@ for (const badUrl of ['', '   ', 'ftp://127.0.0.1/jsonrpc', 'not a url', 'javasc
   const invalid = await capture(badClient.getVersion());
   assert.ok(invalid.error, `an invalid RPC URL (${JSON.stringify(badUrl)}) is rejected`);
   assert.equal(invalid.error?.message, 'errInvalidRpcUrl', `an invalid RPC URL (${JSON.stringify(badUrl)}) reports the invalid-URL message`);
+  assert.equal(invalid.error?.isUnsent, true, 'and says nothing was sent, so no caller tries to reconcile or repair it');
   assert.equal(captured.length, 0, `an invalid RPC URL (${JSON.stringify(badUrl)}) never reaches fetch`);
 }
 // A whitespace-padded but valid URL is accepted (the options page trims, storage

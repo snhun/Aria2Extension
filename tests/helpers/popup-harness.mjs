@@ -42,7 +42,9 @@ function buildDom(document) {
   header.appendChild(globalStat);
 
   const toolbar = document.createElement('div');
-  const uriInput = document.createElement('input');
+  // A <textarea>, like popup.html: a single-line <input> cannot hold the newlines
+  // a pasted list is split on.
+  const uriInput = document.createElement('textarea');
   uriInput.id = 'uriInput';
   const pickTorrentBtn = document.createElement('button');
   pickTorrentBtn.id = 'pickTorrentBtn';

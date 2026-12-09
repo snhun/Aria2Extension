@@ -53,11 +53,13 @@ document.addEventListener('DOMContentLoaded', async () => {
   applyI18n();
   msgEl = document.getElementById('msg');
 
+  // Guarded: a page without #version must not abort the whole initialisation
+  // (which would leave an empty form that a Save could write over the settings).
   const versionEl = document.getElementById('version');
   try {
-    versionEl.textContent = `${t('extName')} v${ext.runtime.getManifest().version}`;
+    if (versionEl) versionEl.textContent = `${t('extName')} v${ext.runtime.getManifest().version}`;
   } catch {
-    versionEl.textContent = t('extName');
+    if (versionEl) versionEl.textContent = t('extName');
   }
 
   // `readConfig()` propagates a storage failure instead of substituting the
@@ -100,7 +102,24 @@ document.addEventListener('DOMContentLoaded', async () => {
   // form value differs from this snapshot, so a settings tab that has been open
   // for a while cannot revert a change made in another tab (or revoke a cookie
   // permission that tab just obtained) while reporting "Settings saved".
-  const loaded = { ...cfg };
+  // ...and normalised the same way Save normalises its input, so an untouched
+  // field whose *stored* spelling differs from its normalised form (trailing
+  // whitespace, an uppercase proxy scheme) is not mistaken for an edit and
+  // written back over a value another tab has just changed.
+  const loaded = {
+    ...cfg,
+    rpcUrl: String(cfg.rpcUrl ?? '').trim(),
+    rpcSecret: String(cfg.rpcSecret ?? '').trim(),
+    globalProxy: validateProxy(cfg.globalProxy).value,
+    excludedDomains: String(cfg.excludedDomains ?? '').trim(),
+    minSizeMB: clampMinSizeMB(cfg.minSizeMB),
+    pollIntervalMs: clampPollInterval(cfg.pollIntervalMs)
+  };
+  // What storage said about cookie forwarding, before the permission check below
+  // may lower the baseline: the box can only show "off" because the browser
+  // would not honour the stored `true`, and that can change while this page is
+  // open.
+  const storedForwardCookies = Boolean(cfg.forwardCookies);
 
   const saveBtn = document.getElementById('saveBtn');
   const testBtn = document.getElementById('testBtn');
@@ -116,12 +135,19 @@ document.addEventListener('DOMContentLoaded', async () => {
   // is in flight, or the patch written from the click-time snapshot (`true`) and
   // the permission the untick just revoked disagree — storage says forwarding is
   // on, the browser says there is no permission, and the page reported success.
+  // Reset and Test are locked by the same function: both handlers bail out
+  // silently during a Save or a permission prompt, which read as a broken button.
   let saving = false;
   let cookiePromptOpen = false;
   const cookieCheck = els.forwardCookies;
   const syncSaveEnabled = () => {
-    saveBtn.disabled = saving || cookiePromptOpen;
-    cookieCheck.disabled = saving || cookiePromptOpen;
+    const locked = saving || cookiePromptOpen;
+    saveBtn.disabled = locked;
+    // Reset and Test must be locked too: both handlers bail out silently while a
+    // Save or a permission prompt is in flight, which read as a broken button.
+    resetBtn.disabled = locked;
+    testBtn.disabled = locked;
+    cookieCheck.disabled = locked;
   };
 
   // Drop a stored `true` that the browser will not honour: the permission was
@@ -162,9 +188,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
     // The permission prompt keeps `permissions.request` pending for as long as it
-    // is on screen (seconds). Save/Reset bail out while the checkbox is disabled
-    // to avoid racing the grant, so without a message a click in that window did
-    // nothing at all: no write, no feedback, not even a disabled button.
+    // is on screen (seconds). Save/Reset/Test are all locked while it is open, so
+    // without a message a click in that window would do nothing at all: no write,
+    // no feedback, and (before they were locked) not even a disabled button.
     cookiePromptOpen = true;
     syncSaveEnabled();
     setMsg(t('optCookiePermPending'));
@@ -244,6 +270,15 @@ document.addEventListener('DOMContentLoaded', async () => {
       els.rpcSecret.value = next.rpcSecret;
       els.globalProxy.value = next.globalProxy;
       els.excludedDomains.value = next.excludedDomains;
+
+      // The permission may have been granted since this page loaded — the box
+      // showed "off" only because the browser would not honour the stored `true`
+      // then. Honour it now, so storage, the permission and the UI agree.
+      if (storedForwardCookies && !next.forwardCookies && await hasCookiePermission()) {
+        next.forwardCookies = true;
+        els.forwardCookies.checked = true;
+        loaded.forwardCookies = true;
+      }
 
       let cookiePermMissing = false;
       if (next.forwardCookies) {

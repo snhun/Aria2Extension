@@ -48,10 +48,11 @@ const REPAIR_MIN_MS = 400;
 // allowed a guaranteed window *after* it. The total must stay comfortably under
 // the popup's SEND_MESSAGE_TIMEOUT_MS (8000), because that is the point at which
 // the popup gives up and reports a failure the worker may still be completing.
-// Worst case: PROXY_CONFIG_BUDGET_MS (config) + HANDLER_BUDGET_MS (status +
-// option, which share it; the option change has a REPAIR_MIN_MS floor) +
-// RESUME_BUDGET_MS (repair loop) + REPAIR_MIN_MS (unpause) + REPAIR_MIN_MS
-// (probe) = 1.5 + 3.4 + 2.0 = 6.9s.
+// Worst case: PROXY_CONFIG_BUDGET_MS (1500, config) + HANDLER_BUDGET_MS (3000,
+// status and option change share it; the option change has a REPAIR_MIN_MS floor
+// *after* it, so 3400 together) + RESUME_BUDGET_MS (1200, repair loop) +
+// REPAIR_MIN_MS (400, unpause) + REPAIR_MIN_MS (400, probe) = 6.9s, measured
+// 6.4s against a hung daemon.
 const HANDLER_BUDGET_MS = 3000;
 // The handler's own bound on the config read. A cold worker (the popup woke it)
 // reads storage on the very message that carries the proxy edit, and a profile
@@ -68,6 +69,9 @@ const PROXY_CONFIG_BUDGET_MS = 1500;
 // is cleaned up (see `isReleased()` in interceptDownload).
 const SUGGEST_WATCHDOG_MS = 5000;
 let lastNotify = { key: '', at: 0 };
+// The config-unavailable notice is shown once per worker: the gates that would
+// normally suppress it cannot be evaluated while the config is unknown.
+let announcedConfigUnavailable = false;
 
 function markHandled(id) {
   const now = Date.now();
@@ -156,6 +160,7 @@ function ensureConfig() {
           return { ...DEFAULT_CONFIG };
         }
         configKnown = true;
+        announcedConfigUnavailable = false;
         cachedCfg = cfg;
         excludedSet = parseExcludedDomains(cfg.excludedDomains);
         return cfg;
@@ -198,30 +203,43 @@ ensureConfig().catch(() => {});
 function setupContextMenu() {
   if (menuSetupPromise) return menuSetupPromise;
   menuSetupPromise = (async () => {
+    const createMenu = () => {
+      try {
+        // Firefox returns a promise here (rejects on duplicate ids); Chrome uses
+        // the callback. Cover both so a failure never becomes an unhandled
+        // rejection in the worker.
+        const pending = ext.contextMenus.create(
+          {
+            id: 'send-to-aria2',
+            title: t('contextMenuSend'),
+            // `link` carries `info.linkUrl`; the media contexts carry `info.srcUrl`.
+            // A right-click on an image or a video is the most common "download
+            // this with aria2" gesture there is, and it used to offer no menu.
+            contexts: ['link', 'image', 'video', 'audio']
+          },
+          () => { void ext.runtime?.lastError; }
+        );
+        pending?.catch?.(() => {});
+      } catch {}
+    };
+    let removal = Promise.resolve(true);
     try {
-      // Bounded: a `removeAll()` that never settles (the API has been seen to hang
-      // on a busy profile) would otherwise keep `menuSetupPromise` pending for the
-      // worker's whole life, so every later onInstalled/onStartup would reuse the
-      // same dead promise and the menu would never be created again.
-      await withTimeout(Promise.resolve(ext.contextMenus.removeAll()), MENU_SETUP_TIMEOUT_MS, () => null);
+      removal = Promise.resolve(ext.contextMenus.removeAll()).then(() => true, () => true);
     } catch {}
-    try {
-      // Firefox returns a promise here (rejects on duplicate ids); Chrome uses
-      // the callback. Cover both so a failure never becomes an unhandled
-      // rejection in the worker.
-      const pending = ext.contextMenus.create(
-        {
-          id: 'send-to-aria2',
-          title: t('contextMenuSend'),
-          // `link` carries `info.linkUrl`; the media contexts carry `info.srcUrl`.
-          // A right-click on an image or a video is the most common "download this
-          // with aria2" gesture there is, and it used to offer no menu at all.
-          contexts: ['link', 'image', 'video', 'audio']
-        },
-        () => { void ext.runtime?.lastError; }
-      );
-      pending?.catch?.(() => {});
-    } catch {}
+    // Bounded: a `removeAll()` that never settles (the API has been seen to hang
+    // on a busy profile) would otherwise keep `menuSetupPromise` pending for the
+    // worker's whole life, so every later onInstalled/onStartup would reuse the
+    // same dead promise and the menu would never be created again.
+    const settled = await withTimeout(removal, MENU_SETUP_TIMEOUT_MS, () => false);
+    createMenu();
+    if (!settled) {
+      // The removal answered *after* our deadline — and `removeAll()` deletes
+      // whatever exists at that moment, including the menu we just created. So
+      // create it again once the removal has really finished; a duplicate id is
+      // refused harmlessly, which is exactly the case where the first one
+      // survived.
+      removal.then(createMenu, createMenu);
+    }
   })().finally(() => {
     menuSetupPromise = null;
   });
@@ -426,8 +444,15 @@ async function ensureResumed(client, gid, deadline = Date.now() + RESUME_BUDGET_
         return 'unknown';
       }
       const status = typeof live.status === 'string' ? live.status : '';
-      // Anything but "paused" means aria2 is done with it: restarting, queued,
-      // finished or already gone. None of those need an unpause.
+      // A readable status that is not "paused" means aria2 is done with it:
+      // restarting, queued, finished or already gone. None of those need an
+      // unpause. An answer *without* a status says nothing at all, so it is
+      // treated like an unreadable read rather than as evidence of a resume —
+      // the same rule the probe after `unpause` follows.
+      if (!status) {
+        if (sawPaused) break;
+        return 'unknown';
+      }
       if (status !== 'paused') return 'resumed';
       sawPaused = true;
       // Never sleep past the deadline: the loop must not overshoot the budget by
@@ -588,7 +613,7 @@ async function handleApplyTaskProxy({ gid, proxy }) {
       // aria2 pauses the group to swap `all-proxy`, so a running task stayed parked
       // while the popup said "save failed". Only a refusal — aria2's own error
       // object, or a 401 from its RPC layer — proves the option was not applied.
-      if (err?.isRefusal) {
+      if (err?.isRefusal || err?.isUnsent) {
         throw err;
       }
       optionApplied = false;
@@ -712,8 +737,12 @@ async function fallBackToBrowser(item, gid, holdSuggest) {
     // this file refuses.
     const cfg = await ensureConfig();
     if (configKnown) {
-      const dropped = await getRpcClient(cfg).remove(gid).then(() => true, () => false);
-      if (!dropped) {
+      // A *refusal* means aria2 has no such download any more (it finished, or the
+      // record is gone) — which is the state this cleanup wants, so it must not be
+      // announced as a leftover duplicate. Only an outcome we cannot interpret
+      // (transport failure, timeout, garbage) leaves a possible duplicate behind.
+      const outcome = await getRpcClient(cfg).remove(gid).then(() => 'removed', (err) => (err?.isRefusal ? 'gone' : 'unknown'));
+      if (outcome === 'unknown') {
         // "Recoverable" only if the user knows. A `forceRemove` that fails leaves
         // an aria2 task the user never asked for, downloading the same file a
         // second time (or already finished, as a stray record) — and every other
@@ -736,8 +765,13 @@ async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecke
       // Failing closed is right — the defaults would send the user's download to
       // the factory endpoint — but it must not be invisible: without this every
       // download silently stayed in the browser while the user believed
-      // interception was on. `notify()` dedupes, so a burst is one popup.
-      notify(t('notifyFallbackTitle'), t('errConfigUnavailable'));
+      // interception was on. The gates cannot be evaluated without the config
+      // (so this fires even for a download the user would not have intercepted),
+      // which is why it is announced once per worker rather than per download.
+      if (!announcedConfigUnavailable) {
+        announcedConfigUnavailable = true;
+        notify(t('notifyFallbackTitle'), t('errConfigUnavailable'));
+      }
       return false;
     }
     if (isHandled(item.id) || !shouldInterceptSync(item, parsedUrl, cfg)) return false;

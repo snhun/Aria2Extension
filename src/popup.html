@@ -49,11 +49,25 @@
       flex-shrink: 0;
     }
 
-    input[type="text"] {
+    input[type="text"], #uriInput {
       flex: 1;
       min-width: 0;
       padding: 6px 10px;
       font-size: 12px;
+    }
+    /* The link box is a one-row <textarea>, not an <input>: a single-line input
+       silently rewrites a pasted multi-line list (Chrome turns the newlines into
+       spaces, other engines strip them), which glued a note onto the previous
+       link, merged two links into one bogus URL, and made the `#` comment rule
+       unreachable. A textarea keeps the line breaks, so the splitter sees what
+       the user actually pasted. Enter still submits; Shift+Enter adds a line. */
+    #uriInput {
+      resize: none;
+      height: 31px;
+      line-height: 17px;
+      overflow: hidden;
+      white-space: pre;
+      font-family: inherit;
     }
 
     button {
@@ -300,7 +314,7 @@
   </header>
 
   <div class="toolbar">
-    <input id="uriInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="popupUriPlaceholder" data-i18n-aria-label="popupUriLabel" />
+    <textarea id="uriInput" rows="1" wrap="off" autocomplete="off" spellcheck="false" data-i18n-placeholder="popupUriPlaceholder" data-i18n-aria-label="popupUriLabel"></textarea>
     <!-- Drag-and-drop is the documented way to hand over a .torrent and it is
          unreachable for a keyboard or screen-reader user, so the same path is
          also reachable through a real button. -->
