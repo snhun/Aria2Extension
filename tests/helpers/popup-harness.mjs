@@ -114,7 +114,17 @@ export async function loadPopup({
    * succeeds; driving that needs the failure in place *before* the page loads,
    * which is why it is an option here rather than a post-load patch.
    */
-  storageFails = 0
+  storageFails = 0,
+  /**
+   * Make `storage.local.get` never settle.
+   *
+   * A hung read is the one failure an RPC timeout cannot rescue, and it used to
+   * take the whole page down: the init loop would await for ever (leaving `rpc`
+   * null and the header on "Connecting…" with no timer) and `recoverConfig()`
+   * would never return, so the "click to retry" box re-entered the same dead
+   * await. Both reads are now bounded.
+   */
+  storageHangs = false
 } = {}) {
   // The popup keeps running after this function returns: its polling loop and
   // async handlers resolve `document` at call time, so the fake globals stay
@@ -132,6 +142,9 @@ export async function loadPopup({
       }
       return realGet(defaults);
     };
+  }
+  if (storageHangs) {
+    chrome.api.storage.local.get = () => new Promise(() => {});
   }
   const dom = buildDom(document);
 

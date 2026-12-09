@@ -372,6 +372,9 @@ export class Aria2RPC {
       params: this._withToken([[uri], { ...options, gid: wanted[i] }])
     }));
     let results;
+    // The reason to attribute to links that the probe proves never landed; see
+    // the catch block below.
+    let timeoutDetail = '';
     try {
       results = await this.call('system.multicall', [calls]);
     } catch (err) {
@@ -382,8 +385,19 @@ export class Aria2RPC {
       // nothing is claimed either way — as does a probe that confirms *nothing*
       // landed: the batch really did fail, and the timeout is the honest message
       // for it (an empty failure list would otherwise surface as "Unknown error").
-      const landed = await this.findAddedGids(wanted);
-      if (!landed.size) throw err;
+      //
+      // The probe is guarded exactly like the single-link path's. The situation
+      // that produced the timeout (an unresponsive daemon) usually makes the
+      // probe fail too, and an unguarded probe then surfaced *its* error — e.g.
+      // "Cannot connect to Aria2 RPC URL" — instead of the timeout that actually
+      // describes the add.
+      const landed = await this.findAddedGids(wanted).catch(() => null);
+      if (!landed || !landed.size) throw err;
+      // A link the probe proves did *not* land has no per-call error struct to
+      // report — the reply that carried it was lost — so it inherits the timeout
+      // that lost it. Without this every such link reported "Unknown error",
+      // which is strictly less useful than the reason we actually have.
+      timeoutDetail = err.message || t('errTimeout');
       results = list.map((_, i) => (landed.has(wanted[i]) ? [wanted[i]] : undefined));
     }
     const gids = [];
@@ -396,7 +410,18 @@ export class Aria2RPC {
         gids.push(row[0]);
         continue;
       }
-      failures.push({ uri: list[i], error: formatRpcErrorDetail(row?.[0] ?? row) });
+      failures.push({
+        uri: list[i],
+        // A row that carries a real error struct reports aria2's own reason.
+        // A row that is *absent* is the reconciled case: the probe proved this
+        // link never landed, and the only reason we have is the timeout that lost
+        // its reply. `formatRpcErrorDetail()` always returns a string (it falls
+        // back to `errUnknown` itself), so it cannot be used as the "no detail"
+        // sentinel — testing the struct directly is what lets the timeout show.
+        error: (row?.[0] ?? row)
+          ? formatRpcErrorDetail(row?.[0] ?? row)
+          : (timeoutDetail || t('errUnknown'))
+      });
     }
     return { gids, failures };
   }

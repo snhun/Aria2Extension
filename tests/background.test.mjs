@@ -293,6 +293,25 @@ const scenarios = {
     const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
     return { resp, calls, requests };
   },
+  // A malformed message must be refused, not read as "clear the task's proxy".
+  // validateProxy() maps every non-string to the empty proxy, which is right for
+  // the options form but wrong for a handler that mutates daemon state: an
+  // absent/null/object proxy used to send an empty all-proxy and answer ok:true,
+  // silently wiping a running task's proxy.
+  proxyNonString: async () => {
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      const result = b.method === 'aria2.tellStatus' ? { status: 'active' } : 'OK';
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result }) };
+    };
+    const answers = [];
+    for (const proxy of [undefined, null, {}, 123, ['http://p:1']]) {
+      const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy }, { id: 'test-extension-id' }, r));
+      answers.push(resp);
+    }
+    return { answers, requests, calls };
+  },
   proxyReadFails: async () => {
     // The live status read fails. That is NOT evidence the task is running, so no
     // unpause may be issued (it would revive a deliberately paused task).
@@ -340,23 +359,23 @@ const scenarios = {
     return { resp, calls, requests };
   },
   proxyChangeOptionSlow: async () => {
-    // changeOption is slower than its own deadline but well under the RPC timeout.
-    // The abort is OUR deadline, so the reply must be a translated timeout, never
-    // the raw DOMException text, and the resume repair must still be attempted.
+    // changeOption misses the handler's own deadline but is well under the RPC
+    // timeout. The abort is OUR deadline, so the reply must be a translated
+    // timeout, never the raw DOMException text, and the resume repair must still
+    // be attempted. The handler budget is the single wall-clock bound for the
+    // whole handler, so the request is cut off by it rather than by a per-step
+    // timer that each step used to reset.
     globalThis.fetch = async (u, i) => {
       const b = JSON.parse(String(i.body));
       requests.push({ url: String(u), body: b });
       if (b.method === 'aria2.changeOption') {
         // Honour the abort signal like a real fetch, so the client's own deadline
         // is what ends the request.
-        await new Promise((resolve, reject) => {
-          const t = setTimeout(resolve, 2600);
+        return new Promise((_, reject) => {
           i.signal?.addEventListener('abort', () => {
-            clearTimeout(t);
             reject(new DOMException('Aborted', 'AbortError'));
           }, { once: true });
         });
-        return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result: 'OK' }) };
       }
       const result = b.method === 'aria2.tellStatus' ? { status: 'active' } : 'OK';
       return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result }) };
@@ -424,6 +443,40 @@ const scenarios = {
     const suggestsDuringHang = suggests;
     await settle(1500);
     return { returned, suggests, suggestsDuringHang, cancelIssued: calls.some(([n]) => n === 'cancel'), requests };
+  },
+  // The watchdog releases the download WHILE downloads.cancel() is in flight, and
+  // the cancel then wins.
+  //
+  // This is the one ordering where the browser copy is dead and the aria2 task is
+  // the only copy left. The interception used to call fallBackToBrowser() here,
+  // which force-removed that task and resumed nothing (holdSuggest is true on this
+  // path), so the file existed nowhere: the download started, then vanished, with
+  // no notification. Reachable whenever the add takes just under the 5s watchdog —
+  // the 3.5s RPC timeout plus a reconciliation probe is enough.
+  suggestReleasedDuringCancel: async () => {
+    let suggests = 0;
+    const listener = listeners.determining[0] ?? listeners.created[0];
+    // downloads.cancel() is what the watchdog races against. Holding it past the
+    // watchdog deadline and then resolving it successfully reproduces the
+    // measured sequence exactly: cancel wins, but the watchdog has already
+    // released the download to the browser in the meantime.
+    Object.assign(globalThis.chrome.downloads, {
+      cancel: async (id) => {
+        calls.push(['cancel', id]);
+        await settle(5200);
+      }
+    });
+    listener(item(11), () => { suggests++; });
+    await settle(6000);
+    return {
+      suggests,
+      cancelIssued: calls.some(([n]) => n === 'cancel'),
+      eraseIssued: calls.some(([n]) => n === 'erase'),
+      // The aria2 task must SURVIVE: it is the only copy of the file.
+      removeIssued: calls.some(([n]) => n === 'remove'),
+      notifications: calls.filter(([n]) => n === 'notify').map(([, title, message]) => ({ title, message })),
+      requests
+    };
   },
   downgradeReferer: async () => ({
     suggests: await fire(15, {
@@ -782,4 +835,30 @@ const methods = (requests) => requests.map((r) => r.body.method);
     'the browser download is handed back rather than cancelled without an aria2 copy');
 }
 
-console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, an unanswerable reconciliation and a stale same-URI task neither invent nor delete a gid, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working, \"Task added\" is announced only once ownership is settled so a fallback never claims success, and an unreadable status is reported as unconfirmed rather than as a definite \"not resumed\")');
+// ------------- a malformed applyTaskProxy message never clears the proxy
+{
+  const r = runScenario('proxyNonString', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  for (const resp of r.answers) {
+    assert.equal(resp.ok, false, 'a non-string proxy is refused rather than treated as "clear it"');
+  }
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.changeOption'), false,
+    'no changeOption is sent, so a running task keeps its proxy');
+}
+
+// ------------------------- the watchdog releasing during a winning cancel
+{
+  const r = runScenario('suggestReleasedDuringCancel', {
+    storage: { interceptEnabled: true, minSizeMB: 10 }
+  });
+  assert.equal(r.cancelIssued, true, 'the browser copy was cancelled');
+  assert.equal(r.eraseIssued, false,
+    'the aria2 task is kept rather than erased: it is the only copy left');
+  assert.equal(r.removeIssued, false,
+    'the aria2 task is never force-removed once the cancel has won — deleting both copies loses the file entirely');
+  // The scenario's message stub has no locale table, so t() returns the key
+  // itself; what matters is that an announcement was made at all.
+  assert.equal(r.notifications.some((n) => n.message === 'notifyAdded'), true,
+    'the surviving aria2 task is announced instead of disappearing silently');
+}
+
+console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, an unanswerable reconciliation and a stale same-URI task neither invent nor delete a gid, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working, \"Task added\" is announced only once ownership is settled so a fallback never claims success, an unreadable status is reported as unconfirmed rather than as a definite \"not resumed\", a non-string proxy in an applyTaskProxy message is refused instead of clearing the task\u2019s proxy, and a watchdog release that races a winning cancel keeps the aria2 copy (the only one left) and announces it instead of deleting both)');

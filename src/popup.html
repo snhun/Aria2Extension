@@ -283,7 +283,12 @@
 
   <div id="toast" role="status" aria-live="polite"></div>
   <div id="connBanner" role="button" tabindex="0" aria-live="polite"></div>
-  <div id="list"></div>
+  <!-- tabindex="-1" so the list itself can receive focus when the last card is
+       removed (see focusWithoutScrolling() in popup.js): a plain <div> is not
+       focusable, so focus would otherwise fall to <body> and a keyboard user
+       would have to tab in from the header again. -1 keeps it out of the tab
+       order, so this is not an extra stop for anyone navigating normally. -->
+  <div id="list" tabindex="-1"></div>
   <div id="dropOverlay" aria-hidden="true"><span data-i18n="dropTorrentHint"></span></div>
 
   <dialog id="proxyDialog" aria-labelledby="proxyDlgTitle">

@@ -537,6 +537,9 @@
   "retryUnavailableMultiFile": {
     "message": "失败的多文件种子任务无法在此重试：扩展只知道各文件的 web seed，重放这些链接只会下载第一个文件。"
   },
+  "retryUnavailableNoSource": {
+    "message": "失败的该任务无法在此重试：aria2 未能给出它的源链接（常见原因是磁力链接的元数据一直没解析成功），因此没有可重放的目标。请删除后重新添加链接。"
+  },
   "toastAddedMany": {
     "message": "已将 $1 个链接加入 Aria2 队列。",
     "placeholders": {

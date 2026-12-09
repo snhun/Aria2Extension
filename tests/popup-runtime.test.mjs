@@ -341,6 +341,43 @@ async function tick(ms = 5) {
   env.close();
 }
 
+// A failed task with NO recoverable source must explain itself too. Only the
+// multi-file case used to be described, so this class of card showed neither a
+// Retry button, nor a clickable name, nor any sentence — the exact dead end the
+// explanation exists to prevent.
+{
+  const env = await loadPopup({
+    rpcHandler: sequence([dashboard({
+      stopped: [task('nosrc', {
+        status: 'error',
+        errorCode: '1',
+        // aria2 answered with no files at all: nothing to replay.
+        files: [],
+        dir: '/downloads'
+      })]
+    })]),
+    // The detail request also answers with nothing usable.
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return [[{ files: [] }]];
+      if (body.method === 'system.multicall') {
+        return dashboard({
+          stopped: [task('nosrc', {
+            status: 'error', errorCode: '1', files: [], dir: '/downloads'
+          })]
+        });
+      }
+      return 'OK';
+    }
+  });
+  await tick(); await tick(); await tick();
+  const card = cardFor(env.dom.list, 'nosrc');
+  assert.equal(card.getAttribute('aria-description'), 'retryUnavailableNoSource',
+    'a failed task with no source is explained, not left as a bare error code');
+  const retry = readCard(card).buttons.find((b) => b.act === 'retry');
+  assert.equal(retry.display, 'none', 'and it still offers no Retry button');
+  env.close();
+}
+
 // A magnet anywhere in a multi-file set keeps the task retryable, and compaction
 // must still find it without keeping every entry.
 {
@@ -1750,4 +1787,30 @@ async function tick(ms = 5) {
   env.close();
 }
 
-console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, an unconfirmed proxy change being reported as such instead of claimed as applied, a retry whose reply was lost being reconciled rather than reported as failed (so the duplicate guard still arms), a huge file list not being retained in the detail cache while the multi-file and magnet decisions keep working, an unreadable config never talking to a guessed daemon (batch paste and torrent drop included) and recovering on its own once storage works again, a proxy dialog that performs only what its button says after the task changed underneath it, keyboard focus staying in the list when a card disappears, and malformed RPC payload tolerance)');
+// ------------------- a storage read that never settles cannot kill the page
+//
+// A hung storage.local.get never rejects, so nothing but an explicit timeout ends
+// it. Before the bound was added the init loop awaited for ever: rpc stayed null,
+// the header sat on "Connecting..." and no timer was ever armed, so the popup was
+// dead until it was closed and reopened. The bound turns it into an ordinary
+// "config unreadable" state, which at least renders a retryable error box and
+// keeps the polling loop alive.
+{
+  const env = await loadPopup({
+    storageHangs: true,
+    rpcHandler: sequence([dashboard({ active: [task('a1')] })])
+  });
+  // Each read is bounded at 3s: the init read, then the first poll's recovery
+  // read. Give both enough time to time out and the error state to render.
+  await settle(7000);
+  assert.equal(env.dom.list.children.length > 0, true,
+    'a hung config read still ends in a rendered state instead of an empty, dead popup');
+  assert.notEqual(env.dom.globalStat.textContent, '',
+    'the header reports the unreadable config instead of staying blank for ever');
+  assert.equal(env.requests.length, 0,
+    'no RPC is issued against a guessed endpoint while the config is unreadable');
+  assert.equal(env.pendingTimers() > 0, true,
+    'the polling timer is still armed, so the popup can recover on its own');
+  env.close();
+}
+console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, an unconfirmed proxy change being reported as such instead of claimed as applied, a retry whose reply was lost being reconciled rather than reported as failed (so the duplicate guard still arms), a huge file list not being retained in the detail cache while the multi-file and magnet decisions keep working, an unreadable config never talking to a guessed daemon (batch paste and torrent drop included) and recovering on its own once storage works again, a proxy dialog that performs only what its button says after the task changed underneath it, keyboard focus staying in the list when a card disappears, a storage read that never settles being bounded instead of leaving a dead popup with no timer, and malformed RPC payload tolerance)');

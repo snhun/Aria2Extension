@@ -625,6 +625,38 @@ assert.match(String(captured[0].body.params[2].gid), /^[0-9a-f]{16}$/,
   assert.deepEqual(batch.gids, [chosen[0]], 'the link the probe found is reported as added');
   assert.deepEqual(batch.failures.map((f) => f.uri), ['https://a/2'],
     'the link that really did not land is the only one kept in the box');
+  assert.notEqual(batch.failures[0].error, 'errUnknown',
+    'a link the probe proves never landed reports the timeout that lost it, not "Unknown error"');
+}
+
+{
+  // A probe that cannot answer must not replace the original timeout with its own
+  // error. The situation that produced the timeout (an unresponsive daemon)
+  // usually makes the probe fail too, and surfacing the probe's transport error
+  // ("Cannot connect to Aria2 RPC URL") hides what actually happened to the add.
+  const client = new Aria2RPC(RPC_URL, '', 500);
+  let probeCount = 0;
+  installFetch((entry) => {
+    const body = entry.body;
+    if (body.method === 'system.multicall') {
+      const batch = body.params[0];
+      if (batch.every((c) => c.methodName === 'aria2.addUri')) {
+        return new Promise((_, reject) => {
+          entry.init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+      }
+      // The probe itself fails.
+      probeCount++;
+      return new Promise((_, reject) => {
+        entry.init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+    }
+    return resultResponse('OK');
+  });
+  const unknownBatch = await capture(client.addUriList(['https://a/1', 'https://a/2']));
+  assert.equal(probeCount, 1, 'the batch add still probes once');
+  assert.equal(unknownBatch.error?.message, 'errTimeout',
+    'an unanswerable probe keeps the add\'s own timeout instead of reporting the probe\'s failure');
 }
 
 {
@@ -649,4 +681,4 @@ assert.match(String(captured[0].body.params[2].gid), /^[0-9a-f]{16}$/,
 uninstallFetch();
 assert.equal(globalThis.fetch, realFetch, 'the global fetch is restored when the suite finishes');
 
-console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, four-call multicall payload with shared task field list, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, independent multi-link add as one addUri per link with each refused link reason preserved, batched on-demand file-detail lookup with per-call fault tolerance, single-request bulk removal with per-call failure tolerance, stopped-record listing, the remaining task-level method parameter shapes, and the reconciled add paths — a lost reply resolved by probing the chosen gid, a lost reply aria2 confirms never landed reported as a failure, an unanswerable probe that invents nothing, a refusal that is never probed, the batch path naming one gid per link and reconciling a lost multicall with a single probe, and a torrent upload reconciled the same way)');
+console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, four-call multicall payload with shared task field list, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, independent multi-link add as one addUri per link with each refused link reason preserved, batched on-demand file-detail lookup with per-call fault tolerance, single-request bulk removal with per-call failure tolerance, stopped-record listing, the remaining task-level method parameter shapes, and the reconciled add paths — a lost reply resolved by probing the chosen gid, a lost reply aria2 confirms never landed reported as a failure, an unanswerable probe that invents nothing, a refusal that is never probed, the batch path naming one gid per link and reconciling a lost multicall with a single probe, a link the probe proves never landed reporting the timeout that lost it rather than \"Unknown error\", an unanswerable probe keeping the add\u2019s own timeout instead of the probe\u2019s failure, and a torrent upload reconciled the same way)');

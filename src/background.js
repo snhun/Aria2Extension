@@ -17,7 +17,7 @@ import {
   hasCookiePermission
 } from './lib/ext.js';
 import { t } from './lib/i18n.js';
-import { Aria2RPC, makeClientGid } from './lib/rpc.js';
+import { Aria2RPC } from './lib/rpc.js';
 
 let cachedCfg = null;
 let cfgPromise = null;
@@ -42,6 +42,14 @@ const RESUME_BUDGET_MS = 1200;
 // The repair (unpause) gets at least this long even when the polling loop has
 // consumed the whole budget: it is the operation that actually fixes the task.
 const REPAIR_MIN_MS = 400;
+// One wall-clock budget for the whole `applyTaskProxy` handler: the status read
+// and the option change draw from it, and the resume repair is allowed a
+// guaranteed window *after* it. The total must stay comfortably under the popup's
+// SEND_MESSAGE_TIMEOUT_MS (8000), because that is the point at which the popup
+// gives up and reports a failure the worker may still be completing. Worst case
+// here is HANDLER_BUDGET_MS (status) + REPAIR_MIN_MS (option floor) +
+// 2 * RESUME_BUDGET_MS (repair loop + unpause probe) = 5.8s.
+const HANDLER_BUDGET_MS = 3000;
 // Hard ceiling on how long `onDeterminingFilename` may hold the browser's download
 // pipeline open. Must exceed the RPC timeout (3.5s) so a merely slow daemon still
 // gets its answer, and stay well under the point where a user would call the
@@ -448,6 +456,14 @@ async function ensureResumed(client, gid, deadline = Date.now() + RESUME_BUDGET_
 
 async function handleApplyTaskProxy({ gid, proxy }) {
   if (typeof gid !== 'string' || !gid) throw new Error(t('errBadRpcResponse'));
+  // A non-string `proxy` must be *rejected*, not read as "clear the proxy".
+  // `validateProxy()` maps every non-string to the empty proxy, which is the
+  // right rule for the options form (there is nothing to write) but wrong for a
+  // handler that mutates daemon state: a malformed `{type:'applyTaskProxy', gid}`
+  // message used to send `all-proxy: ''` and answer `{ok:true}`, silently wiping
+  // a running task's proxy. `popup.js` happens to guard this on its own side, but
+  // a mutation must not depend on its caller having done so.
+  if (typeof proxy !== 'string') throw new Error(t('errInvalidProxy'));
   const check = validateProxy(proxy);
   if (!check.ok) throw new Error(t(check.errorKey));
 
@@ -467,13 +483,30 @@ async function handleApplyTaskProxy({ gid, proxy }) {
   // disabled, so it gets one wall-clock budget that covers every request it
   // makes — not a budget per helper. A single hung `getStatus` would otherwise
   // stall the UI for its own RPC timeout before ensureResumed() even started.
-  const deadline = Date.now() + RESUME_BUDGET_MS;
+  //
+  // This has to be a real deadline that later steps *consume*, not one each step
+  // resets. It used to be passed as `Math.max(deadline, Date.now() + BUDGET)`,
+  // which always evaluates to the second operand — so every step got a fresh
+  // budget and the measured worst case ran to ~2.8s (and ~8.2s with a hung status
+  // read plus a slow config read), past the popup's own 8s sendMessage timeout.
+  // The popup then reported "save failed" while the worker was still going.
+  const deadline = Date.now() + HANDLER_BUDGET_MS;
+  const remaining = () => Math.max(0, deadline - Date.now());
+  // The resume repair is the step that actually fixes a parked task, so it must
+  // never be skipped just because the two pre-calls consumed the budget: that is
+  // how the popup ended up telling the user "could not be resumed automatically,
+  // please resume it manually" for a task that had been running the whole time
+  // (and pressing Resume on an active task is an aria2 error). It therefore gets
+  // a guaranteed window of its own *after* the deadline, which still keeps the
+  // handler's total bounded at HANDLER_BUDGET_MS + RESUME_BUDGET_MS = 5.2s, well
+  // inside the popup's 8s sendMessage timeout.
+  const resumeDeadline = () => Math.max(deadline, Date.now() + RESUME_BUDGET_MS);
   const controller = new AbortController();
   const { signal } = controller;
   // A per-request signal alone does not bound the handler: each request would
   // still sit through its own RPC timeout before the budget was re-checked. The
   // timer is what actually cuts a hung aria2 off at the deadline.
-  const timer = setTimeout(() => controller.abort(), RESUME_BUDGET_MS);
+  const timer = setTimeout(() => controller.abort(), HANDLER_BUDGET_MS);
   try {
     const before = await rpc.getStatus(gid, signal).catch(() => null);
     // An unreadable status is NOT evidence that the task is running. Falling back
@@ -491,15 +524,20 @@ async function handleApplyTaskProxy({ gid, proxy }) {
     // read the status, but still apply the option" branch below unreachable on
     // exactly the timeout path that motivates it.
     const apply = new AbortController();
-    const applyTimer = setTimeout(() => apply.abort(), Math.max(REPAIR_MIN_MS, RESUME_BUDGET_MS));
+    // Bounded by what is *left* of the handler budget, with `REPAIR_MIN_MS` as a
+    // floor so the option change is never skipped entirely on a slow daemon.
+    const applyTimer = setTimeout(
+      () => apply.abort(),
+      Math.min(HANDLER_BUDGET_MS, Math.max(REPAIR_MIN_MS, remaining()))
+    );
     // Whether the option was actually applied. A timeout here is *not* a refusal:
-    // `applyTimer` (1.2s) is shorter than the RPC's own timeout (3.5s), so any
-    // daemon that takes between the two has already received and applied
-    // `changeOption` — only the reply was cut off. aria2 pauses the group while it
-    // swaps `all-proxy`, so rejecting here skipped the resume repair on exactly
-    // the path that needs it and left a running task parked while the popup said
-    // "save failed". The timeout therefore falls through to the same
-    // "applied, but not confirmed" result the unreadable-status path returns.
+    // `applyTimer` is shorter than the RPC's own timeout (3.5s), so any daemon
+    // that takes between the two has already received and applied `changeOption`
+    // — only the reply was cut off. aria2 pauses the group while it swaps
+    // `all-proxy`, so rejecting here skipped the resume repair on exactly the path
+    // that needs it and left a running task parked while the popup said "save
+    // failed". The timeout therefore falls through to the same "applied, but not
+    // confirmed" result the unreadable-status path returns.
     let optionApplied = true;
     try {
       await rpc.changeOption(gid, { 'all-proxy': check.value }, apply.signal);
@@ -538,9 +576,7 @@ async function handleApplyTaskProxy({ gid, proxy }) {
     // unknown. Pressing Resume on an active task is an aria2 error, so that
     // advice can be actively wrong.
     if (!optionApplied) {
-      const repaired = wasActive
-        ? await ensureResumed(rpc, gid, Math.max(deadline, Date.now() + RESUME_BUDGET_MS))
-        : false;
+      const repaired = wasActive ? await ensureResumed(rpc, gid, resumeDeadline()) : false;
       return { proxy: check.value, resumed: repaired, unconfirmed: true };
     }
     // The status could not be read, so nothing was observed: aria2 pauses the
@@ -552,17 +588,10 @@ async function handleApplyTaskProxy({ gid, proxy }) {
     // `unconfirmed` for exactly this "we observed nothing" state; this one has to
     // agree.
     if (!before) return { proxy: check.value, resumed: false, unconfirmed: true };
-    // `ensureResumed` gets a floor of its own, exactly like the repair does. The
-    // shared deadline is taken *before* `getStatus`, so on a slow-but-healthy
-    // daemon (600ms per call is ordinary for the remote setup the README
-    // advertises) the two pre-calls consume the whole 1.2s budget and
-    // `ensureResumed` returns at its first `remaining() <= 0` check without ever
-    // reading the status. The popup then told the user "could not be resumed
-    // automatically, please resume it manually" for a task that was running the
-    // whole time — and pressing Resume on an active task is an aria2 error.
-    // Budgeting exists to bound an *unresponsive* daemon, not to refuse to look.
-    const resumeDeadline = Math.max(deadline, Date.now() + RESUME_BUDGET_MS);
-    const resumed = wasActive ? await ensureResumed(rpc, gid, resumeDeadline) : true;
+    // `ensureResumed` gets the same guaranteed floor as the repair above; see
+    // `resumeDeadline()`. Budgeting exists to bound an *unresponsive* daemon, not
+    // to refuse to look.
+    const resumed = wasActive ? await ensureResumed(rpc, gid, resumeDeadline()) : true;
     return { proxy: check.value, resumed };
   } finally {
     clearTimeout(timer);
@@ -650,6 +679,16 @@ async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecke
   }
 
   markHandled(item.id);
+  // Ownership is settled the moment the watchdog releases the download: the
+  // browser is already running it, so anything this function does from here on
+  // can only make things worse. Bailing *before* the pause/dispatch matters
+  // because `ensureConfig()` (up to 5s) + `addUri` (3.5s) + a reconciliation probe
+  // (3.5s) can outlast the 5s watchdog by seconds — the old order created an
+  // aria2 task and then force-removed it, which cost the daemon a real download
+  // attempt (partial file, `.aria2` control file, bandwidth racing the browser
+  // copy) and, if that cleanup failed, left two copies of the file with no
+  // notification either way.
+  if (isReleased?.()) return false;
   const targetUrl = item.finalUrl || item.url;
 
   if (!holdSuggest) {
@@ -679,11 +718,19 @@ async function interceptDownload(item, parsedUrl, holdSuggest = false, prechecke
       // the release it performed would then be undone by the `erase()` below: the
       // download starts (resumed by the watchdog) and immediately vanishes. The
       // earlier check cannot see that, because it runs before the await.
+      //
+      // This branch must NOT fall back to the browser. It is not the same
+      // situation as the pre-cancel check above: `cancel()` has already won, so
+      // the browser copy is dead and the aria2 task is the only copy left.
+      // Dropping the aria2 task here deleted the file from both sides at once —
+      // the download started (the watchdog's `suggest()`), then vanished, with no
+      // notification at all. Keep the aria2 task and report it as the success it
+      // is: this is exactly what the interception was for. `resume()` is not an
+      // alternative, because the item was cancelled rather than paused and
+      // `downloads.resume` only revives a `downloads.pause`.
       if (isReleased?.()) {
-        // The record is already gone, so there is nothing to hand back; just make
-        // sure the aria2 copy is not left alongside it.
-        await fallBackToBrowser(item, gid, holdSuggest);
-        return false;
+        notifyAdded(label);
+        return true;
       }
       await ext.downloads.erase({ id: item.id }).catch(() => {});
       // Ownership is settled: only now is the task really aria2's, so only now is

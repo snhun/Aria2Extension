@@ -537,6 +537,9 @@
   "retryUnavailableMultiFile": {
     "message": "A failed multi-file torrent cannot be re-queued from here: only its per-file web seeds are known, and replaying those would download just the first file."
   },
+  "retryUnavailableNoSource": {
+    "message": "A failed task cannot be re-queued from here: aria2 reported no source link for it (a magnet whose metadata never parsed is the usual cause), so there is nothing to replay. Delete it and add the link again."
+  },
   "toastAddedMany": {
     "message": "Added $1 links to the Aria2 queue.",
     "placeholders": {

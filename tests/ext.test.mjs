@@ -296,6 +296,23 @@ assert.deepEqual([...parseExcludedDomains('example.com // note; other.com')], ['
 assert.deepEqual([...parseExcludedDomains('a.com ; # tail, c.com')], ['a.com'],
   'the rule before the comment survives, and nothing inside the comment becomes a rule');
 
+// A comma inside a URL's own path or query is content, not a separator. Splitting
+// it produced a live rule out of the tail, so a host the user never named silently
+// stopped being intercepted — the same defect the comment strip above fixes,
+// reached through a different door.
+assert.deepEqual([...parseExcludedDomains('https://tracker.example/report?ids=a,b.example.com')],
+  ['tracker.example'],
+  'a comma inside a URL query adds no rule for the text after it');
+assert.deepEqual([...parseExcludedDomains('https://a.com/x?y=1,2')], ['a.com'],
+  'a comma in a URL query does not become a numeric "host" rule');
+assert.deepEqual([...parseExcludedDomains('https://a.com/x,y')], ['a.com'],
+  'a comma in a URL path does not split the line either');
+// ...while a comma between two plain hosts or two bare URLs is still a separator.
+assert.deepEqual([...parseExcludedDomains('a.com,b.com')], ['a.com', 'b.com'],
+  'a comma between two bare hosts is still a separator');
+assert.deepEqual([...parseExcludedDomains('https://a.com,https://b.com')], ['a.com', 'b.com'],
+  'a comma between two scheme-only URLs is still a separator');
+
 // ------------------------------------------------------ excluded host matching
 const excl = parseExcludedDomains('example.com\nsub.test.com\n127.0.0.1');
 assert.equal(isHostExcluded(excl, 'example.com'), true, 'an excluded host is excluded');
@@ -671,4 +688,4 @@ globalThis.chrome.permissions = undefined;
 assert.equal(await browserBound.hasCookiePermission(), false, 'hasCookiePermission() returns false when the API does not exist');
 delete globalThis.chrome;
 
-console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected, percent-encoded passwords preserved for aria2 to decode, explicit default ports kept, IPv6 brackets kept), poll-interval and min-size clamping at every documented boundary (with negatives and non-numeric values rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, a comma inside a trailing comment never becoming a live rule, the single config reader propagating a storage failure instead of substituting defaults, browser-storage/permission wrappers and the i18n key fallback)');
+console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected, percent-encoded passwords preserved for aria2 to decode, explicit default ports kept, IPv6 brackets kept), poll-interval and min-size clamping at every documented boundary (with negatives and non-numeric values rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, a comma inside a trailing comment or inside a URL\u2019s own path/query never becoming a live rule (while a comma between two bare hosts or two scheme-only URLs still separates them), the single config reader propagating a storage failure instead of substituting defaults, browser-storage/permission wrappers and the i18n key fallback)');

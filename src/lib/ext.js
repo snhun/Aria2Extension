@@ -137,8 +137,24 @@ export function parseExcludedDomains(text = '') {
       .replace(/(^|\s)(?:#|\/\/).*$/, '')
       .trim();
     if (!withoutComment) continue;
-    // Bracketed IPv6 literals contain no comma, so a plain split is safe here.
-    for (const part of withoutComment.split(/[,;]/)) lines.push(part);
+    // Bracketed IPv6 literals contain no comma, so a plain split is safe for
+    // them — but a comma inside a URL's path or query is ordinary content, not a
+    // separator. Splitting it produced a live rule out of the tail:
+    // `https://tracker.example/report?ids=a,b.example.com` silently added
+    // `b.example.com`, and `https://a.com/x?y=1,2` added `2`, so hosts the user
+    // never named stopped being intercepted. That is the same defect the comment
+    // strip above fixes, reached through a different door.
+    //
+    // A first part that is an absolute URL *with a path or query* therefore keeps
+    // the rest of the line whole: everything after `scheme://host` is that URL's
+    // own content. The pinned cases are unaffected — `a.com,b.com` and
+    // `https://a.com,https://b.com` both have no `/ ? #` after the authority, so
+    // they still split into separate rules.
+    const parts = withoutComment.split(/[,;]/);
+    if (parts.length > 1 && /^[a-z][a-z0-9+.-]*:\/\/[^/?#]+[/?#]/i.test(parts[0].trim())) {
+      parts.length = 1;
+    }
+    for (const part of parts) lines.push(part);
   }
   for (const raw of lines) {
     let s = raw.trim().toLowerCase();

@@ -317,9 +317,16 @@ function getTaskName(task) {
   return typeof task.gid === 'string' ? task.gid : String(task.gid ?? '');
 }
 
-// How many gids one detail request may cover. Bounds the multicall size while
-// staying well above the 60 rows the popup can render.
-const DETAIL_BATCH_SIZE = 50;
+// How many gids one detail request may cover.
+//
+// The popup can order up to 80 rows: 20 active, up to 40 waiting (the head and
+// tail windows in `fetchDashboard()` can each return 20 and are deduped), and 20
+// stopped. The cap must therefore sit above that, or a gid near the end of a full
+// list is never asked in this poll. That is not a correctness bug — a satisfied
+// gid drops out of `needDetail`, so the tail is reached on a later poll — but it
+// delays the name and the Retry button of exactly the cards a busy queue pushes
+// last. Bounding the multicall still matters: this is one request per poll.
+const DETAIL_BATCH_SIZE = 96;
 
 /**
  * Reduce a `files` answer to the parts the card actually reads.
@@ -427,13 +434,17 @@ function applyCardBusy(ref, busy) {
  */
 function applyActionLabels(ref) {
   const name = ref.name || ref.gid;
-  // The toggle verb depends on the status: the button starts hidden and without
-  // any text for a finished task, so fall back to the label the *current* status
-  // would give it rather than skipping the button (which left it unlabelled).
+  // A terminal-status card hides the toggle and clears its text (see the status
+  // block in updateTaskNode). Labelling it anyway produced a hidden control
+  // announced as "Pause: file.bin" for a finished download — and the fallback
+  // that re-derived "Pause" from the *cleared* text contradicted the comment that
+  // explains why the text is cleared. A hidden control has nothing to label, so
+  // skip it instead.
+  const toggleVisible = ref.toggleBtn.style.display !== 'none';
   const toggleLabel = ref.toggleBtn.textContent
     || (ref.status === 'paused' ? labels.btnResume : labels.btnPause);
   for (const [btn, label] of [
-    [ref.toggleBtn, toggleLabel],
+    [toggleVisible ? ref.toggleBtn : null, toggleLabel],
     [ref.retryBtn, labels.btnRetry],
     [ref.delBtn, labels.btnDelete]
   ]) {
@@ -459,6 +470,42 @@ const MAX_TORRENT_BYTES = 8 * 1024 * 1024;
 // The worker's proxy handler budgets itself at ~1.2s per request with a 3.5s
 // RPC timeout, so a reply that takes longer than this is not coming.
 const SEND_MESSAGE_TIMEOUT_MS = 8000;
+
+// A `storage.local.get()` that never settles is the one failure that takes the
+// whole page down: `recoverConfig()` is the only way back from
+// `configKnown === false`, and the init loop is the only way to build the first
+// client — a hung read there leaves the popup on "Connecting…" for ever with no
+// timer, no error box and no working retry. The background bounds the same read
+// for the same reason (see CONFIG_READ_TIMEOUT_MS in background.js).
+const CONFIG_READ_TIMEOUT_MS = 3000;
+
+/**
+ * `readConfig()`, bounded in time.
+ *
+ * Resolves `{ cfg }` on success, `{ cfg: null, timedOut: true }` when the read
+ * never settled, and `{ cfg: null, timedOut: false }` when it rejected.
+ *
+ * The distinction matters because the two failure modes need opposite handling:
+ * a *rejection* is often transient (profile not ready, lock contention) and is
+ * worth retrying, while a *hang* will simply hang again — retrying it multiplied
+ * the page's dead time by the retry count (3 × 5s at init) for no chance of
+ * success. Callers stop retrying as soon as `timedOut` is set.
+ */
+async function readConfigBounded() {
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve('__timeout__'), CONFIG_READ_TIMEOUT_MS);
+  });
+  try {
+    const result = await Promise.race([readConfig(), timeout]);
+    if (result === '__timeout__') return { cfg: null, timedOut: true };
+    return { cfg: result, timedOut: false };
+  } catch {
+    return { cfg: null, timedOut: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Reject if `promise` has not settled within `ms`.
@@ -632,7 +679,9 @@ function createTaskNode(gid) {
     // `false` for the retry button that starts hidden), so the first render does
     // not "write" a default over an identical default.
     sizeText: '', sizeTitle: '', speedText: '', scaleStr: '0.0000', errorMessage: '', seeding: false,
-    retryBlocked: false, description: '',
+    // `retryBlocked` is the *reason key* ('' when retry is available), so the
+    // explanation can differ per cause instead of naming only the multi-file one.
+    retryBlocked: '', description: '',
     uris: [], retryOut: '', retryDir: '', canRetry: false, proxyMode: 'none',
     // The gid the last retry queued, or '' when nothing is pending. The guard
     // must lift once that re-queued download is gone, otherwise the card stays
@@ -746,9 +795,18 @@ function updateTaskNode(ref, task) {
         : []));
   ref.uris = uris;
   const canRetry = uris.length > 0;
-  // Tell the user why a failed multi-file torrent cannot be retried, rather than
-  // leaving them with a missing button and no explanation.
-  const retryBlocked = status === 'error' && !canRetry && fileCount > 1;
+  // Tell the user why a failed task cannot be retried, rather than leaving them
+  // with a missing button and no explanation. The two reasons are different and
+  // must not be conflated: a multi-file torrent has *only* per-file web seeds, so
+  // replaying them would download just the first file; a task with no recoverable
+  // source at all (aria2 could not answer its `files`, or answered with none — a
+  // magnet whose metadata never parsed is the realistic case) has nothing to
+  // replay. Reporting only the multi-file case left that second class of card with
+  // no Retry button, no name click and no sentence, i.e. the exact outcome this
+  // explanation exists to prevent.
+  const retryBlockedReason = status !== 'error' || canRetry
+    ? ''
+    : (fileCount > 1 ? 'retryUnavailableMultiFile' : 'retryUnavailableNoSource');
   // live = edit the running task through aria2.changeOption;
   // retry = re-queue the failed task through the chosen proxy.
   const proxyMode = EDITABLE_STATUSES.has(status) ? 'live' : (canRetry ? 'retry' : 'none');
@@ -780,7 +838,7 @@ function updateTaskNode(ref, task) {
     ref.canRetry = showRetry;
     ref.retryBtn.style.display = showRetry ? '' : 'none';
   }
-  ref.retryBlocked = retryBlocked;
+  ref.retryBlocked = retryBlockedReason;
 
   const isEditable = proxyMode !== 'none';
   const nameChanged = ref.name !== name;
@@ -791,10 +849,17 @@ function updateTaskNode(ref, task) {
     ref.nameEl.textContent = name;
     ref.card.setAttribute('aria-label', name);
   }
+  // The tooltip and the role/class decoration are two different dependencies, so
+  // they get two different guards. Sharing one `nameChanged || modeChanged` wrote
+  // all six attributes on a name-only change, where four of them (className,
+  // data-act, tabindex, role) depend on `isEditable` alone and were no-ops — this
+  // file measures every DOM write, so a mixed guard defeats its own accounting.
   if (nameChanged || modeChanged) {
     ref.nameEl.title = isEditable
       ? t(proxyMode === 'retry' ? 'taskProxyRetryTooltip' : 'taskProxyTooltip', name)
       : name;
+  }
+  if (modeChanged) {
     ref.nameEl.className = isEditable ? 'name editable' : 'name';
     if (isEditable) {
       ref.nameEl.dataset.act = 'proxy';
@@ -902,7 +967,7 @@ function updateTaskNode(ref, task) {
   // and the card kept the bare error code — leaving a failed multi-file torrent
   // with neither a Retry button nor the sentence explaining why. Its own memo key
   // is enough to keep this cheap.
-  const sizeTitle = ref.retryBlocked ? t('retryUnavailableMultiFile') : errorMessage;
+  const sizeTitle = ref.retryBlocked ? t(ref.retryBlocked) : errorMessage;
   if (ref.sizeTitle !== sizeTitle) {
     ref.sizeTitle = sizeTitle;
     ref.sizeEl.title = sizeTitle;
@@ -911,7 +976,7 @@ function updateTaskNode(ref, task) {
   // why a failed multi-file torrent has no Retry button. The explanation is also
   // exposed as the card's accessible description, which every assistive technology
   // announces with the group it belongs to.
-  const description = ref.retryBlocked ? t('retryUnavailableMultiFile') : '';
+  const description = ref.retryBlocked ? t(ref.retryBlocked) : '';
   if (ref.description !== description) {
     ref.description = description;
     if (description) ref.card.setAttribute('aria-description', description);
@@ -979,9 +1044,19 @@ function showMessageState(text, isErr = false, onActivate = null) {
       onActivate();
     });
   }
+  // A card that held focus is about to be torn down with the rest of the list.
+  // Without this, focus fell to `<body>` and a keyboard user had to tab in from
+  // the header again after the list emptied — the same loss `renderList()`
+  // compensates for when only some cards go away.
+  const active = document.activeElement;
+  const heldFocus = Boolean(active) && active !== document.body && dom.list.contains(active);
   dom.list.replaceChildren(box);
   // Attached first, then filled: see the comment above.
   box.textContent = text;
+  if (heldFocus) {
+    if (!onActivate && !box.hasAttribute('tabindex')) box.setAttribute('tabindex', '-1');
+    focusWithoutScrolling(box);
+  }
 }
 
 /**
@@ -994,13 +1069,24 @@ function showMessageState(text, isErr = false, onActivate = null) {
  * after each one, and a screen-reader user loses the position cue entirely.
  *
  * The replacement is the nearest surviving card in the same list, or the list
- * container itself (which is focusable through its `tabindex="-1"`), so focus
- * never escapes the region the user was working in.
+ * container itself, so focus never escapes the region the user was working in.
+ *
+ * Both targets are plain `<div>`s, so they are NOT focusable by default and
+ * `focus()` on them is a no-op that leaves focus on `<body>` — which is exactly
+ * what the previous version did: it tested `target.tabIndex === undefined`, but
+ * `HTMLElement.tabIndex` is a `long` IDL attribute and is always a number (-1
+ * when the attribute is absent), so the assignment could never run. The
+ * `tabindex="-1"` attribute is therefore set for real here; `-1` keeps the node
+ * out of the tab order while still making it programmatically focusable.
  */
 function focusWithoutScrolling(target) {
   if (!target) return;
   try {
-    if (target.tabIndex === undefined) target.tabIndex = -1;
+    if (typeof target.tabIndex === 'number' && target.tabIndex >= 0) {
+      // Already in the tab order (a card's own control): leave it alone.
+    } else if (!target.hasAttribute?.('tabindex')) {
+      target.setAttribute('tabindex', '-1');
+    }
     target.focus();
   } catch {}
 }
@@ -1090,12 +1176,13 @@ function setStatDisplay(key, textFactory, isOffline = false) {
 async function recoverConfig() {
   let cfg = null;
   for (let attempt = 0; attempt < 2 && !isClosing; attempt++) {
-    try {
-      cfg = await readConfig();
-      break;
-    } catch {
-      cfg = null;
-    }
+    // Bounded: a hung `storage.local.get()` never rejects, so without the timeout
+    // this loop would await for ever, `refreshOnce` would never reach its
+    // `finally`, and the popup would sit on "settings unavailable" with no timer
+    // and a retry box whose click re-enters the same dead await.
+    const read = await readConfigBounded();
+    cfg = read.cfg;
+    if (cfg || read.timedOut) break;
   }
   if (!cfg) return false;
   currentCfg = cfg;
@@ -1169,36 +1256,17 @@ async function refreshOnce() {
     flushRefreshWaiters();
     return;
   }
-  // Never poll a guessed endpoint: it would render another daemon's queue (the
-  // default setup is a local aria2 on 127.0.0.1:6800) as if it were the user's,
-  // and the cards' buttons act on it.
-  //
-  // This must re-read storage rather than latch for the life of the page. The
-  // early return used to sit *before* the try/finally, so it never reached
-  // `scheduleNext()`: after one unreadable read no timer existed at all, the
-  // "click to retry" box called `triggerRefresh()` into an identical message
-  // that was memoised away, and even a later successful `storage.set` (which does
-  // build a fresh client) produced no request. A transient hiccup therefore
-  // pinned the popup on "settings unavailable" until it was closed and reopened.
-  if (!configKnown) {
-    const recovered = await recoverConfig();
-    if (isClosing) {
-      flushRefreshWaiters();
-      return;
-    }
-    if (!recovered) {
-      showMessageState(t('errConfigUnavailable'), true, () => triggerRefresh());
-      setStatDisplay('offline', () => t('popupDisconnected'), true);
-      // Back off like any other failure: retrying the read on every tick of a
-      // 1.5s interval would hammer a storage area that is already unhappy. A
-      // click on the box goes through `triggerRefresh()`, which resets this.
-      consecutiveFails++;
-      flushRefreshWaiters();
-      scheduleNext();
-      return;
-    }
-    setStatDisplay('offline', () => t('popupConnecting'), true);
-  }
+  // Claim the slot *before* any await. It used to be set after the config-recovery
+  // await below, so while that read was in flight the guard still read `false` and
+  // a second run could enter: a visibility change or a click on the "settings
+  // unavailable" box landing on the same tick as the scheduled timer started two
+  // overlapping polls. That broke three things at once — `pollAbort` is a single
+  // slot, so `abortInFlightPoll()` could cancel only one of them and the orphan
+  // kept polling a swapped-away endpoint; `isPolling` was cleared by whichever
+  // run's `finally` ran first; and that `finally` drains `refreshWaiters`, so an
+  // action handler awaiting `triggerRefresh()` was released before *its* poll had
+  // finished — re-enabling the card inside exactly the double-click window the
+  // busy guard exists to close.
   isPolling = true;
   needImmediateRefresh = false;
   clearTimeout(pollTimer);
@@ -1207,6 +1275,39 @@ async function refreshOnce() {
   pollAbort = controller;
 
   try {
+    // Never poll a guessed endpoint: it would render another daemon's queue (the
+    // default setup is a local aria2 on 127.0.0.1:6800) as if it were the user's,
+    // and the cards' buttons act on it.
+    //
+    // This must re-read storage rather than latch for the life of the page. The
+    // early return used to sit *before* the try/finally, so it never reached
+    // `scheduleNext()`: after one unreadable read no timer existed at all, the
+    // "click to retry" box called `triggerRefresh()` into an identical message
+    // that was memoised away, and even a later successful `storage.set` (which
+    // does build a fresh client) produced no request. A transient hiccup
+    // therefore pinned the popup on "settings unavailable" until it was closed
+    // and reopened. It now lives *inside* the try so every early return still
+    // runs the `finally` that re-arms the timer and releases the waiters.
+    if (!configKnown) {
+      const recovered = await recoverConfig();
+      if (isClosing || controller.signal.aborted) return;
+      if (!recovered) {
+        showMessageState(t('errConfigUnavailable'), true, () => triggerRefresh());
+        setStatDisplay('offline', () => t('popupDisconnected'), true);
+        // Back off like any other failure: retrying the read on every tick of a
+        // 1.5s interval would hammer a storage area that is already unhappy. A
+        // click on the box goes through `triggerRefresh()`, which resets this.
+        // The `finally` below re-arms the timer.
+        consecutiveFails++;
+        return;
+      }
+      // A distinct key from the 'offline' above: sharing it meant the memo guard
+      // in setStatDisplay() skipped this write entirely, so the header kept
+      // saying "Disconnected" for the whole of the first successful round trip
+      // and "Connecting…" never appeared on the recovery path at all.
+      setStatDisplay('offline:connecting', () => t('popupConnecting'), true);
+    }
+
     const { stat, active, waiting, stopped } = await rpc.fetchDashboard(20, 20, controller.signal);
     if (isClosing || controller.signal.aborted) return;
 
@@ -1312,7 +1413,18 @@ async function refreshOnce() {
       // transition and must not keep resetting the cap.
       const ref = taskNodes.get(gid);
       const prevStatus = ref ? ref.status : '';
-      if (prevStatus !== '' && prevStatus !== status) detailAttempts.delete(gid);
+      if (prevStatus !== '' && prevStatus !== status) {
+        detailAttempts.delete(gid);
+        // The detail must be re-read on a transition too, not just the budget
+        // reset. aria2 renames a file mid-download (redirect, Content-Disposition,
+        // --auto-file-renaming), and a task that has now *failed* is the one case
+        // where the cached name is load-bearing: Retry passes it as `out`, and
+        // aria2 keys resumption off `<path>.aria2`, so a stale basename starts a
+        // second file from zero and orphans the partial one. Keeping the cache
+        // here made it write-once per gid — `usable` stays true forever, so the
+        // "must stay refreshable" rule above could never take effect.
+        fileDetails.delete(gid);
+      }
       const attempts = detailAttempts.get(gid) ?? 0;
       if (attempts >= MAX_DETAIL_ATTEMPTS) continue;
       if (status === 'error') {
@@ -1436,11 +1548,18 @@ async function refreshOnce() {
         let gained = false;
         for (const gid of asked) {
           const detail = fetched.get(gid);
-          if (isUsableDetail(detail)) {
+          // `isUsableDetail()` only checks that `files` is a non-empty array,
+          // while `compactDetail()` additionally requires `files[0]` to be an
+          // object. A malformed answer (`files: [null]`) therefore passed the
+          // first test, stored `null` in the cache, cleared the attempt counter
+          // and claimed `gained`, so a full second render pass ran for nothing and
+          // the next poll re-asked anyway. Charge it as the miss it is.
+          const compact = isUsableDetail(detail) ? compactDetail(detail) : null;
+          if (compact) {
             // Only a *usable* answer ends the retrying. An empty `files` array is
             // a legitimate "not ready yet" answer and must be asked again, but it
             // must not be re-asked forever either — it is charged as a miss below.
-            fileDetails.set(gid, compactDetail(detail));
+            fileDetails.set(gid, compact);
             detailAttempts.delete(gid);
             gained = true;
           } else {
@@ -1559,14 +1678,22 @@ document.addEventListener('DOMContentLoaded', async () => {
   let loadedCfg = null;
   for (let attempt = 0; attempt < 3 && !isClosing; attempt++) {
     storageChangedDuringInit = false;
-    try {
-      loadedCfg = await readConfig();
+    // Bounded for the same reason as `recoverConfig()`: a read that never settles
+    // would leave this handler unfinished, so `rpc` would stay null and the header
+    // would sit on "Connecting…" for the life of the page with no timer and no
+    // error box. A hang is not retried — it would only hang again, tripling the
+    // dead time — while a rejection is, because that is often transient.
+    const read = await readConfigBounded();
+    loadedCfg = read.cfg;
+    if (loadedCfg) {
       // A write that arrived while we were reading means this snapshot may be
-      // stale; loop once more rather than pinning it.
+      // stale, so loop once more rather than pinning it.
       if (!storageChangedDuringInit) break;
-    } catch {
-      loadedCfg = null;
+      continue;
     }
+    // A hang will only hang again, so it is not retried; a rejection often is
+    // transient (profile not ready, lock contention), so the loop tries again.
+    if (read.timedOut) break;
   }
   storageChangedDuringInit = false;
   // Whether the config below is the user's real settings or a substitute for a
