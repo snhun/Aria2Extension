@@ -412,7 +412,34 @@ expectFailure('an HTML page loading a remote script', (repo) => {
   const file = path.join(repo, 'src', 'popup.html');
   const html = fs.readFileSync(file, 'utf8');
   fs.writeFileSync(file, html.replace('src="popup.js"', 'src="https://cdn.example.com/x.js"'), 'utf8');
-}, /remote subresource blocked by the MV3 CSP/);
+}, /<script src> https:\/\/cdn\.example\.com\/x\.js \(not a package file; blocked by script-src 'self'\)/);
+// 19b. `data:` and `blob:` script sources are blocked by `script-src 'self'` exactly
+//      like a remote URL, and they used to slip through because the remote check
+//      only recognised network schemes. A `data:` *image* stays legal (below).
+for (const [label, src] of [
+  ['a data: script source', 'data:text/javascript,alert(1)'],
+  ['a blob: script source', 'blob:chrome-extension://abc/x.js'],
+  ['a chrome-extension: script source', 'chrome-extension://other/x.js']
+]) {
+  expectFailure(label, (repo) => {
+    const file = path.join(repo, 'src', 'popup.html');
+    const html = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, html.replace('src="popup.js"', `src="${src}"`), 'utf8');
+  }, /<script src> .* \(not a package file; blocked by script-src 'self'\)/);
+}
+// 19c. A `data:` stylesheet and a `data:` image are still accepted: only scripts
+//      are restricted to package files.
+{
+  const okRepo = makeRepo();
+  const file = path.join(okRepo, 'src', 'options.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('</body>',
+    '<img src="data:image/png;base64,iVBORw0KGgo=" alt="" />'
+    + '<link rel="stylesheet" href="data:text/css,body{color:red}" /></body>'), 'utf8');
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `a data: image and a data: stylesheet must build (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
 // 20. A translator dropping an argument silently loses data for that language,
 //     which the key-set parity check cannot see.
 expectFailure('a locale that drops a placeholder the other language uses', (repo) => {
@@ -613,7 +640,7 @@ expectFailure('a remote script behind an attribute containing >', (repo) => {
   const html = fs.readFileSync(file, 'utf8');
   fs.writeFileSync(file, html.replace('<body>',
     '<body>\n  <script data-info="1 > 0" src="//cdn.example.com/x.js"></script>'), 'utf8');
-}, /<script> \/\/cdn\.example\.com\/x\.js/);
+}, /<script src> \/\/cdn\.example\.com\/x\.js \(not a package file; blocked by script-src 'self'\)/);
 
 expectFailure('a remote stylesheet behind a media query containing >', (repo) => {
   const file = path.join(repo, 'src', 'popup.html');
@@ -720,7 +747,7 @@ expectFailure('a protocol-relative remote script', (repo) => {
   const file = path.join(repo, 'src', 'popup.html');
   const html = fs.readFileSync(file, 'utf8');
   fs.writeFileSync(file, html.replace('src="popup.js"', 'src="//cdn.example.com/popup.js"'), 'utf8');
-}, /<script> \/\/cdn\.example\.com\/popup\.js/);
+}, /<script src> \/\/cdn\.example\.com\/popup\.js \(not a package file; blocked by script-src 'self'\)/);
 
 expectFailure('a protocol-relative srcset candidate', (repo) => {
   const file = path.join(repo, 'src', 'popup.html');
@@ -973,6 +1000,134 @@ for (const [label, replacement] of [
   const bad = runBuild(wrong);
   assert.equal(bad.ok, false, 'the pattern key is not an exported binding');
   assert.match(bad.output, /no export named 'a'/);
+}
+
+// ---------------------------------- import/export scans are whitespace-agnostic
+// `import{a}from'./x.js'`, `export{a}from'./x.js'` and `import'./x.js'` are all
+// legal JavaScript. Requiring a space after the keyword made the whole statement
+// invisible to the validator, so a missing module or a renamed export in such a
+// line shipped without a word — the last line of defence silently switched off.
+for (const [label, importer] of [
+  ['a no-space named import of a missing module', "import{noSuchThing}from'./lib/does-not-exist.js';\n"],
+  ['a no-space side-effect import of a missing module', "import'./lib/does-not-exist.js';\n"],
+  ['a no-space re-export from a missing module', "export{thing}from'./lib/does-not-exist.js';\n"],
+  ['a no-space named import of a renamed export', "import{noSuchThing}from'./lib/ext.js';\n"]
+]) {
+  expectFailure(label, (repo) => {
+    const file = path.join(repo, 'src', 'lib', 'nospace.js');
+    fs.writeFileSync(file, importer, 'utf8');
+  }, /Unresolved module imports/);
+}
+// ...and a no-space import of a real module is still accepted.
+{
+  const okRepo = makeRepo();
+  fs.writeFileSync(path.join(okRepo, 'src', 'lib', 'nospace.js'),
+    "import{extractFilename}from'./ext.js';\nexport const use = (p) => extractFilename(p);\n", 'utf8');
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `a no-space import of a real export must build (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
+
+// ------------------------- a template hole containing a regex or a comment
+// The hole walker used to skip only quoted strings, so a regex or a comment with
+// an unbalanced brace desynchronised the brace count and swallowed the rest of the
+// module as "hole" — every import and export after it stopped being validated in
+// both directions (a renamed export was not caught, and a real one was reported
+// missing).
+expectFailure('an import after a template hole containing a regex with a brace', (repo) => {
+  fs.writeFileSync(path.join(repo, 'src', 'lib', 'hole.js'),
+    "export const pad = (x) => `${/{/.test(x) ? 'a' : 'b'}`;\n"
+    + "import { noSuchThing } from './ext.js';\n"
+    + "export const after = 1;\n", 'utf8');
+  fs.writeFileSync(path.join(repo, 'src', 'lib', 'hole-user.js'),
+    "import { after } from './hole.js';\nexport const use = after;\n", 'utf8');
+}, /Unresolved module imports[\s\S]*no export named 'noSuchThing'/);
+expectFailure('an import after a template hole containing a comment with a brace', (repo) => {
+  fs.writeFileSync(path.join(repo, 'src', 'lib', 'hole2.js'),
+    "export const pad = (x) => `${x /* { */}`;\n"
+    + "import { noSuchThing } from './ext.js';\n"
+    + "export const after = 1;\n", 'utf8');
+  fs.writeFileSync(path.join(repo, 'src', 'lib', 'hole2-user.js'),
+    "import { after } from './hole2.js';\nexport const use = after;\n", 'utf8');
+}, /Unresolved module imports[\s\S]*no export named 'noSuchThing'/);
+// ...and the export declared after such a hole is still visible to its importer.
+{
+  const okRepo = makeRepo();
+  fs.writeFileSync(path.join(okRepo, 'src', 'lib', 'hole3.js'),
+    "export const pad = (x) => `${/{/.test(x) ? 'a' : 'b'}`;\n"
+    + "export const after = 1;\n", 'utf8');
+  fs.writeFileSync(path.join(okRepo, 'src', 'lib', 'hole3-user.js'),
+    "import { after } from './hole3.js';\nexport const use = after;\n", 'utf8');
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `an export after a regex-bearing hole must still resolve (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
+
+// ------------------------- a literal followed by a division is not a regex
+// `"4" / 2` used to be read as the start of a regex, which swallowed the rest of
+// the line as literal text — an `export` on that line vanished from the export set
+// and its importer was reported as importing a name that does not exist.
+{
+  const okRepo = makeRepo();
+  fs.writeFileSync(path.join(okRepo, 'src', 'lib', 'div.js'),
+    "export const q = '4' / 2; export const after = 1;\n", 'utf8');
+  fs.writeFileSync(path.join(okRepo, 'src', 'lib', 'div-user.js'),
+    "import { after } from './div.js';\nexport const use = after;\n", 'utf8');
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `a division after a string literal must not hide the rest of the line (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
+
+// ---------------------------------------------- a quoted meta-refresh target
+{
+  const okRepo = makeRepo();
+  const file = path.join(okRepo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('<head>',
+    '<head>\n  <meta http-equiv="refresh" content="0; URL=\'options.html\'">'), 'utf8');
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `a quoted meta-refresh target must build (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
+
+// ------------------------------------------------------- a JSON module import
+{
+  const okRepo = makeRepo();
+  fs.writeFileSync(path.join(okRepo, 'src', 'lib', 'data.json'), '{"a":1}\n', 'utf8');
+  fs.writeFileSync(path.join(okRepo, 'src', 'lib', 'json-user.js'),
+    "import data from './data.json' with { type: 'json' };\nexport const use = data;\n", 'utf8');
+  const built = runBuild(okRepo);
+  assert.equal(built.status, 0,
+    `a JSON module import must build (output: ${built.output.trim().split('\n').slice(0, 4).join(' | ')})`);
+}
+
+// ----------------------------------- data-i18n-aria-label keys are validated too
+expectFailure('an aria-label i18n attribute referencing a missing key', (repo) => {
+  const file = path.join(repo, 'src', 'popup.html');
+  const html = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, html.replace('data-i18n-aria-label="popupUriLabel"', 'data-i18n-aria-label="missingAriaKey"'), 'utf8');
+}, /Missing locale keys[\s\S]*missingAriaKey/);
+
+// ------------------------------------ a failed build leaves no half-built dist
+// A Chromium folder without manifest.json (or only one of the two targets) is
+// exactly what a hand-rolled `zip` would pick up.
+{
+  const brokenRepo = makeRepo();
+  fs.writeFileSync(path.join(brokenRepo, 'src', 'options.js'), 'const broken = (;\n', 'utf8');
+  const failed = runBuild(brokenRepo);
+  assert.equal(failed.ok, false, 'the broken build fails');
+  assert.equal(fs.existsSync(path.join(brokenRepo, 'dist')), false,
+    'and dist/ is removed, so no partial package can be zipped by hand');
+  assert.match(failed.output, /dist\/ removed/, 'the removal is announced');
+}
+{
+  const staleRepo = makeRepo();
+  assert.equal(runBuild(staleRepo, { version: '2.0.0' }).ok, true, 'a first good build');
+  assert.equal(fs.existsSync(path.join(staleRepo, 'dist')), true, 'produced a dist/');
+  const rejected = runBuild(staleRepo, { version: '2.0.0.0.0' });
+  assert.equal(rejected.ok, false, 'an invalid version is rejected');
+  assert.equal(fs.existsSync(path.join(staleRepo, 'dist')), false,
+    'and the previous version is not left behind to be packaged by mistake');
 }
 
 console.log('ALL TESTS PASSED: build (real build into a throwaway repo copy, Chromium service-worker and Firefox background.scripts manifests with their version floors, store-legal version numbers, packaged icons/pages/modules/locales, no manifest template or stray markdown shipped, every __MSG_ key resolved, byte-identical rebuilds from an empty dist, BUILD_VERSION acceptance (v-prefix, 4 parts, 65535) and rejection (leading zero, >65535, 5 parts, prerelease, empty), and each validator failing loudly on the input it exists to catch: locale key parity, empty messages, undeclared placeholders, missing manifest icons, missing HTML assets, unresolved relative imports, literal t() keys, data-i18n keys and JS syntax errors, plus stray-file skipping, bare and dynamic import specifiers, root-absolute HTML references both accepted and rejected, renamed/missing export bindings and missing default exports, corrupt and mis-sized PNG icons, manifest references escaping the package, MV3-rejected CSP sources, remote script references, non-MV3 manifests, cross-locale placeholder parity, protocol-relative remote references in src, srcset and CSS url(), a `>` inside a quoted attribute or a media query not hiding a remote subresource, `<object data>` and CSS `@import` string form, srcset candidate splitting that keeps a data: URI whole and separates on a bare comma, nested template literals with `${}` holes, a t() call inside an interpolation, regex literals containing quote characters, a regex after a statement-head paren, an apostrophe inside an import comment not disabling the binding check, and destructured export names, and that the remote-subresource, CSP and export checks do not reject navigation links, data: images, inline styles, commented-out imports, quoted import/t() examples, default/multi-declarator exports, or a comma/brace inside a literal — plus raw-text element bodies, meta-refresh targets, the single-path default_icon form, content_scripts/sandbox/DNR paths, image-set() and single-quoted or unquoted i18n attributes)');

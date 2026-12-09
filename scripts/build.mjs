@@ -8,7 +8,7 @@ const SRC_DIR = path.join(ROOT, 'src');
 const DIST_DIR = path.join(ROOT, 'dist');
 // Dot-entries are skipped wholesale below, so only plain names belong here.
 const SKIP_NAMES = new Set(['manifest.base.json', 'Thumbs.db']);
-const IGNORED_EXTENSIONS = new Set(['.map', '.md', '.log', '.bak', '.tmp', '.orig', '.rej']);
+const IGNORED_EXTENSIONS = new Set(['.map', '.md', '.txt', '.log', '.bak', '.tmp', '.orig', '.rej']);
 
 // Chrome Web Store and AMO both want 1-4 dot-separated integers in 0..65535 with
 // no leading zeros. A looser regex here would pass CI and then fail at upload,
@@ -17,7 +17,7 @@ const VERSION_PART_RE = /^(?:0|[1-9]\d*)$/;
 function isValidVersion(version) {
   if (typeof version !== 'string') return false;
   const parts = version.split('.');
-  if (parts.length < 1 || parts.length > 4) return false;
+  if (parts.length > 4) return false;
   return parts.every((part) => VERSION_PART_RE.test(part) && Number(part) <= 65535);
 }
 
@@ -25,6 +25,10 @@ function isValidVersion(version) {
 // because the prefix strip ran before the whitespace strip.
 const rawVersion = String(process.env.BUILD_VERSION || '1.0.0').trim().replace(/^v/i, '').trim();
 if (!isValidVersion(rawVersion)) {
+  // A rejected version must not leave the *previous* build's dist/ in place: the
+  // next hand-rolled `zip` would then package an old version under the impression
+  // that this run produced it.
+  fs.rmSync(path.join(ROOT, 'dist'), { recursive: true, force: true });
   throw new Error(`Invalid BUILD_VERSION: ${rawVersion} (expected 1-4 dot-separated integers, each 0-65535, no leading zeros)`);
 }
 
@@ -549,7 +553,10 @@ function validateHtmlAssets(outDir) {
           // The refresh target is the `url=` part of the value, not the value
           // itself: `content="30;url=options.html"` was resolved as the literal
           // path "30;url=options.html" and failed the build on a legal page.
-          const target = /;\s*url\s*=\s*(.*)$/i.exec(value)?.[1]?.trim() ?? '';
+          // `content="0; URL='options.html'"` is legal (the quotes are part of the
+          // refresh syntax), so strip a matching pair before resolving the path.
+          const rawTarget = /;\s*url\s*=\s*(.*)$/i.exec(value)?.[1]?.trim() ?? '';
+          const target = /^(["'])(.*)\1$/.exec(rawTarget)?.[2]?.trim() ?? rawTarget;
           if (!/refresh/i.test(String(attrs['http-equiv'] ?? '')) || !target) continue;
           checkRef(page, target);
           continue;
@@ -560,6 +567,15 @@ function validateHtmlAssets(outDir) {
       for (const attr of SUBRESOURCE_ATTRS[name] ?? []) {
         const value = String(attrs[attr] ?? '').trim();
         if (!value) continue;
+        if (name === 'script' && attr === 'src' && ABSOLUTE_REF_RE.test(value)) {
+          // `script-src 'self'` blocks remote *and* `data:`/`blob:` script
+          // sources alike, so anything that is not a package-relative path is a
+          // script the browser refuses to run — with no build-time signal at all
+          // unless it is rejected here. (Images and stylesheets legitimately
+          // accept `data:`, which is why this is keyed on the element.)
+          problems.push(`${path.relative(outDir, page)} -> <script src> ${value} (not a package file; blocked by script-src 'self')`);
+          continue;
+        }
         if (SRCSET_ATTRS.has(attr)) {
           for (const ref of parseSrcsetCandidates(value)) {
             checkRemote(page, ref, `<${name} ${attr}>`);
@@ -651,12 +667,20 @@ function validateScriptSyntax(outDir) {
 
 // Static `import`/`export … from`, side-effect `import '…'`, and dynamic `import('…')`.
 // The dynamic form is matched separately because it is a call, not a declaration.
-const STATIC_IMPORT_RE = /(?:^|[\s;])(?:import|export)\s+(?:[^'"]*?\sfrom\s*)?['"]([^'"]+)['"]/g;
+//
+// Every gap between the keyword, the bindings, `from` and the specifier is `\s*`,
+// not `\s+`: `import{a}from'./x.js'`, `export{a}from'./x.js'` and
+// `import'./x.js'` are all legal JavaScript, and requiring a space made the whole
+// statement invisible to this validator — a missing module or a renamed export in
+// such a line shipped without a word, which is exactly the failure this check
+// exists to catch. (`import.meta` cannot match: the pattern needs a quote, or the
+// word `from`, before one.)
+const STATIC_IMPORT_RE = /(?:^|[\s;])(?:import|export)\s*(?:[^'"]*?\s*from\s*)?['"]([^'"]+)['"]/g;
 const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
 
 // Named-binding forms. `export *` re-exports everything and cannot be checked
 // statically, so it is detected separately and skips the binding comparison.
-const IMPORT_BINDINGS_RE = /\bimport\s+(?:([\w$]+)\s*,?\s*)?(?:\*\s*as\s+[\w$]+\s*)?(?:\{([^}]*)\})?\s*from\s*['"]([^'"]+)['"]/g;
+const IMPORT_BINDINGS_RE = /\bimport\s*(?:([\w$]+)\s*,?\s*)?(?:\*\s*as\s+[\w$]+\s*)?(?:\{([^}]*)\})?\s*from\s*['"]([^'"]+)['"]/g;
 const REEXPORT_BINDINGS_RE = /\bexport\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/g;
 const EXPORT_STAR_RE = /\bexport\s*\*\s*(?:as\s+[\w$]+\s*)?from\s*['"]/;
 const EXPORT_NAMES_RE = /\bexport\s+(?:async\s+)?(?:function\s*\*?|class|const|let|var)\s+([\w$]+)/g;
@@ -723,26 +747,7 @@ function skipStringLiteral(source, start) {
     if (c === '`') return { end: i + 1, holes };
     if (c === '$' && source[i + 1] === '{') {
       const holeStart = i + 2;
-      let depth = 1;
-      let j = holeStart;
-      while (j < n) {
-        const d = source[j];
-        if (d === '\\') { j += 2; continue; }
-        // A nested string/template/regex inside the hole is opaque to the brace
-        // count; skip it whole.
-        if (d === '"' || d === "'" || d === '`') {
-          j = skipStringLiteral(source, j).end;
-          continue;
-        }
-        if (d === '{') { depth++; j++; continue; }
-        if (d === '}') {
-          depth--;
-          if (depth === 0) break;
-          j++;
-          continue;
-        }
-        j++;
-      }
+      const j = skipTemplateHole(source, holeStart);
       holes.push([holeStart, j]);
       i = j + 1;
       continue;
@@ -750,6 +755,93 @@ function skipStringLiteral(source, start) {
     i++;
   }
   return { end: n, holes };
+}
+
+/**
+ * Index of the `}` that closes a `${` hole whose contents start at `start`.
+ *
+ * The hole is real code, so it can contain anything a statement can: comments, a
+ * regex literal with an unbalanced brace (`/${/{/`), a nested template. Skipping
+ * only quoted strings left a comment or a regex to desynchronise the brace
+ * count, which swallowed the rest of the module as "hole" — every import and
+ * export after it then silently stopped being validated, in both directions (a
+ * renamed export was not caught, and a real one was reported missing). This is
+ * the same lexical walk `scanModuleSource()` performs, reduced to what the brace
+ * count needs.
+ */
+function skipTemplateHole(source, start) {
+  const n = source.length;
+  let depth = 1;
+  let i = start;
+  let lastSignificant = '';
+  let lastWord = '';
+  let prevParenIsStatementHead = false;
+  const parenStack = [];
+  while (i < n) {
+    const c = source[i];
+    const next = source[i + 1];
+    if (c === '/' && next === '/') {
+      while (i < n && source[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      i = Math.min(n, i + 2);
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      i = skipStringLiteral(source, i).end;
+      lastSignificant = ']';
+      lastWord = '';
+      prevParenIsStatementHead = false;
+      continue;
+    }
+    if (c === '/' && regexMayStart(lastSignificant, lastWord, prevParenIsStatementHead)) {
+      i = skipRegexLiteral(source, i);
+      lastSignificant = ']';
+      lastWord = '';
+      prevParenIsStatementHead = false;
+      continue;
+    }
+    if (/[\w$]/.test(c)) {
+      const wordStart = i;
+      while (i < n && /[\w$]/.test(source[i])) i++;
+      lastWord = source.slice(wordStart, i);
+      lastSignificant = lastWord;
+      prevParenIsStatementHead = false;
+      continue;
+    }
+    if (c === '(') {
+      parenStack.push(STATEMENT_HEAD_KEYWORDS.has(lastWord));
+      prevParenIsStatementHead = false;
+      lastSignificant = '(';
+      lastWord = '';
+      i++;
+      continue;
+    }
+    if (c === ')') {
+      prevParenIsStatementHead = parenStack.length ? parenStack.pop() : false;
+      lastSignificant = ')';
+      lastWord = '';
+      i++;
+      continue;
+    }
+    if (c === '{') { depth++; i++; }
+    else if (c === '}') {
+      depth--;
+      if (depth === 0) return i;
+      i++;
+    } else {
+      i++;
+    }
+    if (!/\s/.test(c)) {
+      lastSignificant = c;
+      lastWord = '';
+      prevParenIsStatementHead = false;
+    }
+  }
+  return n;
 }
 
 /** Index just past the regex literal that starts at `start`. */
@@ -854,14 +946,18 @@ function scanModuleSource(source) {
         // A hole ends in an expression, so a following `/` divides — but the code
         // inside it was not walked here. Resetting to "value seen" is the safe
         // reading for the character that closes the template.
-        lastSignificant = '"';
+        lastSignificant = ']';
         lastWord = '';
         prevParenIsStatementHead = false;
         i = end;
         continue;
       }
       i = end;
-      lastSignificant = '"';
+      // A literal is a *value*, so a `/` after it divides. `]` is the sentinel
+      // regexMayStart() reads as "a value ends here"; the old `'"'` fell through
+      // to "not `]`", i.e. "a regex may start", and turned `"4" / 2` into a regex
+      // that swallowed the rest of the line.
+      lastSignificant = ']';
       lastWord = '';
       prevParenIsStatementHead = false;
       continue;
@@ -872,7 +968,7 @@ function scanModuleSource(source) {
       i = skipRegexLiteral(source, i);
       parts.push({ kind: 'literal', start, end: i });
       codeStart = i;
-      lastSignificant = '"';
+      lastSignificant = ']';
       lastWord = '';
       prevParenIsStatementHead = false;
       continue;
@@ -910,7 +1006,7 @@ function scanModuleSource(source) {
       // which reclassified the rest of the module (spurious "no export named").
       lastSignificant = c;
       lastWord = '';
-      if (c !== ')') prevParenIsStatementHead = false;
+      prevParenIsStatementHead = false;
     }
     i++;
   }
@@ -1244,6 +1340,11 @@ function validateModuleImports(outDir) {
       // Resolving the file is not enough. A *renamed export* leaves every
       // importer throwing "does not provide an export named ..." the moment the
       // page loads, while the build stays green because the file still exists.
+      //
+      // A JSON module (`import data from './x.json' with { type: 'json' }`) has no
+      // source text to scan and always provides `default`, so there is nothing to
+      // compare; its existence was already checked above.
+      if (/\.json$/i.test(spec)) continue;
       const exported = collectExportNames(fs.readFileSync(target, 'utf8'));
       if (exported.hasStar) continue;
       // `raw`, not the masked `source`: collectImportBindings matches the real
@@ -1308,7 +1409,7 @@ function validateI18nKeys(outDir, localesDir, defaultLocale) {
   for (const file of collectFiles(outDir, '.html')) {
     const html = stripHtmlComments(fs.readFileSync(file, 'utf8'));
     for (const { attrs } of parseStartTags(html)) {
-      for (const name of ['data-i18n', 'data-i18n-placeholder', 'data-i18n-title']) {
+      for (const name of ['data-i18n', 'data-i18n-placeholder', 'data-i18n-title', 'data-i18n-aria-label']) {
         if (!(name in attrs)) continue;
         const key = String(attrs[name]).trim();
         if (key) record(key, file);
@@ -1332,7 +1433,11 @@ function validateManifestSemantics(manifest, label) {
   }
   const csp = manifest.content_security_policy?.extension_pages;
   if (typeof csp !== 'string' || !csp.trim()) {
-    throw new Error(`${label}: content_security_policy.extension_pages is required for MV3`);
+    // MV3 itself allows omitting it (the default is `script-src 'self';
+    // object-src 'self'`), but this project requires the stricter policy to be
+    // written out explicitly so a future edit has to think about it.
+    throw new Error(`${label}: content_security_policy.extension_pages must be declared explicitly `
+      + `(MV3 would default to "script-src 'self'; object-src 'self'")`);
   }
   // Chrome validates only a few directives for remote/inline code
   // (csp_validator.cc: script-src, object-src, worker-src; `default-src` is
@@ -1400,19 +1505,28 @@ const TARGETS = {
 
 fs.rmSync(DIST_DIR, { recursive: true, force: true });
 
-for (const [folderName, manifest] of Object.entries(TARGETS)) {
-  const outDir = path.join(DIST_DIR, folderName);
-  copyDir(SRC_DIR, outDir);
-  validateManifestSemantics(manifest, folderName);
-  validateManifestAssets(outDir, manifest);
-  validateHtmlAssets(outDir);
-  validateScriptSyntax(outDir);
-  validateModuleImports(outDir);
-  validateI18nKeys(outDir, path.join(SRC_DIR, '_locales'), manifest.default_locale);
-  fs.writeFileSync(
-    path.join(outDir, 'manifest.json'),
-    JSON.stringify(manifest, null, 2) + '\n',
-    'utf8'
-  );
-  console.log(`[build] Generated ${folderName} (v${manifest.version}) -> ${outDir}`);
+try {
+  for (const [folderName, manifest] of Object.entries(TARGETS)) {
+    const outDir = path.join(DIST_DIR, folderName);
+    copyDir(SRC_DIR, outDir);
+    validateManifestSemantics(manifest, folderName);
+    validateManifestAssets(outDir, manifest);
+    validateHtmlAssets(outDir);
+    validateScriptSyntax(outDir);
+    validateModuleImports(outDir);
+    validateI18nKeys(outDir, path.join(SRC_DIR, '_locales'), manifest.default_locale);
+    fs.writeFileSync(
+      path.join(outDir, 'manifest.json'),
+      JSON.stringify(manifest, null, 2) + '\n',
+      'utf8'
+    );
+    console.log(`[build] Generated ${folderName} (v${manifest.version}) -> ${outDir}`);
+  }
+} catch (err) {
+  // A failed validation must not leave a half-built package behind — a Chromium
+  // folder with no manifest.json (or only one of the two targets) is exactly what
+  // a hand-rolled `zip` would pick up. Remove dist/ and report why.
+  fs.rmSync(DIST_DIR, { recursive: true, force: true });
+  console.error('[build] Failed; dist/ removed so no partial package can be shipped.');
+  throw err;
 }

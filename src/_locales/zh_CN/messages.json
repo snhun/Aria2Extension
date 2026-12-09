@@ -30,6 +30,9 @@
       }
     }
   },
+  "notifyDuplicateLeft": {
+    "message": "Aria2 中还留有一份无法删除的重复任务，请检查队列并删除重复项。"
+  },
   "errUnknown": {
     "message": "未知错误"
   },
@@ -159,7 +162,7 @@
     "message": "未连接"
   },
   "popupPurge": {
-    "message": "清理已完成"
+    "message": "清理已结束"
   },
   "popupPauseAll": {
     "message": "全部暂停"
@@ -176,11 +179,20 @@
   "popupUriPlaceholder": {
     "message": "输入链接回车添加，或拖入 .torrent 文件"
   },
+  "popupUriLabel": {
+    "message": "下载链接（可粘贴多个，回车添加）"
+  },
+  "popupPickTorrentTitle": {
+    "message": "选择 .torrent 文件"
+  },
+  "popupListLabel": {
+    "message": "下载任务列表"
+  },
   "popupAddBtn": {
     "message": "下载"
   },
   "popupMoreTasks": {
-    "message": "还有 $1 个任务未显示（每类最多显示最新 20 条）",
+    "message": "还有 $1 个任务未显示",
     "placeholders": {
       "1": {
         "content": "$1"
@@ -304,6 +316,12 @@
   "toastProxyNotEditable": {
     "message": "仅下载中、等待中、已暂停的任务，以及可重试的失败任务支持设置代理"
   },
+  "toastProxyTaskChanged": {
+    "message": "任务状态已变化，请重新打开对话框再设置代理。"
+  },
+  "toastProxyUnchanged": {
+    "message": "代理未变化，未向 Aria2 发送任何修改。"
+  },
   "toastReadOptFailed": {
     "message": "读取任务配置失败：$1",
     "placeholders": {
@@ -336,6 +354,17 @@
       }
     }
   },
+  "toastPurgedPartial": {
+    "message": "已清理 $1 条已结束记录，另有 $2 条未能清理。",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      },
+      "2": {
+        "content": "$2"
+      }
+    }
+  },
   "toastNothingToPurge": {
     "message": "没有可清理的记录"
   },
@@ -347,6 +376,9 @@
   },
   "toastAlreadyRetried": {
     "message": "该任务已重新入队，如需再次重试请先删除新的下载任务。"
+  },
+  "toastTaskBusy": {
+    "message": "该任务正在执行操作，请稍候再试。"
   },
   "toastRetryFailed": {
     "message": "重试失败：$1",
@@ -376,11 +408,33 @@
   "toastTorrentAdded": {
     "message": "种子任务已加入队列"
   },
+  "toastTorrentAddedMany": {
+    "message": "已加入 $1 个种子任务。",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastTorrentAddedManyPartial": {
+    "message": "已加入 $1 个种子任务，另有 $2 个未能加入 — $3",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      },
+      "2": {
+        "content": "$2"
+      },
+      "3": {
+        "content": "$3"
+      }
+    }
+  },
   "errNotTorrent": {
     "message": "此处仅支持拖入 .torrent 文件"
   },
   "errTorrentTooBig": {
-    "message": "种子文件过大（上限 8 MB）"
+    "message": "种子文件过大（上限 1.5 MB；Aria2 默认的 RPC 请求上限为 2 MiB）"
   },
   "dropTorrentHint": {
     "message": "松开以添加 .torrent 文件或下载链接"
@@ -459,8 +513,14 @@
   "optPollInterval": {
     "message": "弹窗状态刷新间隔（毫秒，500-60000）"
   },
+  "optMinSizeHint": {
+    "message": "留空则使用默认值（10 MB）。"
+  },
+  "optPollIntervalHint": {
+    "message": "留空则使用默认值（1500 毫秒）。"
+  },
   "optExcludedDomains": {
-    "message": "排除拦截域名（每行一个）"
+    "message": "排除拦截域名（每行一个；也支持逗号分隔与完整 URL）"
   },
   "optInterceptEnabled": {
     "message": "启用自动拦截浏览器下载"
@@ -525,6 +585,9 @@
   },
   "optSaveInvalidMinSize": {
     "message": "保存失败：最小拦截体积必须为 0 或更大（0 表示拦截全部）。"
+  },
+  "optSaveInvalidPollInterval": {
+    "message": "保存失败：刷新间隔必须是大于 0 的毫秒数（500–60000）。"
   },
   "optLoadFailed": {
     "message": "无法读取已保存的设置：$1。请重新加载本页后再试 —— 当前未做任何更改。",

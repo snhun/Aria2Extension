@@ -59,7 +59,7 @@ async function capture(promise) {
     return { value: undefined, error };
   }
 }
-/** The four calls merged into one system.multicall request. */
+/** The five calls merged into one system.multicall request. */
 const batchOf = (entry) => entry.body.params[0];
 
 // -------------------------------------------------------- request shape / token
@@ -115,7 +115,7 @@ assert.equal(noSecret.secret, '', 'the default secret is empty');
 assert.equal(JSON.stringify(noSecret._withToken(['x'])), JSON.stringify(['x']), 'the token helper is a no-op without a secret');
 
 // ------------------------------------------------------------- multicall shape
-// The popup's poll is one HTTP round trip: four aria2 methods merged with the
+// The popup's poll is one HTTP round trip: five aria2 methods merged with the
 // token prepended per call, not once at the top level.
 installFetch(() => resultResponse([[], [], [], [], []]));
 const dashboardClient = new Aria2RPC(RPC_URL);
@@ -261,6 +261,14 @@ installFetch(() => resultResponse([[], [], [[{ gid: 'x' }, { gid: 'y' }]], [[{ g
 const dedupedDash = await new Aria2RPC(RPC_URL).fetchDashboard();
 assert.deepEqual(dedupedDash.waiting.map((t) => t.gid), ['x', 'y'],
   'an overlapping queue head/tail window lists each task once');
+// A negative offset answers its window *reversed* (manual: `tellWaiting(-1, 2)`
+// returns ["C", "B"]), so the tail has to be flipped before it is merged with the
+// head — otherwise queue positions past the first page render backwards and the
+// block re-shuffles every time the queue length crosses a page boundary.
+installFetch(() => resultResponse([[], [], [[{ gid: 'q24' }, { gid: 'q23' }, { gid: 'q20' }]], [[{ gid: 'q0' }, { gid: 'q1' }]], []]));
+const longQueue = await new Aria2RPC(RPC_URL).fetchDashboard();
+assert.deepEqual(longQueue.waiting.map((t) => t.gid), ['q0', 'q1', 'q20', 'q23', 'q24'],
+  'both waiting windows are listed in queue order (head ascending, tail reversed back to ascending)');
 // A single "gid" string result (aria2.addUri) is returned untouched.
 installFetch(() => resultResponse('gid123'));
 assert.equal(await new Aria2RPC(RPC_URL).addUri('https://example.com/f.zip'), 'gid123', 'addUri hands back the gid string');
@@ -315,7 +323,7 @@ for (const badResult of [{}, 'nope', 42, null]) {
 // a wrong task list, so it is rejected as a whole.
 for (const shortResult of [[], [[{}]], [[{}], [], []]]) {
   installFetch(() => resultResponse(shortResult));
-  assert.equal((await capture(new Aria2RPC(RPC_URL).fetchDashboard())).error?.message, 'errBadRpcResponse', `a multicall result with ${shortResult.length} of 4 slots is rejected`);
+  assert.equal((await capture(new Aria2RPC(RPC_URL).fetchDashboard())).error?.message, 'errBadRpcResponse', `a multicall result with ${shortResult.length} of 5 slots is rejected`);
 }
 
 // ------------------------------------------------------------------ HTTP status
@@ -469,11 +477,14 @@ assert.deepEqual(await dashboardParams(-5, -5),
 assert.deepEqual(await dashboardParams('7', '9'),
   { tail: [-1, 7], head: [0, 7], stopped: [-1, 9] }, 'numeric strings are accepted (values may come from storage)');
 assert.deepEqual(await dashboardParams('abc', undefined), { tail: [-1, 20], head: [0, 20], stopped: [-1, 20] }, 'an unparsable page size falls back to the default');
+assert.deepEqual(await dashboardParams(0.4, 0.4), { tail: [-1, 20], head: [0, 20], stopped: [-1, 20] },
+  'a fractional page size below 1 rounds to 0 and falls back to the default instead of asking aria2 for 0 rows');
 
 // ------------------------------------------------------------- bulk operations
-// Removing stopped records is one multicall: the popup's "clear all" must not
-// turn into N round trips, and a record that vanished between the poll and the
-// click must not fail the whole batch.
+// Removing stopped records is one multicall per bounded batch, and the caller is
+// told how many were really cleared: a record that vanished between the poll and
+// the click is not an error, but a batch whose reply never arrived must not be
+// counted as cleared.
 installFetch(() => resultResponse([[0], [0]]));
 const removed = await new Aria2RPC(RPC_URL).removeResults(['g1', '', null, 42, 'g2']);
 assert.equal(captured.length, 1, 'all gids are removed in a single request');
@@ -483,34 +494,65 @@ assert.equal(removalBatch.length, 2, 'empty and non-string gids are ignored');
 assert.deepEqual(removalBatch.map((call) => call.methodName), ['aria2.removeDownloadResult', 'aria2.removeDownloadResult'], 'each gid becomes one removeDownloadResult call');
 assert.deepEqual(removalBatch[0].params, ['g1'], 'the first gid is passed as the only parameter');
 assert.deepEqual(removalBatch[1].params, ['g2'], 'the last gid is passed even though invalid entries came before it');
-assert.deepEqual(removed, [[0], [0]], 'the per-call results are returned to the caller');
+assert.deepEqual(removed, { removed: 2, failed: 0 }, 'the caller is told how many records were really cleared');
 // Per-call failures are *not* errors here: a record that is already gone is the
 // desired end state.
 installFetch(() => resultResponse([{ code: 3, message: 'Resource not found' }]));
 const partialRemoval = await capture(new Aria2RPC(RPC_URL).removeResults(['gone']));
 assert.equal(partialRemoval.error, null, 'a failed per-record removal does not reject the batch');
-assert.equal(partialRemoval.value.length, 1, 'the caller still receives the per-call result slot');
+assert.deepEqual(partialRemoval.value, { removed: 0, failed: 1 }, 'a refused per-record removal is counted as not cleared');
+// A batch whose reply never arrived is unknown, not cleared — and the batches
+// behind it are still attempted.
+{
+  let call = 0;
+  installFetch((entry) => {
+    call++;
+    if (call === 1) throw new TypeError('Failed to fetch');
+    return resultResponse([[0], [0]]);
+  });
+  const acrossBatches = await new Aria2RPC(RPC_URL).removeResults(['a', 'b', 'c', 'd'], { batchSize: 2 });
+  assert.equal(captured.length, 2, 'a failed batch does not abandon the batches behind it');
+  assert.deepEqual(acrossBatches, { removed: 2, failed: 2 },
+    'the batch that never answered is counted as not cleared, the one that did is counted');
+}
 // Nothing to remove means no request at all.
 installFetch(() => resultResponse('unreachable'));
-assert.deepEqual(await new Aria2RPC(RPC_URL).removeResults([]), [], 'an empty gid list removes nothing and sends nothing');
-assert.deepEqual(await new Aria2RPC(RPC_URL).removeResults(['', null, 7]), [], 'a list of only invalid gids sends nothing');
-assert.deepEqual(await new Aria2RPC(RPC_URL).removeResults(null), [], 'a non-array gid list is treated as empty');
+assert.deepEqual(await new Aria2RPC(RPC_URL).removeResults([]), { removed: 0, failed: 0 }, 'an empty gid list removes nothing and sends nothing');
+assert.deepEqual(await new Aria2RPC(RPC_URL).removeResults(['', null, 7]), { removed: 0, failed: 0 }, 'a list of only invalid gids sends nothing');
+assert.deepEqual(await new Aria2RPC(RPC_URL).removeResults(null), { removed: 0, failed: 0 }, 'a non-array gid list is treated as empty');
 assert.equal(captured.length, 0, 'an empty removal list never reaches fetch');
 // With a secret the token has to be prepended per call as usual.
 installFetch(() => resultResponse([[0]]));
 await new Aria2RPC(RPC_URL, 's3cret').removeResults(['g1']);
 assert.deepEqual(batchOf(captured[0])[0].params, ['token:s3cret', 'g1'], 'a bulk removal call carries the token when a secret is set');
 
-// The purge flow first lists every stopped record, then removes the failures-safe
-// subset; both halves are pinned here.
+// The purge flow first lists *every* stopped record, then removes the
+// failures-safe subset; both halves are pinned here. `tellStopped` answers at most
+// 1000 rows per call, so a single call would leave a daemon with a raised
+// `--max-download-result` only partly cleared while the toast claimed success.
 installFetch(() => resultResponse([{ gid: 'a', status: 'complete' }, { gid: 'b', status: 'error' }]));
-const stoppedRows = await new Aria2RPC(RPC_URL).listStopped();
-assert.equal(captured[0].body.method, 'aria2.tellStopped', 'listStopped is a plain tellStopped call, not a multicall');
-assert.deepEqual(captured[0].body.params.slice(0, 2), [-1, 1000], 'listStopped asks for the newest 1000 records');
-assert.deepEqual(captured[0].body.params[2], ['gid', 'status'], 'listStopped asks only for the two fields the purge decision needs');
+const stoppedRows = await new Aria2RPC(RPC_URL).listAllStopped();
+assert.equal(captured[0].body.method, 'aria2.tellStopped', 'listAllStopped is a plain tellStopped call, not a multicall');
+assert.deepEqual(captured[0].body.params.slice(0, 2), [0, 1000], 'the first page starts at the oldest record');
+assert.deepEqual(captured[0].body.params[2], ['gid', 'status'], 'listAllStopped asks only for the two fields the purge decision needs');
 assert.equal(stoppedRows.length, 2, 'the stopped records are returned');
+{
+  // A full page means there may be more: the next page is requested at offset
+  // 1000, and a short page ends the walk.
+  const fullPage = Array.from({ length: 1000 }, (_, i) => ({ gid: `p1-${i}`, status: 'complete' }));
+  const secondPage = [{ gid: 'p2-0', status: 'complete' }];
+  let page = 0;
+  installFetch(() => resultResponse(page++ === 0 ? fullPage : secondPage));
+  const paged = await new Aria2RPC(RPC_URL).listAllStopped();
+  assert.equal(captured.length, 2, 'a full page is followed by a second request');
+  assert.deepEqual(captured[1].body.params.slice(0, 2), [1000, 1000], 'the second page starts where the first ended');
+  assert.equal(paged.length, 1001, 'both pages are returned, so nothing beyond 1000 records is left behind');
+  // An empty page ends the walk too (a daemon may report fewer rows than asked).
+  installFetch(() => resultResponse([]));
+  assert.deepEqual(await new Aria2RPC(RPC_URL).listAllStopped(), [], 'an empty first page returns no records');
+}
 installFetch(() => resultResponse('not a list'));
-assert.deepEqual(await new Aria2RPC(RPC_URL).listStopped(), [], 'a non-array stopped result degrades to an empty list');
+assert.deepEqual(await new Aria2RPC(RPC_URL).listAllStopped(), [], 'a non-array stopped result degrades to an empty list');
 // Task-level methods keep their argument shapes stable: these are the ones the
 // popup calls per row.
 installFetch(() => resultResponse({}));
@@ -531,7 +573,7 @@ assert.deepEqual(captured[0].body.params, ['g1'], 'getOption takes the gid');
 installFetch(() => resultResponse({}));
 await new Aria2RPC(RPC_URL).changeOption('g1', { 'all-proxy': 'http://127.0.0.1:7890' });
 assert.deepEqual(captured[0].body.params, ['g1', { 'all-proxy': 'http://127.0.0.1:7890' }], 'changeOption takes the gid and the option patch');
-installFetch(() => resultResponse({}));
+installFetch(() => resultResponse('torrent-gid'));
 await new Aria2RPC(RPC_URL).addTorrent('BASE64', ['https://example.com/a.torrent']);
 assert.deepEqual(captured[0].body.params.slice(0, 2), ['BASE64', ['https://example.com/a.torrent']],
   'addTorrent takes the raw torrent and the web seeds');
@@ -595,6 +637,75 @@ assert.match(String(captured[0].body.params[2].gid), /^[0-9a-f]{16}$/,
   const refused = await capture(client.addUri('https://a/1'));
   assert.equal(refused.error?.message, 'Bad option', 'a refused add reports aria2\'s own message');
   assert.equal(captured.length, 1, 'a refusal is not reconciled: nothing was created');
+
+  // 5. A *transport* failure is just as ambiguous as a timeout: the request was
+  //    on the wire, so the daemon may have created the task before the
+  //    connection was dropped. It must be probed, not reported as a failure.
+  installFetch((entry) => {
+    const body = entry.body;
+    if (body.method === 'aria2.addUri') throw new TypeError('Failed to fetch');
+    return resultResponse({ gid: body.params[0], status: 'active' });
+  });
+  const landedAfterDrop = await client.addUri('https://a/1');
+  assert.match(landedAfterDrop, /^[0-9a-f]{16}$/,
+    'an add whose connection was dropped but whose task exists resolves with that gid');
+  assert.equal(captured.length, 2, 'a dropped connection is reconciled with exactly one probe');
+
+  // 6. The same transport failure, but the probe proves nothing landed: the
+  //    original network error is what the user sees.
+  installFetch((entry) => {
+    const body = entry.body;
+    if (body.method === 'aria2.addUri') throw new TypeError('Failed to fetch');
+    return jsonResponse({ jsonrpc: '2.0', id: '1', error: { code: 1, message: 'GID not found' } });
+  });
+  const droppedAndLost = await capture(client.addUri('https://a/1'));
+  assert.equal(droppedAndLost.error?.message, 'errNetwork',
+    'a dropped connection aria2 confirms never landed reports the network failure');
+
+  // 7. A body that is not JSON at all (a proxy splash page) is no answer either.
+  installFetch((entry) => (entry.body.method === 'aria2.addUri'
+    ? nonJsonResponse()
+    : resultResponse({ gid: entry.body.params[0], status: 'active' })));
+  const landedAfterGarbage = await client.addUri('https://a/1');
+  assert.match(landedAfterGarbage, /^[0-9a-f]{16}$/, 'a garbled reply is reconciled like a lost one');
+
+  // 8. A `result` that is not a gid is not an answer: it must never be reported
+  //    as an empty success the caller would act on.
+  installFetch((entry) => (entry.body.method === 'aria2.addUri'
+    ? resultResponse({ notAGid: true })
+    : resultResponse({ gid: entry.body.params[0], status: 'active' })));
+  const landedAfterBadResult = await client.addUri('https://a/1');
+  assert.match(landedAfterBadResult, /^[0-9a-f]{16}$/, 'a non-gid result falls through to the probe');
+  installFetch((entry) => (entry.body.method === 'aria2.addUri'
+    ? resultResponse({ notAGid: true })
+    : jsonResponse({ jsonrpc: '2.0', id: '1', error: { code: 1, message: 'GID not found' } })));
+  const badResultLost = await capture(client.addUri('https://a/1'));
+  assert.equal(badResultLost.error?.message, 'errBadRpcResponse',
+    'a non-gid result aria2 confirms never landed reports a bad response, never an empty success');
+
+  // 9. HTTP 401 is the RPC layer refusing before dispatch: nothing can have
+  //    landed, so it is not probed either.
+  installFetch(() => nonJsonResponse({ ok: false, status: 401 }));
+  const unauthorized = await capture(client.addUri('https://a/1'));
+  assert.equal(unauthorized.error?.message, 'errUnauthorized', 'a 401 reports the unauthorized message');
+  assert.equal(captured.length, 1, 'a 401 is a refusal and is not reconciled');
+
+  // 10. findAddedGid() itself: '' means "aria2 says it does not exist", while a
+  //     probe that could not be answered must throw rather than read as absence.
+  installFetch(() => jsonResponse({ jsonrpc: '2.0', id: '1', error: { code: 1, message: 'GID not found' } }));
+  assert.equal(await client.findAddedGid('deadbeefdeadbeef'), '', 'a conclusive "no such download" answers with an empty gid');
+  installFetch(() => { throw new TypeError('Failed to fetch'); });
+  const unanswerable = await capture(client.findAddedGid('deadbeefdeadbeef'));
+  assert.ok(unanswerable.error, 'a probe that could not be answered rejects instead of answering "absent"');
+  installFetch(() => resultResponse({ status: 'active' }));
+  const noGid = await capture(client.findAddedGid('deadbeefdeadbeef'));
+  assert.equal(noGid.error?.message, 'errBadRpcResponse', 'a result without a gid is not evidence of absence');
+
+  // 11. findAddedGids(): a row that does not echo the gid proves nothing and must
+  //     not be counted as landed.
+  installFetch(() => resultResponse([[{ gid: 'g1', status: 'active' }], [{}], { code: 1, message: 'GID not found' }]));
+  const probed = await client.findAddedGids(['g1', 'g2', 'g3']);
+  assert.deepEqual([...probed], ['g1'], 'only a row that echoes its gid counts as landed');
 }
 
 {
@@ -660,6 +771,29 @@ assert.match(String(captured[0].body.params[2].gid), /^[0-9a-f]{16}$/,
 }
 
 {
+  // A batch whose connection was dropped is reconciled exactly like a lost
+  // timeout, and a refused batch is still not probed.
+  const client = new Aria2RPC(RPC_URL, '', 500);
+  const chosen = [];
+  installFetch((entry) => {
+    const body = entry.body;
+    if (body.method !== 'system.multicall') return resultResponse('OK');
+    const batch = body.params[0];
+    if (batch.every((c) => c.methodName === 'aria2.addUri')) {
+      for (const call of batch) chosen.push(call.params[1].gid);
+      throw new TypeError('Failed to fetch');
+    }
+    return resultResponse(batch.map((c) => [{ gid: c.params[0], status: 'active' }]));
+  });
+  const recovered = await client.addUriList(['https://a/1', 'https://a/2']);
+  assert.deepEqual(recovered.gids, chosen, 'both links of a dropped batch are recovered from the probe');
+  installFetch(() => jsonResponse({ jsonrpc: '2.0', id: '1', error: { code: 28, message: 'Bad option' } }));
+  const refusedBatch = await capture(client.addUriList(['https://a/1', 'https://a/2']));
+  assert.equal(refusedBatch.error?.message, 'Bad option', 'a refused batch reports aria2\'s own message');
+  assert.equal(captured.length, 1, 'a refused batch is not reconciled');
+}
+
+{
   // A torrent upload is reconciled the same way.
   const client = new Aria2RPC(RPC_URL, '', 500);
   installFetch((entry) => {
@@ -681,4 +815,4 @@ assert.match(String(captured[0].body.params[2].gid), /^[0-9a-f]{16}$/,
 uninstallFetch();
 assert.equal(globalThis.fetch, realFetch, 'the global fetch is restored when the suite finishes');
 
-console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, four-call multicall payload with shared task field list, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, independent multi-link add as one addUri per link with each refused link reason preserved, batched on-demand file-detail lookup with per-call fault tolerance, single-request bulk removal with per-call failure tolerance, stopped-record listing, the remaining task-level method parameter shapes, and the reconciled add paths — a lost reply resolved by probing the chosen gid, a lost reply aria2 confirms never landed reported as a failure, an unanswerable probe that invents nothing, a refusal that is never probed, the batch path naming one gid per link and reconciling a lost multicall with a single probe, a link the probe proves never landed reporting the timeout that lost it rather than \"Unknown error\", an unanswerable probe keeping the add\u2019s own timeout instead of the probe\u2019s failure, and a torrent upload reconciled the same way)');
+console.log('ALL TESTS PASSED: rpc (JSON-RPC request shape and ids, positional token handling incl. no token: leak for an empty secret, five-call multicall payload with shared task field list and both waiting windows merged in queue order, result shaping and missing-stat degradation, per-call and envelope error surfacing, bad/non-JSON/truncated responses, HTTP 401 vs proxy error detail, timeouts that fire and constructor clamping, external abort before and during a request, URL credentials to a Basic header (percent-encoded and UTF-8, and a missing btoa), invalid endpoint rejection before any fetch, dashboard page-size clamping, independent multi-link add as one addUri per link with each refused link reason preserved, batched on-demand file-detail lookup with per-call fault tolerance, batched bulk removal that reports what was really cleared (a batch whose reply never arrived is not counted), paged listing of every stopped record, a fractional page size falling back instead of asking for 0 rows, the remaining task-level method parameter shapes, and the reconciled add paths — a lost reply resolved by probing the chosen gid, a lost reply aria2 confirms never landed reported as a failure, an unanswerable probe that invents nothing, a refusal that is never probed, the batch path naming one gid per link and reconciling a lost multicall with a single probe, a link the probe proves never landed reporting the timeout that lost it rather than \"Unknown error\", an unanswerable probe keeping the add\u2019s own timeout instead of the probe\u2019s failure, a torrent upload reconciled the same way, and every ambiguous add outcome — a dropped connection, a garbled body, a non-gid result — being probed rather than reported as a failure while a refusal and a 401 are never probed)');

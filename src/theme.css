@@ -87,3 +87,8 @@ button {
 }
 button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 button:disabled { opacity: 0.6; cursor: not-allowed; }
+
+/* Form controls do not inherit `font-family` from `body`, so every button and
+   field was rendering in the UA default face while the rest of the page used the
+   declared stack (and its CJK fallbacks). */
+button, input, textarea, select { font-family: inherit; }

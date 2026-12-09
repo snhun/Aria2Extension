@@ -18,8 +18,10 @@ on:
         type: boolean
         default: true
 
+# `verify` only builds and tests, so it needs read access. The release job is the
+# only one that writes, and it asks for `contents: write` itself.
 permissions:
-  contents: write
+  contents: read
 
 # Keyed on the *version* for manual runs: two dispatches of the same version from
 # different refs would otherwise run in parallel and race for the same v<version>
@@ -58,6 +60,8 @@ jobs:
   build:
     needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -164,7 +168,16 @@ jobs:
             # that appears nowhere in `git log` — after the whole build had run.
             # `^{}` yields the commit for an annotated tag and nothing for a
             # lightweight one, so the plain ref is the fallback.
-            tag_sha="$(git ls-remote origin "refs/tags/v${VER}^{}" | awk '{print $1}')"
+            # The peeled ref is fetched on its own so its exit status is not
+            # swallowed by `awk` in a pipeline: a transient network failure used to
+            # yield an empty value, fall back to the *tag object* id of an
+            # annotated tag, and report a perfectly placed tag as pointing
+            # somewhere else.
+            if ! peeled="$(git ls-remote origin "refs/tags/v${VER}^{}")"; then
+              echo "::error::Could not query the peeled tag; refusing to release blind."
+              exit 1
+            fi
+            tag_sha="$(awk '{print $1}' <<<"$peeled")"
             if [ -z "$tag_sha" ]; then
               tag_sha="$(awk '{print $1}' <<<"$existing")"
             fi

@@ -23,10 +23,16 @@ const SOCKS_SCHEME_RE = /^socks\w*:\/\//i;
 const STRING_KEYS = new Set(['rpcUrl', 'rpcSecret', 'globalProxy', 'excludedDomains']);
 const BOOL_KEYS = new Set(['interceptEnabled', 'forwardCookies']);
 const FALSEY_STRINGS_RE = /^(?:false|0|no|off)$/i;
-const LEADING_WILDCARD_RE = /^(?:\*\.)+/;
 const TRAILING_DOTS_RE = /\.+$/;
 const LEADING_DOTS_RE = /^\.+/;
 const NON_ASCII_RE = /[^\x00-\x7f]/;
+// The only two shapes `isHostExcluded()` can ever match against a URL's
+// `hostname`: a bare (optionally `_`/`-`-bearing) DNS name, or a bracketed IPv6
+// literal. Anything else — percent-encoding, userinfo, a port, a control
+// character — is a rule that silently never matches.
+const HOSTNAME_RE = /^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*|\[[0-9a-f:.]+\])$/;
+// A special scheme spelled without `//` still parses as an absolute URL.
+const SCHEME_NO_SLASHES_RE = /^(?:https?|ftp|file):/i;
 
 export function sanitizeHeaderValue(value) {
   return typeof value === 'string' ? value.replace(CTRL_CHARS_GLOBAL_RE, '').trim() : '';
@@ -98,12 +104,20 @@ function normalizeRule(raw) {
   // which is worse than ignoring the rule. Drop it instead.
   if (s.includes('*')) return '';
   if (!s || /\s/.test(s)) return '';
-  if (NON_ASCII_RE.test(s)) {
+  if (NON_ASCII_RE.test(s) || !HOSTNAME_RE.test(s)) {
+    // Either an IDN that still needs punycode, or something no hostname can
+    // contain: percent-encoding (`h%41st.com`, which the browser reports
+    // decoded as `hast.com`), userinfo (`user@host`), a port that survived the
+    // split, a control character. One URL parse resolves all of them, and a
+    // rule it cannot turn into a plain hostname can never match
+    // `isHostExcluded()` — keeping it would tell the user a host is excluded
+    // while nothing ever is, so it is dropped instead.
     try {
       s = new URL(`http://${s}`).hostname.toLowerCase();
     } catch {
       return '';
     }
+    if (!HOSTNAME_RE.test(s)) return '';
   }
   s = s.replace(TRAILING_DOTS_RE, '').replace(LEADING_DOTS_RE, '');
   return s;
@@ -145,16 +159,21 @@ export function parseExcludedDomains(text = '') {
     // never named stopped being intercepted. That is the same defect the comment
     // strip above fixes, reached through a different door.
     //
-    // A first part that is an absolute URL *with a path or query* therefore keeps
+    // A segment that is an absolute URL *with a path or query* therefore keeps
     // the rest of the line whole: everything after `scheme://host` is that URL's
     // own content. The pinned cases are unaffected — `a.com,b.com` and
     // `https://a.com,https://b.com` both have no `/ ? #` after the authority, so
     // they still split into separate rules.
-    const parts = withoutComment.split(/[,;]/);
-    if (parts.length > 1 && /^[a-z][a-z0-9+.-]*:\/\/[^/?#]+[/?#]/i.test(parts[0].trim())) {
-      parts.length = 1;
+    //
+    // The stop must be evaluated per segment, not on `parts[0]` alone: with
+    // `a.com, https://t.example/r?ids=a,b.example.net` the URL is the *second*
+    // segment, so the old first-segment-only guard let the split continue and
+    // turned the query tail `b.example.net` into a live rule the user never
+    // wrote.
+    for (const part of withoutComment.split(/[,;]/)) {
+      lines.push(part);
+      if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]+[/?#]/i.test(part.trim())) break;
     }
-    for (const part of parts) lines.push(part);
   }
   for (const raw of lines) {
     let s = raw.trim().toLowerCase();
@@ -175,6 +194,11 @@ export function parseExcludedDomains(text = '') {
       }
     } else {
       s = s.split(/[/?#]/)[0];
+      // A pasted `user:pw@host` (no scheme) must lose its userinfo *before* the
+      // port logic below, or the first colon cuts it down to the rule "user" and
+      // the host the user actually named is never excluded.
+      const at = s.lastIndexOf('@');
+      if (at !== -1) s = s.slice(at + 1);
       const firstColon = s.indexOf(':');
       if (firstColon !== -1) {
         if (s.indexOf(':', firstColon + 1) !== -1) {
@@ -183,19 +207,27 @@ export function parseExcludedDomains(text = '') {
           } catch {
             continue;
           }
+        } else if (SCHEME_NO_SLASHES_RE.test(s)) {
+          // `http:example.com` / `https:/example.com` parse as absolute URLs;
+          // cutting them at the colon would leave the rule "http".
+          try {
+            s = new URL(s).hostname.toLowerCase();
+          } catch {
+            continue;
+          }
         } else {
           s = s.slice(0, firstColon);
         }
       }
     }
-    s = s.replace(LEADING_WILDCARD_RE, '').replace(TRAILING_DOTS_RE, '').replace(LEADING_DOTS_RE, '');
-    if (!s || /\s/.test(s)) continue;
-    // Everything below is shared with the comma/semicolon split above: strip any
-    // remaining wildcard decoration, then IDNA-encode. A wildcard that is not the
-    // leading `*.` form ("*example.com", "example.com*", "a.*.com") can never
-    // match a hostname, because isHostExcluded() compares bare labels — silently
-    // keeping it means the user believes the host is excluded while nothing ever
-    // is.
+    // Everything below is shared with the comma/semicolon split above: strip the
+    // wildcard/dot decoration, IDNA-encode, and reject anything that is not a
+    // plain hostname. A wildcard that is not the leading `*.` form
+    // ("example.com*", "a.*.com") can never match a hostname, because
+    // isHostExcluded() compares bare labels — silently keeping it means the user
+    // believes the host is excluded while nothing ever is. A *leading* wildcard
+    // run is decoration and is stripped, so "*example.com" and "**.example.com"
+    // both mean "example.com and its subdomains".
     const rule = normalizeRule(s);
     if (rule) set.add(rule);
   }
@@ -317,7 +349,50 @@ export function getSafeProxy(raw) {
   return check.ok ? check.value : '';
 }
 
+/**
+ * The part of a proxy value aria2 keys its behaviour on, or `null` when the
+ * value cannot be read as a proxy at all.
+ *
+ * aria2 normalises `--all-proxy` itself (OptionHandlerImpl.cc): it accepts an
+ * `http://` or `https://` prefix, rewrites the scheme to plain `http` and stores
+ * `http://[user:pass@]host[:port]`. So `proxy:8080`, `http://proxy:8080` and
+ * `https://proxy:8080` are the *same* setting. The popup needs that equivalence
+ * to tell "the user changed nothing" from "the user typed the same proxy
+ * differently": re-sending `changeOption` for a value the task already has is at
+ * best a wasted round trip and at worst restarts a running download, which drops
+ * every live connection.
+ *
+ * `''` means "no proxy"; `null` means "cannot be compared" (an unparseable or
+ * non-HTTP value such as a SOCKS proxy set in the daemon's own configuration),
+ * and callers must then never treat the change as a no-op.
+ */
+export function proxyIdentity(raw) {
+  if (typeof raw !== 'string') return null;
+  const val = raw.trim();
+  if (!val) return '';
+  let parsed;
+  try {
+    parsed = new URL(val.includes('://') ? val : `http://${val}`);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  return `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@${parsed.host}`;
+}
+
+/**
+ * True for values `Number()` would quietly turn into a number it is not:
+ * `true` becomes 1, `[]` and `' '` become 0. Both clamps must fall back to the
+ * default for these instead of honouring the coerced value, or a hand-edited or
+ * corrupted storage entry silently flips a setting to its most aggressive
+ * reading (500 ms polling / "intercept everything").
+ */
+function isCoercibleNonNumber(val) {
+  return typeof val === 'boolean' || Array.isArray(val) || (typeof val === 'string' && !val.trim());
+}
+
 export function clampPollInterval(val) {
+  if (isCoercibleNonNumber(val)) return DEFAULT_CONFIG.pollIntervalMs;
   const n = Number(val);
   if (!Number.isFinite(n) || n <= 0) return DEFAULT_CONFIG.pollIntervalMs;
   return Math.min(MAX_POLL_INTERVAL_MS, Math.max(MIN_POLL_INTERVAL_MS, Math.round(n)));
@@ -333,9 +408,7 @@ export function clampMinSizeMB(val) {
   // intercepts every download. Only a real number or a numeric string may reach
   // the zero branch, so anything else falls back to the default instead of
   // flipping the setting.
-  if (typeof val === 'boolean' || Array.isArray(val) || (typeof val === 'string' && !val.trim())) {
-    return DEFAULT_CONFIG.minSizeMB;
-  }
+  if (isCoercibleNonNumber(val)) return DEFAULT_CONFIG.minSizeMB;
   const n = Number(val);
   if (!Number.isFinite(n)) return DEFAULT_CONFIG.minSizeMB;
   // A negative size is nonsense and must not silently become "intercept
@@ -351,6 +424,21 @@ export function isValidMinSize(val) {
   if (val === '' || val === null || val === undefined) return true;
   const n = Number(val);
   return Number.isFinite(n) && n >= 0;
+}
+
+/**
+ * True when a raw poll-interval input is usable (used to reject before saving).
+ *
+ * An empty field still means "not filled in" (the default is stored), but a
+ * zero or negative interval is nonsense and is refused with a message rather
+ * than silently becoming the 1500 ms default — the same rule `isValidMinSize`
+ * applies to a negative size.
+ */
+export function isValidPollInterval(val) {
+  if (val === '' || val === null || val === undefined) return true;
+  if (isCoercibleNonNumber(val)) return false;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0;
 }
 
 export function hasConfigChanges(changes) {

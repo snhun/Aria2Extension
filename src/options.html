@@ -71,7 +71,9 @@
 <body>
   <div class="card">
     <div class="title">
-      <img src="icons/icon48.png" alt="Aria2" />
+      <!-- Decorative: the heading right beside it already names the extension, so
+           an alt text would make a screen reader announce "Aria2" twice. -->
+      <img src="icons/icon48.png" alt="" />
       <span data-i18n="optionsHeading">Aria2 Download Settings</span>
     </div>
 
@@ -96,12 +98,14 @@
 
     <div class="field">
       <label for="minSizeMB" data-i18n="optMinSize">Minimum Intercept File Size (MB)</label>
-      <input id="minSizeMB" type="number" min="0" max="1048576" step="any" />
+      <input id="minSizeMB" type="number" min="0" max="1048576" step="any" aria-describedby="minSizeMBHint" />
+      <div class="hint" id="minSizeMBHint" data-i18n="optMinSizeHint"></div>
     </div>
 
     <div class="field">
       <label for="pollIntervalMs" data-i18n="optPollInterval">Popup Refresh Interval (ms)</label>
-      <input id="pollIntervalMs" type="number" min="500" max="60000" step="100" />
+      <input id="pollIntervalMs" type="number" min="500" max="60000" step="100" aria-describedby="pollIntervalMsHint" />
+      <div class="hint" id="pollIntervalMsHint" data-i18n="optPollIntervalHint"></div>
     </div>
 
     <div class="field">

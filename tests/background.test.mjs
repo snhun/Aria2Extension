@@ -484,7 +484,78 @@ const scenarios = {
       referrer: 'https://example.com/page'
     }),
     calls, requests
-  })
+  }),
+  proxyConfigHangs: async () => {
+    // A cold worker whose storage read never settles. The handler has to fail
+    // closed on its own 1.5s budget: waiting out CONFIG_READ_TIMEOUT_MS (5s)
+    // *before* the deadline even starts pushed the whole handler past the
+    // popup's 8s sendMessage timeout, so the popup reported "save failed" while
+    // the worker was still changing the daemon's state.
+    const started = Date.now();
+    const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
+    return { resp, elapsed: Date.now() - started, requests };
+  },
+  proxyChangeOptionDropped: async () => {
+    // aria2 applied the option (it parks the group while it swaps 'all-proxy')
+    // and the connection was then dropped, so the reply never arrived and fetch
+    // reports a transport error rather than a timeout. That is exactly as
+    // ambiguous as a timeout: treating it as a failure skipped the repair and
+    // left a running task parked while the popup said "save failed".
+    let status = 'active';
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      if (b.method === 'aria2.changeOption') {
+        status = 'paused';
+        throw new TypeError('Failed to fetch');
+      }
+      if (b.method === 'aria2.unpause') { calls.push(['unpause']); status = 'active'; }
+      const result = b.method === 'aria2.tellStatus' ? { status } : 'OK';
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result }) };
+    };
+    const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
+    return { resp, calls, requests };
+  },
+  proxyResumeUnknown: async () => {
+    // The first status read says "active" and changeOption succeeds, then every
+    // later read fails. Nothing was observed about the paused/running question,
+    // so the answer must be 'unconfirmed' — not a definite "not resumed", which
+    // the popup turns into "please resume it manually" (an aria2 error for a task
+    // that is most likely running).
+    let reads = 0;
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      if (b.method === 'aria2.tellStatus') {
+        reads++;
+        if (reads > 1) throw new TypeError('Failed to fetch');
+        return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result: { status: 'active' } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result: 'OK' }) };
+    };
+    const resp = await new Promise((r) => listeners.message[0]({ type: 'applyTaskProxy', gid: 'g1', proxy: 'http://p:1' }, { id: 'test-extension-id' }, r));
+    return { resp, calls, requests };
+  },
+  cleanupFailsNotifies: async () => {
+    // The browser keeps the download (cancel failed) and the aria2 duplicate
+    // cannot be dropped. Two copies now exist and the user knows about neither
+    // unless this path says so — it used to swallow the failure silently.
+    globalThis.fetch = async (u, i) => {
+      const b = JSON.parse(String(i.body));
+      requests.push({ url: String(u), body: b });
+      if (b.method === 'aria2.forceRemove') {
+        return { ok: false, status: 500, json: async () => { throw new SyntaxError('x'); } };
+      }
+      const result = b.method === 'aria2.addUri' ? 'gid-added' : 'OK';
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: b.id, result }) };
+    };
+    const suggests = await fire(30);
+    return {
+      suggests,
+      notifications: calls.filter(([n]) => n === 'notify').map(([, title, message]) => ({ title, message })),
+      requests
+    };
+  }
 };
 
 const result = await scenarios[SCENARIO]();
@@ -861,4 +932,56 @@ const methods = (requests) => requests.map((r) => r.body.method);
     'the surviving aria2 task is announced instead of disappearing silently');
 }
 
-console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, an unanswerable reconciliation and a stale same-URI task neither invent nor delete a gid, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working, \"Task added\" is announced only once ownership is settled so a fallback never claims success, an unreadable status is reported as unconfirmed rather than as a definite \"not resumed\", a non-string proxy in an applyTaskProxy message is refused instead of clearing the task\u2019s proxy, and a watchdog release that races a winning cancel keeps the aria2 copy (the only one left) and announces it instead of deleting both)');
+// ------------------------- the proxy handler is bounded by its own config budget
+{
+  const r = runScenario('proxyConfigHangs', { storageHangs: true });
+  assert.equal(r.resp.ok, false, 'a config read that never settles fails closed instead of mutating a guessed endpoint');
+  assert.equal(r.resp.error, 'errConfigUnavailable', 'and says the config is unavailable');
+  assert.equal(r.requests.length, 0, 'nothing is sent to the factory endpoint');
+  assert.ok(r.elapsed < 4000, `the handler answers on its own 1.5s budget, not the 5s read timeout (took ${r.elapsed}ms)`);
+}
+
+// ------------------------- a dropped changeOption reply still repairs the task
+{
+  const r = runScenario('proxyChangeOptionDropped', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.resp.ok, true, 'a transport failure after the option was applied is not a refusal');
+  assert.equal(r.resp.unconfirmed, true, 'and the outcome is reported as unconfirmed');
+  assert.equal(r.calls.some(([name]) => name === 'unpause'), true,
+    'the resume repair still runs, so a task aria2 parked does not stay parked');
+  assert.equal(r.resp.resumed, true, 'and the result of that repair is reported');
+}
+
+// ------------------------- no observation at all is "unconfirmed", not "not resumed"
+{
+  const r = runScenario('proxyResumeUnknown', { storage: { interceptEnabled: true, minSizeMB: 10 } });
+  assert.equal(r.resp.ok, true, 'a status that cannot be read after the change is not a hard failure');
+  assert.equal(r.resp.unconfirmed, true,
+    'zero observations are reported as unconfirmed, so the popup never advises "resume it manually"');
+  assert.equal(r.calls.some(([name]) => name === 'unpause'), false,
+    'and nothing is revived on the strength of an unreadable status');
+}
+
+// ------------------------- a failed cleanup is announced, not silent
+{
+  const r = runScenario('cleanupFailsNotifies', {
+    storage: { interceptEnabled: true, minSizeMB: 10 },
+    cancelThrows: true
+  });
+  assert.equal(r.suggests, 1, 'the browser keeps its copy when the cancel fails');
+  assert.equal(r.requests.some((q) => q.body.method === 'aria2.forceRemove'), true,
+    'the aria2 duplicate is dropped before anything else');
+  assert.equal(r.notifications.some((n) => n.message === 'notifyDuplicateLeft'), true,
+    'a cleanup that failed says so: two copies now exist and the user must know');
+}
+
+// ------------------------- failing closed is announced too
+{
+  const r = runScenario('storageAlwaysFails', {
+    storage: { interceptEnabled: false, excludedDomains: 'secret.example.com', rpcUrl: 'http://remote:6800/jsonrpc', minSizeMB: 10 },
+    storageFailsOn: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+  });
+  assert.equal(r.calls.some(([name, , message]) => name === 'notify' && message === 'errConfigUnavailable'), true,
+    'an unreadable config is announced, so interception is not silently off');
+}
+
+console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, an unanswerable reconciliation and a stale same-URI task neither invent nor delete a gid, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working, \"Task added\" is announced only once ownership is settled so a fallback never claims success, an unreadable status is reported as unconfirmed rather than as a definite \"not resumed\", a non-string proxy in an applyTaskProxy message is refused instead of clearing the task\u2019s proxy, a watchdog release that races a winning cancel keeps the aria2 copy (the only one left) and announces it instead of deleting both, the proxy handler answering on its own config budget, a dropped changeOption reply still repairing a parked task, zero observations being reported as unconfirmed rather than as "not resumed", and a failed cleanup or an unreadable config being announced instead of silently leaving a duplicate)');

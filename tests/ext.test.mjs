@@ -29,6 +29,8 @@ import {
   clampPollInterval,
   clampMinSizeMB,
   isValidMinSize,
+  isValidPollInterval,
+  proxyIdentity,
   normalizeConfig,
   applyStorageChanges,
   sanitizeHeaderValue,
@@ -312,6 +314,35 @@ assert.deepEqual([...parseExcludedDomains('a.com,b.com')], ['a.com', 'b.com'],
   'a comma between two bare hosts is still a separator');
 assert.deepEqual([...parseExcludedDomains('https://a.com,https://b.com')], ['a.com', 'b.com'],
   'a comma between two scheme-only URLs is still a separator');
+// The stop must be evaluated per segment, not only on the first one: a URL that
+// comes *after* a bare host still owns every comma behind it. With the old
+// first-segment-only guard the query tail became a live rule, so a host the user
+// never wrote silently stopped being intercepted.
+assert.deepEqual([...parseExcludedDomains('a.com, https://t.example/r?ids=a,b.example.net')].sort(),
+  ['a.com', 't.example'],
+  'a URL after a bare host keeps its own query tail out of the rule set');
+assert.deepEqual([...parseExcludedDomains('https://t.example/r?ids=a,b.example.net, c.com')],
+  ['t.example'],
+  'everything behind an absolute URL with a path belongs to that URL');
+
+// A rule that can never match a hostname is worse than no rule: the user believes
+// the host is excluded while every download from it is still intercepted. Each of
+// these used to be stored verbatim (or cut down to a meaningless fragment).
+assert.deepEqual([...parseExcludedDomains('h%41st.com')], ['hast.com'],
+  'a percent-encoded host is stored decoded, which is what URL.hostname reports');
+assert.deepEqual([...parseExcludedDomains('user@evil.com')], ['evil.com'],
+  'a pasted userinfo is dropped and the host behind it becomes the rule');
+assert.deepEqual([...parseExcludedDomains('user:pw@host.example')], ['host.example'],
+  'a pasted user:password@host is not cut at its first colon into the rule "user"');
+assert.deepEqual([...parseExcludedDomains('http:example.com')], ['example.com'],
+  'a special scheme spelled without // still parses as an absolute URL');
+assert.deepEqual([...parseExcludedDomains('a.com\u0001b.com')], [],
+  'a rule containing a control character is dropped rather than kept as a silent no-op');
+assert.deepEqual([...parseExcludedDomains('a.com:8080')], ['a.com'],
+  'a host:port pair still reduces to the host');
+for (const rule of parseExcludedDomains('h%41st.com\nuser@evil.com\nuser:pw@host.example\nhttp:example.com')) {
+  assert.equal(/[#*/?@%\s:]/.test(rule), false, `a stored rule is a plain hostname (${rule})`);
+}
 
 // ------------------------------------------------------ excluded host matching
 const excl = parseExcludedDomains('example.com\nsub.test.com\n127.0.0.1');
@@ -441,6 +472,29 @@ for (const input of [
   assert.equal(check.errorKey === 'errInvalidProxy' || check.errorKey === 'errSocksProxyUnsupported', true, `a rejected proxy carries an error key (${label})`);
   assert.equal(getSafeProxy(input), '', `getSafeProxy returns "" for the invalid proxy ${label}`);
 }
+// proxyIdentity() answers "is this the same proxy aria2 is already using?" — aria2
+// rewrites the scheme to plain http and stores `http://[user:pass@]host[:port]`, so
+// the three spellings below are one setting. Re-sending changeOption for a value the
+// task already has is at best a wasted round trip and at worst a restart of a running
+// download, so the popup must be able to tell them apart.
+for (const [a, b] of [
+  ['proxy:8080', 'http://proxy:8080'],
+  ['http://proxy:8080', 'https://proxy:8080'],
+  ['HTTP://Proxy:8080', 'proxy:8080'],
+  ['http://user:pw@proxy:8080', 'user:pw@proxy:8080'],
+  ['', '   ']
+]) {
+  assert.equal(proxyIdentity(a), proxyIdentity(b), `${JSON.stringify(a)} and ${JSON.stringify(b)} are the same aria2 proxy setting`);
+}
+assert.notEqual(proxyIdentity('proxy:8080'), proxyIdentity('proxy:8081'), 'a different port is a different proxy');
+assert.notEqual(proxyIdentity('proxy:8080'), proxyIdentity('other:8080'), 'a different host is a different proxy');
+assert.equal(proxyIdentity(''), '', 'no proxy has the empty identity');
+assert.equal(proxyIdentity('socks5://127.0.0.1:1080'), null, 'a value that cannot be read as an HTTP proxy is not comparable');
+assert.equal(proxyIdentity('http://'), null, 'an unparseable value is not comparable');
+assert.equal(proxyIdentity(null), null, 'a non-string value is not comparable');
+// The popup must never treat "cannot be compared" as "unchanged": a stored SOCKS
+// proxy set in the daemon's own configuration has to be overwritable.
+assert.notEqual(proxyIdentity('socks5://127.0.0.1:1080'), proxyIdentity(''), 'an unreadable proxy is never equal to "no proxy"');
 // A NUL is a control character too, and it survives trim().
 assert.equal(validateProxy('http://127.0.0.1:7890\0').ok, false, 'a NUL byte in the proxy is rejected');
 // Non-string input is treated as "not configured" rather than crashing the save.
@@ -471,6 +525,24 @@ assert.equal(clampPollInterval(59999), 59999, 'anything inside the range is kept
 assert.equal(clampPollInterval(60000), 60000, 'the ceiling itself is kept');
 assert.equal(clampPollInterval(60001), 60000, 'an interval above the ceiling is clamped to 60000 ms');
 assert.equal(clampPollInterval(1e9), 60000, 'a huge interval is clamped to 60000 ms');
+// `Number()` maps several non-numbers to a number they are not: `true` becomes 1,
+// which would clamp to the 500 ms floor — three times the default RPC rate, from
+// one corrupted or hand-edited storage value. The size clamp already guarded
+// against exactly this; the interval must too.
+assert.equal(clampPollInterval(true), DEFAULT_CONFIG.pollIntervalMs, 'a stored boolean true is not an interval');
+assert.equal(clampPollInterval(false), DEFAULT_CONFIG.pollIntervalMs, 'a stored boolean false is not an interval');
+assert.equal(clampPollInterval([]), DEFAULT_CONFIG.pollIntervalMs, 'a stored array is not an interval');
+// The options page refuses a zero/negative interval with a message instead of
+// silently storing the default, but still accepts an empty field ("not filled
+// in") and an out-of-range positive value (clamped, and shown clamped).
+assert.equal(isValidPollInterval(''), true, 'an empty interval field means "not filled in", which is allowed');
+assert.equal(isValidPollInterval(null), true, 'a null interval is "not filled in"');
+assert.equal(isValidPollInterval(0), false, 'a zero interval is invalid');
+assert.equal(isValidPollInterval('-1'), false, 'a negative interval typed into the field is invalid');
+assert.equal(isValidPollInterval('abc'), false, 'a non-numeric interval is invalid');
+assert.equal(isValidPollInterval(true), false, 'a boolean is not an interval');
+assert.equal(isValidPollInterval(300), true, 'an interval below the floor is valid (it is clamped to 500 ms and shown clamped)');
+assert.equal(isValidPollInterval('1500'), true, 'a numeric string interval is valid');
 
 // ------------------------------------------------------------- clamp: min size
 // "Minimum intercept file size". An empty number input reads as "" and means
@@ -688,4 +760,4 @@ globalThis.chrome.permissions = undefined;
 assert.equal(await browserBound.hasCookiePermission(), false, 'hasCookiePermission() returns false when the API does not exist');
 delete globalThis.chrome;
 
-console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected, percent-encoded passwords preserved for aria2 to decode, explicit default ports kept, IPv6 brackets kept), poll-interval and min-size clamping at every documented boundary (with negatives and non-numeric values rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, a comma inside a trailing comment or inside a URL\u2019s own path/query never becoming a live rule (while a comma between two bare hosts or two scheme-only URLs still separates them), the single config reader propagating a storage failure instead of substituting defaults, browser-storage/permission wrappers and the i18n key fallback)');
+console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected, percent-encoded passwords preserved for aria2 to decode, explicit default ports kept, IPv6 brackets kept), poll-interval and min-size clamping at every documented boundary (with negatives and non-numeric values rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, a comma inside a trailing comment or inside a URL\u2019s own path/query never becoming a live rule (while a comma between two bare hosts or two scheme-only URLs still separates them), a comma inside a URL that follows a bare host never becoming a live rule either, percent-encoded/userinfo/scheme-without-slashes/control-character rules being normalised or dropped instead of stored as silent no-ops, a proxy identity comparison that mirrors the daemon normalisation, a zero/negative poll interval being refused by the options page while an empty one still means the default, and the single config reader propagating a storage failure instead of substituting defaults, browser-storage/permission wrappers and the i18n key fallback)');

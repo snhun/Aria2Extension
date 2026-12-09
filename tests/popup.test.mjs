@@ -8,47 +8,13 @@
  * choose where the file lands: percent-decoding that once yields `../.bashrc`,
  * which would escape the download directory entirely.
  *
- * `fileEntryName()` is module-private inside popup.js, so it is reproduced here
- * verbatim. `tests/popup-source.test.mjs` asserts the two stay in sync.
+ * `fileEntryName()` used to be module-private inside popup.js and was reproduced
+ * here verbatim, with a second suite asserting the copy had not drifted. It now
+ * lives in src/lib/names.js and is imported directly, so these tests exercise the
+ * real implementation the popup uses.
  */
 import assert from 'node:assert/strict';
-import { extractFilename } from '../src/lib/ext.js';
-
-const text = (value) => (typeof value === 'string' ? value : '');
-
-// --- verbatim copy of src/popup.js:uriPathPart() ---------------------------
-function uriPathPart(uri) {
-  const withoutQuery = uri.split(/[?#]/)[0];
-  const schemeMatch = /^[a-z][a-z0-9+.-]*:\/\//i.exec(withoutQuery);
-  if (!schemeMatch) return withoutQuery;
-  const afterScheme = withoutQuery.slice(schemeMatch[0].length);
-  const slash = afterScheme.indexOf('/');
-  return slash === -1 ? '' : afterScheme.slice(slash);
-}
-// --------------------------------------------------------------------------
-
-// --- verbatim copy of src/popup.js:fileEntryName() -------------------------
-function fileEntryName(file) {
-  const rawPath = text(file?.path);
-  if (rawPath && !/[\\/]$/.test(rawPath)) {
-    const fromPath = extractFilename(rawPath);
-    if (fromPath && !fromPath.endsWith(':')) return fromPath;
-  }
-  const uriName = text(file?.uris?.[0]?.uri);
-  if (uriName) {
-    const base = extractFilename(uriPathPart(uriName));
-    if (base && !base.endsWith(':')) {
-      let decoded = base;
-      try {
-        decoded = decodeURIComponent(base);
-      } catch {}
-      const safe = extractFilename(decoded);
-      if (safe) return safe;
-    }
-  }
-  return '';
-}
-// --------------------------------------------------------------------------
+import { fileEntryName, uriPathPart } from '../src/lib/names.js';
 
 const isSafeOut = (name) => typeof name === 'string'
   && !/[\\/]/.test(name)
@@ -153,5 +119,19 @@ assert.equal(fileEntryName({}), '', 'an empty file entry yields no name');
 assert.equal(fileEntryName(null), '', 'a null file entry yields no name');
 assert.equal(fileEntryName({ uris: [{ uri: 'http://h/%ZZ.bin' }], path: '/dl/' }), '%ZZ.bin',
   'an undecodable escape falls back to the raw URI basename');
+
+// The two properties the deleted popup-source suite used to assert on the *source
+// text*: decoding happens before the basename reduction, and what is returned is
+// the reduced value. Stated here as behaviour, against the real implementation.
+assert.equal(fileEntryName({ uris: [{ uri: 'http://h/a%2Fb.bin' }], path: '/dl/' }), 'b.bin',
+  'decoding happens before the basename reduction, so %2f cannot escape --dir');
+assert.equal(fileEntryName({ uris: [{ uri: 'http://h/a%2e%2e%2fb.bin' }], path: '/dl/' }), 'b.bin',
+  'a decoded dot segment is reduced to the bare final segment');
+// uriPathPart() is exported for the same reason: the authority must be stripped
+// before a basename is taken, or a root request is named after its host.
+assert.equal(uriPathPart('http://mirror/'), '/', 'a root URL keeps only its path');
+assert.equal(uriPathPart('http://mirror'), '', 'a URL with no path has no path component');
+assert.equal(uriPathPart('magnet:?xt=urn:btih:abc'), 'magnet:', 'a non-hierarchical URI is returned unchanged');
+assert.equal(uriPathPart('http://h/a.bin?x=1#f'), '/a.bin', 'the query and fragment are stripped');
 
 console.log('ALL TESTS PASSED: popup (aria2 `out` derivation — traversal and dot-segment URIs reduced to a bare final segment, directory-only, magnet and root-path URIs yield no name instead of the host, percent-encoded/UTF-8/query/Windows names preserved, malformed input degrades to empty)');

@@ -22,7 +22,8 @@ const POPUP_URL = new URL('../../src/popup.js', import.meta.url);
 const POPUP_IDS = [
   'globalStat', 'list', 'toast', 'connBanner', 'uriInput', 'addBtn', 'pauseAllBtn',
   'dropOverlay', 'purgeBtn', 'openOptions', 'proxyDialog', 'proxyTaskName',
-  'taskProxyInput', 'proxyDlgErr', 'proxyDlgHint', 'proxyCancelBtn', 'proxySaveBtn'
+  'taskProxyInput', 'proxyDlgErr', 'proxyDlgHint', 'proxyCancelBtn', 'proxySaveBtn',
+  'pickTorrentBtn', 'torrentFileInput'
 ];
 
 /**
@@ -43,12 +44,16 @@ function buildDom(document) {
   const toolbar = document.createElement('div');
   const uriInput = document.createElement('input');
   uriInput.id = 'uriInput';
+  const pickTorrentBtn = document.createElement('button');
+  pickTorrentBtn.id = 'pickTorrentBtn';
+  const torrentFileInput = document.createElement('input');
+  torrentFileInput.id = 'torrentFileInput';
   const pauseAllBtn = document.createElement('button');
   pauseAllBtn.id = 'pauseAllBtn';
   pauseAllBtn.disabled = true;
   const addBtn = document.createElement('button');
   addBtn.id = 'addBtn';
-  toolbar.append(uriInput, pauseAllBtn, addBtn);
+  toolbar.append(uriInput, pickTorrentBtn, torrentFileInput, pauseAllBtn, addBtn);
 
   const toast = document.createElement('div');
   toast.id = 'toast';
@@ -91,7 +96,7 @@ function buildDom(document) {
     const el = document.getElementById(id);
     if (!el) throw new Error(`harness bug: #${id} was not created`);
   }
-  return { document, list, connBanner, toast, uriInput, addBtn, pauseAllBtn, proxyDlg, proxyInput, proxyErr, proxySaveBtn, proxyTaskName, proxyHint, purgeBtn, globalStat };
+  return { document, list, connBanner, toast, uriInput, addBtn, pauseAllBtn, proxyDlg, proxyInput, proxyErr, proxySaveBtn, proxyTaskName, proxyHint, purgeBtn, globalStat, pickTorrentBtn, torrentFileInput };
 }
 
 /**

@@ -8,6 +8,7 @@ import {
   clampPollInterval,
   clampMinSizeMB,
   isValidMinSize,
+  isValidPollInterval,
   hasCookiePermission,
   getErrorMessage
 } from './lib/ext.js';
@@ -46,6 +47,13 @@ document.addEventListener('DOMContentLoaded', async () => {
   applyI18n();
   msgEl = document.getElementById('msg');
 
+  const versionEl = document.getElementById('version');
+  try {
+    versionEl.textContent = `${t('extName')} v${ext.runtime.getManifest().version}`;
+  } catch {
+    versionEl.textContent = t('extName');
+  }
+
   // `readConfig()` propagates a storage failure instead of substituting the
   // defaults: this page would otherwise show — and, on the next Save, *write* —
   // the factory values over the user's real configuration. A settings form must
@@ -59,6 +67,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       break;
     } catch (err) {
       loadError = getErrorMessage(err, t('errUnknown'));
+      // A short pause between attempts: the failure is usually momentary (profile
+      // still loading, lock contention), and three reads in the same tick are
+      // three identical failures.
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 150));
     }
   }
   const els = Object.fromEntries(
@@ -69,6 +81,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     for (const k of [...fields, ...checks]) els[k].disabled = true;
     document.getElementById('saveBtn').disabled = true;
     document.getElementById('resetBtn').disabled = true;
+    // Test is disabled too: its listener is registered below, so a live button
+    // here was a control that looked usable and did nothing at all.
+    document.getElementById('testBtn').disabled = true;
     return;
   }
 
@@ -90,21 +105,28 @@ document.addEventListener('DOMContentLoaded', async () => {
   // handler and the cookie-permission handler, so whichever `finally` ran last
   // re-enabled the button — and a Save issued in that window wrote a snapshot
   // that a still-in-flight earlier Save then overwrote.
+  //
+  // The cookie box is part of the same lock: it must not be toggled while a Save
+  // is in flight, or the patch written from the click-time snapshot (`true`) and
+  // the permission the untick just revoked disagree — storage says forwarding is
+  // on, the browser says there is no permission, and the page reported success.
   let saving = false;
   let cookiePromptOpen = false;
+  const cookieCheck = els.forwardCookies;
   const syncSaveEnabled = () => {
     saveBtn.disabled = saving || cookiePromptOpen;
+    cookieCheck.disabled = saving || cookiePromptOpen;
   };
 
-  const cookieCheck = els.forwardCookies;
   // Drop a stored `true` that the browser will not honour: the permission was
-  // revoked outside this page. The stored value is left alone so a later Save
-  // does not silently rewrite the user's choice.
+  // revoked outside this page. The stored value is left alone — the baseline is
+  // lowered instead, so a Save that never touched this field does not rewrite the
+  // user's choice to `false` behind their back. Forwarding stays off either way
+  // (the background checks the permission itself), and the message below says why
+  // the box shows "off".
   if (cookieCheck.checked && !(await hasCookiePermission())) {
-    // Say so: the box is about to show "off" for a setting the user turned on,
-    // and the next Save (of anything) will store `forwardCookies:false`. Leaving
-    // this silent made that write look like the user's own choice.
     cookieCheck.checked = false;
+    loaded.forwardCookies = false;
     setMsg(t('optCookiePermDenied'), true);
   }
   // NOTE: a granted-but-unused permission is deliberately NOT revoked here.
@@ -126,8 +148,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (msgEl.textContent === t('optCookiePermDenied')) setMsg('');
       return;
     }
-    if (!ext.permissions?.request) return;
-    cookieCheck.disabled = true;
+    if (!ext.permissions?.request) {
+      // No prompt API at all: the box must not stay ticked with nothing behind
+      // it, and the user has to be told why.
+      cookieCheck.checked = false;
+      setMsg(t('optCookiePermDenied'), true);
+      return;
+    }
     // The permission prompt keeps `permissions.request` pending for as long as it
     // is on screen (seconds). Save/Reset bail out while the checkbox is disabled
     // to avoid racing the grant, so without a message a click in that window did
@@ -147,22 +174,18 @@ document.addEventListener('DOMContentLoaded', async () => {
       cookieCheck.checked = false;
       setMsg(t('optCookiePermDenied'), true);
     } finally {
-      cookieCheck.disabled = false;
       cookiePromptOpen = false;
       syncSaveEnabled();
     }
   });
 
-  const versionEl = document.getElementById('version');
-  try {
-    versionEl.textContent = `${t('extName')} v${ext.runtime.getManifest().version}`;
-  } catch {
-    versionEl.textContent = t('extName');
-  }
-
   // Restore the factory values into the form; nothing is written until Save.
   resetBtn.addEventListener('click', () => {
     if (saveBtn.disabled || cookieCheck.disabled) return;
+    // A test in flight would otherwise report "Connected (aria2 …)" against a form
+    // that has since been reset.
+    testAbort?.abort();
+    testAbort = null;
     fields.forEach(k => { els[k].value = DEFAULT_CONFIG[k]; });
     checks.forEach(k => { els[k].checked = Boolean(DEFAULT_CONFIG[k]); });
     setMsg(t('optResetDone'));
@@ -191,6 +214,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     // would become 0 ("intercept everything") while reporting "Settings saved".
     if (!isValidMinSize(next.minSizeMB)) {
       return setMsg(t('optSaveInvalidMinSize'), true);
+    }
+    // The same rule for the interval: a zero or negative one used to be stored as
+    // the 1500 ms default while the page said "Settings saved". An empty field
+    // still means "not filled in" and an out-of-range positive value is clamped
+    // (and shown clamped).
+    if (!isValidPollInterval(next.pollIntervalMs)) {
+      return setMsg(t('optSaveInvalidPollInterval'), true);
     }
 
     saving = true;
@@ -223,6 +253,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (next[k] !== loaded[k]) patch[k] = next[k];
       }
       if (Object.keys(patch).length) await saveConfig(patch);
+      // Advance the baseline to what this page now knows. Without it the second
+      // Save in a session re-sent every field the first one had changed, so a
+      // value another tab wrote in between was silently overwritten by this tab's
+      // stale form value — and an untouched Save wrote `minSizeMB` all over again.
+      Object.assign(loaded, patch);
 
       // Release the permission only when the user really turned forwarding off
       // in *this* page (i.e. the change is part of what is being written). Doing
@@ -264,6 +299,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 });
 
 window.addEventListener('pagehide', () => {
-  testAbort?.abort();
-  testAbort = null;
+  // The page may come back from the bfcache, so the aborted test must not leave
+  // "Testing connection…" on screen with nothing running.
+  if (testAbort) {
+    testAbort.abort();
+    testAbort = null;
+    if (msgEl?.textContent === t('optTesting')) setMsg('');
+  }
 });

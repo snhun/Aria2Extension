@@ -89,6 +89,15 @@
       border-color: var(--danger);
     }
 
+    /* The .torrent picker is an icon button so the URL field keeps its width. */
+    button.icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 5px 7px;
+      flex-shrink: 0;
+    }
+
     #toast {
       display: none;
       padding: 7px 14px;
@@ -276,7 +285,17 @@
   </header>
 
   <div class="toolbar">
-    <input id="uriInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="popupUriPlaceholder" aria-label="URL" />
+    <input id="uriInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="popupUriPlaceholder" data-i18n-aria-label="popupUriLabel" />
+    <!-- Drag-and-drop is the documented way to hand over a .torrent and it is
+         unreachable for a keyboard or screen-reader user, so the same path is
+         also reachable through a real button. -->
+    <button id="pickTorrentBtn" type="button" class="icon" data-i18n-title="popupPickTorrentTitle" data-i18n-aria-label="popupPickTorrentTitle">
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false">
+        <path d="M4 1.5h5.5L13 5v9.5H4z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+        <path d="M9.5 1.5V5H13" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+      </svg>
+    </button>
+    <input id="torrentFileInput" type="file" accept=".torrent,application/x-bittorrent" multiple hidden />
     <button id="pauseAllBtn" type="button" data-i18n="popupPauseAll" disabled>Pause all</button>
     <button id="addBtn" type="button" class="primary" data-i18n="popupAddBtn">Download</button>
   </div>
@@ -288,14 +307,17 @@
        focusable, so focus would otherwise fall to <body> and a keyboard user
        would have to tab in from the header again. -1 keeps it out of the tab
        order, so this is not an extra stop for anyone navigating normally. -->
-  <div id="list" tabindex="-1"></div>
+  <div id="list" tabindex="-1" role="region" data-i18n-aria-label="popupListLabel"></div>
   <div id="dropOverlay" aria-hidden="true"><span data-i18n="dropTorrentHint"></span></div>
 
-  <dialog id="proxyDialog" aria-labelledby="proxyDlgTitle">
+  <!-- `aria-describedby` on the dialog and on the field: without it a screen
+       reader announced only "Task Proxy Settings" and never said *which* task
+       was being edited. -->
+  <dialog id="proxyDialog" aria-labelledby="proxyDlgTitle" aria-describedby="proxyTaskName">
     <div class="dlg-title" id="proxyDlgTitle" data-i18n="proxyDlgTitle">Task Proxy Settings</div>
     <div class="dlg-sub" id="proxyTaskName"></div>
     <input id="taskProxyInput" type="text" autocomplete="off" spellcheck="false"
-           aria-describedby="proxyDlgHint proxyDlgErr" aria-labelledby="proxyDlgTitle"
+           aria-describedby="proxyTaskName proxyDlgHint proxyDlgErr" aria-labelledby="proxyDlgTitle"
            data-i18n-placeholder="proxyDlgPlaceholder" />
     <!-- role=alert so a validation failure is announced, not just shown. -->
     <div class="dlg-err" id="proxyDlgErr" role="alert"></div>

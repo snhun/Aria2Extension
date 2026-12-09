@@ -97,8 +97,10 @@ async function tick(ms = 5) {
     })])
   });
 
-  assert.deepEqual(cardGids(env.dom.list), ['a1', 'w1', 'p1', 's1'],
-    'cards render in aria2 order: active, then waiting, then stopped');
+  assert.deepEqual(cardGids(env.dom.list), ['a1', 'p1', 'w1', 's1'],
+    'cards render in aria2 order: active, then the waiting queue in run order, then stopped. '
+    + 'The tail window comes back newest-first (the manual: tellWaiting(-1, 2) answers '
+    + '["C", "B"]), so it is reversed into queue order before it is merged with the head.');
 
   const a1 = readCard(cardFor(env.dom.list, 'a1'));
   assert.equal(a1.name, 'a1.bin', 'the task name comes from the file URI basename');
@@ -712,13 +714,13 @@ async function tick(ms = 5) {
   env.close();
 }
 
-// --------------------------------------------------------------- purge all// --------------------------------------------------------------- purge all
+// --------------------------------------------------------------- purge all
 {
   const env = await loadPopup({
     rpcHandler: (body) => {
-      // listStopped() is a plain aria2.tellStopped call, not a multicall: the
-      // purge must ask aria2 for *every* stopped record instead of trusting the
-      // 20-row page the popup happens to be showing.
+      // listAllStopped() is a plain aria2.tellStopped call (paged), not a
+      // multicall: the purge must ask aria2 for *every* stopped record instead of
+      // trusting the 20-row page the popup happens to be showing.
       if (body.method === 'aria2.tellStopped') {
         return [
           { gid: 'c1', status: 'complete' },
@@ -743,7 +745,7 @@ async function tick(ms = 5) {
 
   const purgeCall = env.requests.find((r) => r.body.method === 'system.multicall'
     && r.body.params[0].every((c) => c.methodName === 'aria2.removeDownloadResult'));
-  assert.ok(purgeCall, 'purge removes stopped records in one multicall');
+  assert.ok(purgeCall, 'purge removes the stopped records in one multicall per batch');
   const gids = purgeCall.body.params[0].map((c) => c.params[0]);
   assert.deepEqual(gids, ['c1', 'r1'],
     'purge clears completed and removed records but keeps errored ones so they stay retryable');
@@ -968,9 +970,14 @@ async function tick(ms = 5) {
   const batch = env.requests.find((r) => r.body.method === 'system.multicall'
     && r.body.params[0].every((c) => c.methodName === 'aria2.addUri'));
   assert.equal(batch.body.params[0].length, 2, 'the unsupported local path is not sent to aria2');
-  // Both leftovers stay editable in the box, in the order the user pasted them.
-  assert.equal(env.dom.uriInput.value, 'file:///etc/passwd\nhttps://a.example/2.bin',
-    'a rejected and an unsupported link are both kept in the input instead of being discarded');
+  // Both leftovers stay editable in the box, in the order the user pasted them,
+  // joined by a SPACE: a single-line <input> strips newlines from its value
+  // (HTML value sanitization), so joining with '\n' merged the two into one
+  // string in the real page — and two http links merged that way are still a
+  // "valid" URL, so pressing Enter queued one bogus download and lost both.
+  assert.equal(env.dom.uriInput.value, 'https://a.example/2.bin file:///etc/passwd',
+    'a rejected and an unsupported link are both kept in the input, in paste order, and survive a re-read');
+  assert.equal(env.dom.uriInput.value.includes('\n'), false, 'no newline is written into a single-line input');
   assert.equal(env.dom.toast.className, 'err', 'a partial add is reported as a problem, not a plain success');
   assert.match(env.dom.toast.textContent, /Duplicate download/,
     'the toast carries aria2\'s own reason for the refused link');
@@ -1281,11 +1288,12 @@ async function tick(ms = 5) {
   env.close();
 }
 
-// ------------------------------------- the retry guard always lifts eventually
-// The duplicate-queue guard is armed with the gid the retry created. A peer that
-// answers `addUri` with a non-string used to arm it with the card's OWN gid, which
-// is in every poll — so `retriedSeen` reset each time and the guard never lifted,
-// leaving Retry hidden forever.
+// ------------------------------------- a reply that is not a gid is not a success
+// `addUri()` answers with the gid it chose, or throws — a `result` that is not a
+// gid is reconciled against the chosen gid and, when that cannot be confirmed,
+// reported as a failure. It used to return '' and the popup then armed the guard
+// with a sentinel and toasted "Task re-queued" for a download that might not
+// exist, hiding Retry for the grace period.
 {
   const env = await loadPopup({
     rpcHandler: (body) => {
@@ -1293,6 +1301,7 @@ async function tick(ms = 5) {
         return detailResponse(body, { 'err-1': [{ path: '/d/one.bin', uris: [{ uri: 'http://h/one.bin' }] }] });
       }
       if (body.method === 'aria2.addUri') return 424242; // a numeric gid
+      if (body.method === 'aria2.tellStatus') return { status: 'active' }; // no gid echoed
       if (body.method === 'system.multicall') {
         return dashboard({ stopped: [task('err-1', { status: 'error', errorCode: '1' })] });
       }
@@ -1307,12 +1316,39 @@ async function tick(ms = 5) {
     .find((c) => c.classList.contains('actions')).children.find((b) => b.dataset.act === 'retry');
   retryBtn.dispatchEvent({ type: 'click', target: retryBtn });
   await tick(20);
+  assert.equal(env.dom.toast.className, 'err', 'a reply that is not a gid is reported as a failure');
+  assert.equal(retryOf().display, '', 'and the guard stays disarmed, so the user can try again');
+  env.close();
+}
+
+// The guard is armed with the gid the retry really created, and lifts once that
+// download is gone from every poll.
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        return detailResponse(body, { 'err-1': [{ path: '/d/one.bin', uris: [{ uri: 'http://h/one.bin' }] }] });
+      }
+      if (body.method === 'aria2.addUri') return 'aaaaaaaaaaaaaaaa';
+      if (body.method === 'system.multicall') {
+        return dashboard({ stopped: [task('err-1', { status: 'error', errorCode: '1' })] });
+      }
+      return 'ok';
+    }
+  });
+  await tick();
+  const retryOf = () => readCard(cardFor(env.dom.list, 'err-1')).buttons.find((b) => b.act === 'retry');
+  const retryBtn = cardFor(env.dom.list, 'err-1').children
+    .find((c) => c.classList.contains('actions')).children.find((b) => b.dataset.act === 'retry');
+  retryBtn.dispatchEvent({ type: 'click', target: retryBtn });
+  await tick(20);
   assert.equal(retryOf().display, 'none', 'the guard hides Retry right after queuing');
+  assert.equal(env.dom.toast.className, '', 'a real gid is a success');
 
   // The queued gid never appears in any poll (it was already dropped by aria2).
   for (let i = 0; i < 6; i++) await env.refresh();
   assert.equal(retryOf().display, '',
-    'a non-string addUri result still lets the guard lift after RETRY_GRACE_POLLS');
+    'the guard lifts after RETRY_GRACE_POLLS once the re-queued download is gone');
   env.close();
 }
 
@@ -1508,7 +1544,8 @@ async function tick(ms = 5) {
   document.body.append(list);
   for (const id of ['globalStat', 'toast', 'connBanner', 'uriInput', 'addBtn', 'pauseAllBtn',
     'dropOverlay', 'purgeBtn', 'openOptions', 'proxyDialog', 'proxyTaskName', 'taskProxyInput',
-    'proxyDlgErr', 'proxyDlgHint', 'proxyCancelBtn', 'proxySaveBtn']) {
+    'proxyDlgErr', 'proxyDlgHint', 'proxyCancelBtn', 'proxySaveBtn', 'pickTorrentBtn',
+    'torrentFileInput']) {
     const el = document.createElement(id.includes('Btn') ? 'button' : 'div');
     el.id = id;
     document.body.append(el);
@@ -1784,6 +1821,8 @@ async function tick(ms = 5) {
     'a stale "Save & Apply" does not silently re-queue the task as a new download');
   assert.equal(env.dom.toast.className, 'err',
     'the mismatch is reported instead of being performed');
+  assert.match(env.dom.toast.textContent, /toastProxyTaskChanged/,
+    'and the message says the task changed, not that it is "not editable"');
   env.close();
 }
 
@@ -1813,4 +1852,329 @@ async function tick(ms = 5) {
     'the polling timer is still armed, so the popup can recover on its own');
   env.close();
 }
-console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, an unconfirmed proxy change being reported as such instead of claimed as applied, a retry whose reply was lost being reconciled rather than reported as failed (so the duplicate guard still arms), a huge file list not being retained in the detail cache while the multi-file and magnet decisions keep working, an unreadable config never talking to a guessed daemon (batch paste and torrent drop included) and recovering on its own once storage works again, a proxy dialog that performs only what its button says after the task changed underneath it, keyboard focus staying in the list when a card disappears, a storage read that never settles being bounded instead of leaving a dead popup with no timer, and malformed RPC payload tolerance)');
+// ------------------- a commented-out link in a paste is never queued
+// `text/uri-list` uses `#` for comments and pasted download lists use the same
+// convention. Splitting before dropping the comment line turned
+// `# https://off.example/x.zip` into a stray `#` plus a *live* link, so a download
+// the user had explicitly commented out was queued. The box must also survive a
+// batch that is still in flight when the user starts typing the next link.
+{
+  let resolveBatch = null;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall'
+        && body.params[0].every((c) => c.methodName === 'aria2.addUri')) {
+        return new Promise((resolve) => { resolveBatch = () => resolve(body.params[0].map((_, i) => [`gid${i}`])); });
+      }
+      if (body.method === 'system.multicall') return dashboard({});
+      return 'ok';
+    }
+  });
+  await tick();
+  env.requests.length = 0;
+  env.dom.uriInput.value = '# backup mirror\n# https://off.example/x.zip\nhttps://a/1.bin\nhttps://a/2.bin';
+  env.dom.addBtn.click();
+  await tick(10);
+  const batch = env.requests.find((r) => r.body.method === 'system.multicall'
+    && r.body.params[0].every((c) => c.methodName === 'aria2.addUri'));
+  assert.deepEqual(batch.body.params[0].map((c) => c.params[0][0]), ['https://a/1.bin', 'https://a/2.bin'],
+    'a commented-out link is never handed to aria2');
+  // The user types the next link while the batch is still in flight.
+  env.dom.uriInput.value = 'https://typed.example/new.bin';
+  resolveBatch();
+  await tick(20);
+  assert.equal(env.dom.uriInput.value, 'https://typed.example/new.bin',
+    'text typed during the batch is not overwritten by the leftover write-back');
+  env.close();
+}
+
+// ------------------- a multi-file drop adds every .torrent
+// Only `files[0]` used to be added and the rest were discarded without a word —
+// and in a mixed selection the "only .torrent files" message hid the fact that a
+// real .torrent beside the .zip had been thrown away.
+{
+  const env = await loadPopup({
+    messages: {
+      toastTorrentAddedMany: { message: 'Queued $1 torrent(s).', placeholders: { 1: { content: '$1' } } },
+      toastTorrentAddedManyPartial: {
+        message: 'Queued $1 torrent(s); $2 could not be added — $3',
+        placeholders: { 1: { content: '$1' }, 2: { content: '$2' }, 3: { content: '$3' } }
+      },
+      errNotTorrent: { message: 'Only .torrent files can be dropped here.' }
+    },
+    rpcHandler: (body) => (body.method === 'aria2.addTorrent' ? 'tgid' : dashboard({}))
+  });
+  await tick();
+  env.requests.length = 0;
+  const mk = (name, type = 'application/x-bittorrent') => ({
+    name, type, size: 1024, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer
+  });
+  const files = [mk('a.torrent'), mk('b.torrent'), mk('notes.zip', 'application/zip')];
+  env.document.dispatchEvent({ type: 'drop', dataTransfer: { types: ['Files'], files }, preventDefault() {} });
+  await tick(30);
+  assert.equal(env.requests.filter((r) => r.body.method === 'aria2.addTorrent').length, 2,
+    'every .torrent of a multi-file drop is queued, not only the first');
+  assert.equal(env.dom.toast.className, 'err', 'the file that could not be added is reported');
+  assert.match(env.dom.toast.textContent, /Queued 2 torrent\(s\); 1 could not be added/,
+    'one sentence reports the whole selection, with the reason for the odd one out');
+  env.close();
+}
+
+// ------------------- a drop carrying several links queues them all
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall'
+        && body.params[0].every((c) => c.methodName === 'aria2.addUri')) {
+        return body.params[0].map((_, i) => [`gid${i}`]);
+      }
+      if (body.method === 'system.multicall') return dashboard({});
+      return 'ok';
+    }
+  });
+  await tick();
+  env.requests.length = 0;
+  const dataTransfer = {
+    types: ['text/uri-list'],
+    getData: (type) => (type === 'text/uri-list'
+      ? '# mirrors\nhttps://a/1.bin\nhttps://a/2.bin\nhttps://a/3.bin'
+      : '')
+  };
+  env.document.dispatchEvent({ type: 'drop', dataTransfer, preventDefault() {} });
+  await tick(20);
+  const batch = env.requests.find((r) => r.body.method === 'system.multicall'
+    && r.body.params[0].every((c) => c.methodName === 'aria2.addUri'));
+  assert.ok(batch, 'a drop carrying several links queues them');
+  assert.equal(batch.body.params[0].length, 3, 'all three links are queued and the comment line is not');
+  env.close();
+}
+
+// ------------------- the .torrent picker is reachable without a mouse
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => (body.method === 'aria2.addTorrent' ? 'tgid' : dashboard({}))
+  });
+  await tick();
+  env.requests.length = 0;
+  let opened = 0;
+  env.dom.torrentFileInput.click = () => { opened++; };
+  env.dom.pickTorrentBtn.click();
+  assert.equal(opened, 1, 'the picker button opens the file chooser');
+  const file = {
+    name: 'a.torrent', type: 'application/x-bittorrent', size: 2048,
+    arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer
+  };
+  env.dom.torrentFileInput.files = [file];
+  env.dom.torrentFileInput.dispatchEvent({ type: 'change', target: env.dom.torrentFileInput });
+  await tick(20);
+  assert.ok(env.requests.find((r) => r.body.method === 'aria2.addTorrent'),
+    'a file chosen in the picker is queued, which is the keyboard path to a .torrent');
+  assert.equal(env.dom.torrentFileInput.value, '', 'the selection is cleared so the same file can be picked again');
+  env.close();
+}
+
+// ------------------- a torrent aria2 would drop the connection for is refused
+// `--rpc-max-request-size` defaults to 2 MiB and aria2 *drops the connection* on a
+// larger request, so a torrent whose base64 payload would exceed it could never
+// be added — and the failure surfaced as "cannot connect to Aria2".
+{
+  const env = await loadPopup({
+    messages: { errTorrentTooBig: { message: 'too big' } },
+    rpcHandler: () => dashboard({})
+  });
+  await tick();
+  env.requests.length = 0;
+  const file = {
+    name: 'huge.torrent', type: 'application/x-bittorrent', size: 2 * 1024 * 1024,
+    arrayBuffer: async () => new Uint8Array(8).buffer
+  };
+  env.document.dispatchEvent({ type: 'drop', dataTransfer: { types: ['Files'], files: [file] }, preventDefault() {} });
+  await tick(20);
+  assert.equal(env.requests.length, 0, 'a torrent that cannot fit aria2\'s default request limit is not sent');
+  assert.equal(env.dom.toast.textContent, 'too big', 'and the reason is the size, not a connection failure');
+  env.close();
+}
+
+// ------------------- an unchanged proxy is not sent to the worker
+// `changeOption` on an active download makes aria2 pause the group, swap the
+// option and restart it — so re-sending the value the task already has drops every
+// live connection for nothing. aria2's own normalisation is applied, so a
+// differently spelled but identical proxy counts as unchanged.
+{
+  const env = await loadPopup({
+    messages: { toastProxyUnchanged: { message: 'Proxy unchanged' } },
+    rpcHandler: (body) => {
+      if (body.method === 'aria2.getOption') return { 'all-proxy': 'http://proxy:8080' };
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') return dashboard({ active: [task('p1')] });
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+  let sent = 0;
+  env.setSendMessage(async () => { sent++; return { ok: true, proxy: 'http://proxy:8080', resumed: true }; });
+  const nameEl = cardFor(env.dom.list, 'p1').children
+    .find((c) => c.classList.contains('task-head')).children.find((c) => c.classList.contains('name'));
+  nameEl.click();
+  await tick(10);
+  assert.equal(env.dom.proxyInput.value, 'http://proxy:8080', 'the dialog shows the proxy the task already has');
+  env.dom.proxyInput.value = 'proxy:8080';
+  env.dom.proxySaveBtn.click();
+  await tick(20);
+  assert.equal(sent, 0, 'an unchanged proxy is never sent, so aria2 does not restart the download');
+  assert.match(env.dom.toast.textContent, /unchanged/, 'and the user is told nothing was changed');
+  assert.equal(env.dom.toast.className, '', 'not as an error');
+  // Control: a real change does go to the worker, so the skip above is a decision
+  // and not a dialog that never armed its Save button.
+  nameEl.click();
+  await tick(10);
+  env.dom.proxyInput.value = 'http://other:3128';
+  env.dom.proxySaveBtn.click();
+  await tick(20);
+  assert.equal(sent, 1, 'a changed proxy is sent to the worker');
+  env.close();
+}
+
+// ------------------- clicking a busy task name explains itself
+{
+  let hang = false;
+  const env = await loadPopup({
+    messages: { toastTaskBusy: { message: 'Another action is still running' } },
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') return dashboard({ active: [task('p1')] });
+      if (hang && body.method === 'aria2.forceRemove') return new Promise(() => {});
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+  hang = true;
+  const card = cardFor(env.dom.list, 'p1');
+  const del = card.children.find((c) => c.classList.contains('actions')).children
+    .find((b) => b.dataset.act === 'delete');
+  del.dispatchEvent({ type: 'click', target: del });
+  await tick(10);
+  const nameEl = card.children.find((c) => c.classList.contains('task-head')).children
+    .find((c) => c.classList.contains('name'));
+  nameEl.dispatchEvent({ type: 'click', target: nameEl });
+  await tick(10);
+  assert.match(env.dom.toast.textContent, /still running/, 'a click on a busy task says why nothing happened');
+  assert.equal(env.dom.proxyDlg.open, false, 'and does not open the dialog');
+  env.close();
+}
+
+// ------------------- a status transition keeps the name and the retry data
+// The poll renders before the detail request it triggers, so deleting the cached
+// answer on a transition made every pause and every failure flash a raw gid — and a
+// task that had just failed showed a false "no recoverable source" explanation with
+// no Retry button, for a whole poll interval.
+{
+  const bare = (gid, over) => {
+    const row = task(gid, over);
+    delete row.files;
+    return row;
+  };
+  let status = 'active';
+  let detailCalls = 0;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) {
+        detailCalls++;
+        return detailResponse(body, { t1: [{ path: '/d/report.pdf', uris: [{ uri: 'http://h/report.pdf' }] }] });
+      }
+      if (body.method === 'system.multicall') return dashboard({ active: [bare('t1', { status })] });
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  assert.equal(readCard(cardFor(env.dom.list, 't1')).name, 'report.pdf', 'the name comes from the cached file detail');
+  assert.equal(detailCalls >= 1, true, 'the detail really was fetched for a poll row that carries no files');
+  const before = detailCalls;
+  status = 'paused';
+  await env.refresh();
+  assert.equal(detailCalls > before, true, 'the transition re-reads the detail in the same poll');
+  assert.equal(readCard(cardFor(env.dom.list, 't1')).name, 'report.pdf',
+    'pausing a task does not flash its raw gid while the new detail is in flight');
+  status = 'error';
+  await env.refresh();
+  const failed = readCard(cardFor(env.dom.list, 't1'));
+  assert.equal(failed.name, 'report.pdf', 'a task that just failed keeps its name');
+  assert.notEqual(failed.buttons.find((b) => b.act === 'retry').display, 'none',
+    'and keeps its Retry button');
+  assert.equal(cardFor(env.dom.list, 't1').getAttribute('aria-description'), null,
+    'without the false "no recoverable source" explanation');
+  env.close();
+}
+
+// ------------------- a status that is not a string still renders
+{
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') return dashboard({ active: [task('weird', { status: 42 })] });
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  const card = readCard(cardFor(env.dom.list, 'weird'));
+  assert.equal(card.badge, 'statusUnknown', 'a status that is not a string renders a translated badge');
+  assert.equal(card.buttons.find((b) => b.act === 'toggle').display, 'none',
+    'and no visible, unlabelled toggle button that would do nothing when clicked');
+  env.close();
+}
+
+// ------------------- an endpoint swap drops the previous daemon's cards
+{
+  let swapped = false;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (swapped) throw new TypeError('Failed to fetch');
+      if (isDetailRequest(body)) return detailResponse(body, {});
+      if (body.method === 'system.multicall') return dashboard({ active: [task('a1')] });
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  assert.equal(cardGids(env.dom.list).length, 1, 'a card from the first endpoint is on screen');
+  swapped = true;
+  await env.chrome.api.storage.local.set({ rpcUrl: 'http://other:6800/jsonrpc' });
+  await tick(20);
+  assert.equal(cardGids(env.dom.list).length, 0,
+    'the previous daemon\'s cards are dropped, so their buttons cannot act on the new endpoint');
+  env.close();
+}
+
+// ------------------- purge reports what was really cleared
+{
+  const env = await loadPopup({
+    messages: {
+      toastPurgedPartial: {
+        message: 'Cleared $1; $2 could not be cleared.',
+        placeholders: { 1: { content: '$1' }, 2: { content: '$2' } }
+      }
+    },
+    rpcHandler: (body) => {
+      if (body.method === 'aria2.tellStopped') {
+        return [{ gid: 'done1', status: 'complete' }, { gid: 'gone', status: 'removed' }];
+      }
+      if (body.method === 'system.multicall'
+        && body.params[0].every((c) => c.methodName === 'aria2.removeDownloadResult')) {
+        return [[0], { code: 1, message: 'GID not found' }];
+      }
+      if (body.method === 'system.multicall') return dashboard({});
+      return 'ok';
+    }
+  });
+  await tick(); await tick();
+  env.requests.length = 0;
+  env.dom.purgeBtn.click();
+  await tick(20);
+  assert.equal(env.requests.filter((r) => r.body.method === 'aria2.tellStopped').length, 1,
+    'purge lists the stopped records itself instead of trusting the page');
+  assert.match(env.dom.toast.textContent, /Cleared 1; 1 could not be cleared/,
+    'the toast counts what was really cleared, not what was asked for');
+  assert.equal(env.dom.toast.className, 'err', 'a partial purge is reported as a problem');
+  env.close();
+}
+
+console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, an unconfirmed proxy change being reported as such instead of claimed as applied, a retry whose reply was lost being reconciled rather than reported as failed (so the duplicate guard still arms), a huge file list not being retained in the detail cache while the multi-file and magnet decisions keep working, an unreadable config never talking to a guessed daemon (batch paste and torrent drop included) and recovering on its own once storage works again, a proxy dialog that performs only what its button says after the task changed underneath it, keyboard focus staying in the list when a card disappears, a storage read that never settles being bounded instead of leaving a dead popup with no timer, malformed RPC payload tolerance, the waiting queue rendered in run order, a commented-out link in a paste never being queued and text typed during a batch never being overwritten, a multi-file drop adding every torrent with one sentence for the selection, a multi-link drop queueing them all, the keyboard-reachable .torrent picker, a torrent that cannot fit the daemon request limit being refused as too big rather than failing as a connection error, an unchanged proxy never being sent to the worker, a busy task name saying why it does nothing, a status transition keeping the name and the retry data, a non-string status still rendering, an endpoint swap dropping the previous daemon cards, and purge reporting what was really cleared)');

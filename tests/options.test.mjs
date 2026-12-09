@@ -19,6 +19,7 @@ const MESSAGES = {
   optResetDone: { message: 'Factory values restored — press Save to apply.' },
   optSaveInvalidUrl: { message: 'Save failed: the RPC URL is not a valid http(s) URL.' },
   optSaveInvalidMinSize: { message: 'Save failed: the minimum file size must be 0 or more.' },
+  optSaveInvalidPollInterval: { message: 'Save failed: the refresh interval must be a positive number.' },
   optLoadFailed: { message: 'Could not read the saved settings: $1. Nothing has been changed.', placeholders: { 1: { content: '$1' } } },
   optTesting: { message: 'Testing…' },
   optTestOk: { message: 'Connected (aria2 $1).', placeholders: { 1: { content: '$1' } } },
@@ -58,7 +59,10 @@ async function loadOptions({ cfg = {}, storageGet = null } = {}) {
 
   await import(`${OPTIONS_URL.href}?options=${Math.random()}`);
   document.dispatchEvent({ type: 'DOMContentLoaded', target: document });
-  await settle(20);
+  // The init loop retries a rejected read with a short pause between attempts
+  // (three reads in one tick are three identical failures), so a page whose
+  // storage never answers takes ~300ms to reach its disabled state.
+  await settle(400);
 
   return {
     env,
@@ -96,6 +100,8 @@ async function loadOptions({ cfg = {}, storageGet = null } = {}) {
   assert.equal(page.byId('saveBtn').disabled, true,
     'Save is withheld, so the defaults cannot be written over the real settings');
   assert.equal(page.byId('resetBtn').disabled, true, 'Reset is withheld too');
+  assert.equal(page.byId('testBtn').disabled, true,
+    'Test is withheld as well: its listener is never registered, so a live button here did nothing');
   assert.equal(page.byId('rpcUrl').disabled, true, 'the fields are not editable');
   assert.match(page.byId('msg').textContent, /Could not read the saved settings: storage down/,
     'the failure is reported with its cause');
@@ -185,4 +191,103 @@ async function loadOptions({ cfg = {}, storageGet = null } = {}) {
   page.close();
 }
 
-console.log('ALL TESTS PASSED: options (healthy load fills the form from stored settings and reports the manifest version, an unreadable config is surfaced and disables Save/Reset/fields instead of presenting the factory defaults as the stored values — the failure that would otherwise let a Save overwrite a real endpoint and secret, a transient read failure is retried and recovers the real configuration, Save rejects an invalid endpoint without writing, Reset only repopulates the form without persisting, a Save writes only the keys this page actually changed so a stale tab cannot revert the endpoint or secret set by another tab, and a Save with no edits writes nothing)');
+// ------------------- a second Save in the same tab writes nothing again
+// The baseline used to stay at the load-time snapshot, so every Save after the
+// first re-sent every key the first one had changed — and a value another tab
+// wrote in between was overwritten by this tab's stale form value while the page
+// reported "Settings saved".
+{
+  const page = await loadOptions({ cfg: { rpcUrl: 'http://a:6800/jsonrpc', minSizeMB: 5 } });
+  const writes = [];
+  const realSet = page.env.chrome.api.storage.local.set;
+  page.env.chrome.api.storage.local.set = async (patch) => { writes.push(patch); return realSet(patch); };
+  page.byId('minSizeMB').value = '20';
+  page.click('saveBtn');
+  await settle(20);
+  // Another tab changes the endpoint behind this page's back.
+  Object.assign(page.env.chrome.store, { rpcUrl: 'http://b:2/jsonrpc' });
+  page.click('saveBtn');
+  await settle(20);
+  assert.deepEqual(writes, [{ minSizeMB: 20 }], 'the second Save writes nothing: the baseline moved with the first write');
+  assert.equal(page.env.chrome.store.rpcUrl, 'http://b:2/jsonrpc',
+    'so the endpoint another tab changed in between is not reverted');
+  page.close();
+}
+
+// ------------------- a permission revoked elsewhere is not silently rewritten
+// The box shows "off" because the browser will not honour the stored `true`. An
+// untouched Save must then leave the stored preference alone: writing `false`
+// would turn cookie forwarding off for good the next time the permission is
+// granted through the browser UI.
+{
+  const page = await loadOptions({ cfg: { rpcUrl: 'http://a:1/jsonrpc', forwardCookies: true } });
+  assert.equal(page.byId('forwardCookies').checked, false, 'the box reflects what the browser will honour');
+  assert.equal(page.byId('msg').textContent, 'Cookie permission was not granted.', 'and says so');
+  page.byId('pollIntervalMs').value = '2000';
+  page.click('saveBtn');
+  await settle(20);
+  assert.equal(page.env.chrome.store.forwardCookies, true,
+    'a Save that never touched the cookie box does not rewrite the stored preference');
+  assert.equal(page.env.chrome.store.pollIntervalMs, 2000, 'while the field that was edited is written');
+  page.close();
+}
+
+// ------------------- the cookie box is locked while a Save is in flight
+// Toggling it mid-save revoked the permission while the click-time snapshot wrote
+// `forwardCookies: true`: storage said on, the browser said no permission, and the
+// page reported success.
+{
+  const page = await loadOptions({ cfg: { rpcUrl: 'http://a:1/jsonrpc' } });
+  let release = () => {};
+  page.env.chrome.api.storage.local.set = () => new Promise((r) => { release = () => r(); });
+  page.byId('minSizeMB').value = '20';
+  page.click('saveBtn');
+  await settle(10);
+  assert.equal(page.byId('forwardCookies').disabled, true, 'the cookie box is locked while a Save is in flight');
+  release();
+  await settle(20);
+  assert.equal(page.byId('forwardCookies').disabled, false, 'and released once the write is done');
+  page.close();
+}
+
+// ------------------- a zero or negative refresh interval is refused
+// It used to be stored as the 1500 ms default while the page said "Settings
+// saved" — the same silent rewrite the minimum size refuses for a negative value.
+{
+  const page = await loadOptions({ cfg: { rpcUrl: 'http://a:1/jsonrpc', pollIntervalMs: 1500 } });
+  for (const bad of ['0', '-1', 'abc']) {
+    page.byId('pollIntervalMs').value = bad;
+    page.click('saveBtn');
+    await settle(20);
+    assert.match(page.byId('msg').textContent, /refresh interval/, `a ${bad} interval is refused with a message`);
+    assert.equal(page.env.chrome.store.pollIntervalMs, 1500, `and nothing is written for ${bad}`);
+  }
+  // Empty still means "not filled in" (the default), and an out-of-range positive
+  // value is clamped — visibly, in the field.
+  page.byId('pollIntervalMs').value = '';
+  page.click('saveBtn');
+  await settle(20);
+  assert.equal(page.byId('msg').textContent, 'Settings saved', 'an empty interval is accepted');
+  assert.equal(page.byId('pollIntervalMs').value, '1500', 'and the field shows the default it stored');
+  page.byId('pollIntervalMs').value = '300';
+  page.click('saveBtn');
+  await settle(20);
+  assert.equal(page.env.chrome.store.pollIntervalMs, 500, 'an interval below the floor is clamped');
+  assert.equal(page.byId('pollIntervalMs').value, '500', 'and the field shows the clamped value');
+  page.close();
+}
+
+// ------------------- no permission API means "denied", not a silently dead box
+{
+  const page = await loadOptions({ cfg: { rpcUrl: 'http://a:1/jsonrpc' } });
+  page.env.chrome.api.permissions.request = undefined;
+  const box = page.byId('forwardCookies');
+  box.checked = true;
+  box.dispatchEvent({ type: 'change', target: box });
+  await settle(20);
+  assert.equal(box.checked, false, 'without a permission API the box cannot stay ticked');
+  assert.equal(page.byId('msg').textContent, 'Cookie permission was not granted.', 'and the user is told why');
+  page.close();
+}
+
+console.log('ALL TESTS PASSED: options (healthy load fills the form from stored settings and reports the manifest version, an unreadable config is surfaced and disables Save/Reset/fields instead of presenting the factory defaults as the stored values — the failure that would otherwise let a Save overwrite a real endpoint and secret, a transient read failure is retried and recovers the real configuration, Save rejects an invalid endpoint without writing, Reset only repopulates the form without persisting, a Save writes only the keys this page actually changed so a stale tab cannot revert the endpoint or secret set by another tab (including on a second Save in the same tab), a Save with no edits writes nothing, a cookie permission revoked elsewhere is not silently rewritten, the cookie box is locked while a Save is in flight, a zero or negative refresh interval is refused instead of being stored as the default, a missing permission API is reported as denied, and Test is withheld when the settings cannot be read)');

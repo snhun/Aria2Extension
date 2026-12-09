@@ -30,6 +30,9 @@
       }
     }
   },
+  "notifyDuplicateLeft": {
+    "message": "Aria2 still holds a copy of this download that could not be removed — check the queue and delete the duplicate."
+  },
   "errUnknown": {
     "message": "Unknown error"
   },
@@ -159,7 +162,7 @@
     "message": "Disconnected"
   },
   "popupPurge": {
-    "message": "Clear Completed"
+    "message": "Clear Done"
   },
   "popupPauseAll": {
     "message": "Pause all"
@@ -176,11 +179,20 @@
   "popupUriPlaceholder": {
     "message": "Enter a link and press Enter, or drop a .torrent file"
   },
+  "popupUriLabel": {
+    "message": "Download link (paste several; press Enter to add)"
+  },
+  "popupPickTorrentTitle": {
+    "message": "Choose a .torrent file"
+  },
+  "popupListLabel": {
+    "message": "Download tasks"
+  },
   "popupAddBtn": {
     "message": "Download"
   },
   "popupMoreTasks": {
-    "message": "$1 more task(s) — the popup shows the 20 most recent of each list.",
+    "message": "$1 more task(s) not shown in this popup.",
     "placeholders": {
       "1": {
         "content": "$1"
@@ -304,6 +316,12 @@
   "toastProxyNotEditable": {
     "message": "Only active, waiting or paused tasks — and failed tasks that can be retried — accept a proxy."
   },
+  "toastProxyTaskChanged": {
+    "message": "The task changed while the dialog was open; reopen it to edit its proxy."
+  },
+  "toastProxyUnchanged": {
+    "message": "The proxy is unchanged; nothing was sent to Aria2."
+  },
   "toastReadOptFailed": {
     "message": "Failed to read task options: $1",
     "placeholders": {
@@ -336,6 +354,17 @@
       }
     }
   },
+  "toastPurgedPartial": {
+    "message": "Cleared $1 finished record(s); $2 could not be cleared.",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      },
+      "2": {
+        "content": "$2"
+      }
+    }
+  },
   "toastNothingToPurge": {
     "message": "Nothing to clear."
   },
@@ -347,6 +376,9 @@
   },
   "toastAlreadyRetried": {
     "message": "This task was already re-queued; delete the new download before retrying again."
+  },
+  "toastTaskBusy": {
+    "message": "Another action is still running for this task — try again in a moment."
   },
   "toastRetryFailed": {
     "message": "Retry failed: $1",
@@ -376,11 +408,33 @@
   "toastTorrentAdded": {
     "message": "Torrent queued in Aria2."
   },
+  "toastTorrentAddedMany": {
+    "message": "Queued $1 torrent(s) in Aria2.",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastTorrentAddedManyPartial": {
+    "message": "Queued $1 torrent(s); $2 could not be added — $3",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      },
+      "2": {
+        "content": "$2"
+      },
+      "3": {
+        "content": "$3"
+      }
+    }
+  },
   "errNotTorrent": {
     "message": "Only .torrent files can be dropped here."
   },
   "errTorrentTooBig": {
-    "message": "That .torrent file is too large (8 MB max)."
+    "message": "That .torrent file is too large (1.5 MB max — Aria2's default RPC request limit is 2 MiB)."
   },
   "dropTorrentHint": {
     "message": "Drop to add the .torrent file or download link"
@@ -459,8 +513,14 @@
   "optPollInterval": {
     "message": "Popup Refresh Interval (ms, 500-60000)"
   },
+  "optMinSizeHint": {
+    "message": "Leave empty for the default (10 MB)."
+  },
+  "optPollIntervalHint": {
+    "message": "Leave empty for the default (1500 ms)."
+  },
   "optExcludedDomains": {
-    "message": "Excluded Domains (one per line)"
+    "message": "Excluded Domains (one per line; comma-separated lists and full URLs also work)"
   },
   "optInterceptEnabled": {
     "message": "Enable automatic browser download interception"
@@ -525,6 +585,9 @@
   },
   "optSaveInvalidMinSize": {
     "message": "Save failed: the minimum file size must be 0 or more (0 means intercept everything)."
+  },
+  "optSaveInvalidPollInterval": {
+    "message": "Save failed: the refresh interval must be a positive number of milliseconds (500-60000)."
   },
   "optLoadFailed": {
     "message": "Could not read the saved settings: $1. Reload the page to try again — nothing has been changed.",

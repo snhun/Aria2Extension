@@ -17,8 +17,8 @@ const TASK_KEYS = Object.freeze([
   // it rendered as "Downloading · 100% · ↓ 0 B/s".
   //   * `seeder` is the authoritative signal — the manual: "true if the local
   //     endpoint is a seeder. Otherwise false. BitTorrent only."
-  //   * `uploadSpeed` is the fallback for a seeder that is momentarily idle
-  //     (no peers), where the flag is set but the rate is 0.
+  //   * `uploadSpeed` is what the card *shows* while seeding (the flag decides
+  //     the label; the rate is the only number that still changes).
   'uploadSpeed',
   'seeder',
   // `--out` is relative to `--dir` and the pair is what identifies the partial
@@ -39,15 +39,20 @@ const FILE_KEYS = Object.freeze(['files', 'bittorrent']);
 const TASK_STATUS_KEYS = Object.freeze(['status']);
 
 class RpcError extends Error {
-  constructor(message, { isTimeout = false } = {}) {
+  constructor(message, { isTimeout = false, isRefusal = false } = {}) {
     super(message);
     this.name = 'RpcError';
     this.isFormatted = true;
-    // A timeout means the request was already on the wire, so the daemon may have
-    // acted on it. Callers must not treat it as a refusal: `background.js` uses
-    // this to reconcile an `addUri` whose reply was lost instead of falling back
-    // to the browser and downloading the file twice.
+    // `isTimeout`: our own deadline fired, so the request was already on the
+    // wire and the daemon may have acted on it.
+    // `isRefusal`: aria2 itself answered with a JSON-RPC error object (or its
+    // RPC layer rejected the request with 401 before dispatching it). That is
+    // the *only* outcome that proves nothing happened, and the only one an add
+    // path must not reconcile. A dropped connection, a garbled body and a
+    // timeout all leave the question open, so they are probed — see the three
+    // `add*` methods below and `handleApplyTaskProxy` in background.js.
     this.isTimeout = isTimeout;
+    this.isRefusal = isRefusal;
   }
 }
 
@@ -60,9 +65,11 @@ function formatRpcErrorDetail(errObj, fallback = '') {
 }
 
 function clampCount(value, fallback) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return fallback;
-  return Math.min(1000, Math.round(n));
+  // Round *before* the floor check: Math.round(0.4) is 0, and `tellWaiting(-1, 0)`
+  // answers with an empty list, which the popup renders as "no tasks".
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.min(1000, n);
 }
 
 /**
@@ -139,15 +146,21 @@ function splitEndpointCredentials(rawUrl) {
  * own deadline fired (the request was already sent, so the daemon may have acted
  * on it) versus the caller aborted (a page teardown — nothing should be retried).
  * Only the former is reported as `isTimeout`.
+ *
+ * `refusal` marks the one answer that *is* conclusive: a JSON-RPC error object
+ * from aria2 (or its 401), which proves the method was rejected and nothing
+ * changed. Everything else — a transport failure, a body that is not JSON, a
+ * missing `result` — leaves the outcome unknown and must be probed by the caller
+ * rather than reported as a failure.
  */
-function toRpcError(err, { timedOut = false } = {}) {
+function toRpcError(err, { timedOut = false, refusal = false } = {}) {
   if (err?.isFormatted) return err;
   if (err?.name === 'AbortError') return new RpcError(t('errTimeout'), { isTimeout: timedOut });
   if (err instanceof SyntaxError) return new RpcError(t('errBadRpcResponse'));
   const msg = typeof err === 'string' ? err : (err?.message || t('errUnknown'));
   if (/failed to fetch|networkerror|load failed/i.test(msg)) return new RpcError(t('errNetwork'));
-  if (/unauthorized/i.test(msg)) return new RpcError(t('errUnauthorized'));
-  return new RpcError(msg);
+  if (/unauthorized/i.test(msg)) return new RpcError(t('errUnauthorized'), { isRefusal: true });
+  return new RpcError(msg, { isRefusal: refusal });
 }
 
 export class Aria2RPC {
@@ -210,13 +223,19 @@ export class Aria2RPC {
 
       if (!res.ok) {
         let detail = res.status === 401 ? 'Unauthorized' : `HTTP ${res.status}`;
+        // A 401 is the RPC layer rejecting the request before it was dispatched,
+        // and a JSON-RPC error object in the body is aria2's own answer: both
+        // prove nothing was changed. A bare 5xx/HTML error page from a reverse
+        // proxy proves nothing at all — it may have forwarded the request first.
+        let refusal = res.status === 401;
         try {
           const errJson = await res.json();
           if (errJson?.error) {
             detail = formatRpcErrorDetail(errJson.error, detail);
+            refusal = true;
           }
         } catch {}
-        throw toRpcError(detail);
+        throw toRpcError(detail, { refusal });
       }
 
       const json = await res.json();
@@ -224,7 +243,7 @@ export class Aria2RPC {
         throw new RpcError(t('errBadRpcResponse'));
       }
       if (json.error) {
-        throw toRpcError(formatRpcErrorDetail(json.error));
+        throw toRpcError(formatRpcErrorDetail(json.error), { refusal: true });
       }
       if (!Object.hasOwn(json, 'result')) {
         throw new RpcError(t('errBadRpcResponse'));
@@ -271,7 +290,7 @@ export class Aria2RPC {
     ];
     const results = await this.call('system.multicall', [calls], signal);
 
-    if (!Array.isArray(results) || results.length < 5) {
+    if (!Array.isArray(results) || results.length !== calls.length) {
       throw new RpcError(t('errBadRpcResponse'));
     }
 
@@ -286,9 +305,16 @@ export class Aria2RPC {
     const head = Array.isArray(results[3]?.[0]) ? results[3][0] : [];
     // Queue head first (it holds the next-to-run and every just-paused task),
     // then the tail window, deduped so an overlap is only listed once.
+    //
+    // The tail is *reversed* first: the manual states that a negative offset
+    // returns its window in reverse order (`tellWaiting(-1, 2)` answers
+    // `["C", "B"]`), so concatenating it as-is rendered queue positions 20..24
+    // backwards and made that block re-shuffle whenever the queue crossed a page
+    // boundary. Reversed, both windows are in queue order and the merged list
+    // reads top-to-bottom exactly as aria2 would run it.
     const waiting = [];
     const seen = new Set();
-    for (const row of [...head, ...tail]) {
+    for (const row of [...head, ...[...tail].reverse()]) {
       const gid = typeof row?.gid === 'string' ? row.gid : null;
       if (!gid || seen.has(gid)) continue;
       seen.add(gid);
@@ -317,6 +343,10 @@ export class Aria2RPC {
    * is deliberately no unreconciled variant — a caller that used one would report
    * "add failed" for a download that is already running, and its natural retry
    * would queue the file a second time.
+   *
+   * "Lost" means *every* outcome except a refusal: a timeout, a connection the
+   * daemon dropped after the request reached it (a restart, a proxy reset), a body
+   * that is not JSON. Only an aria2 error object proves nothing was created.
    */
   async addUri(uris, options = {}, signal = null) {
     const wantedGid = makeClientGid();
@@ -326,9 +356,13 @@ export class Aria2RPC {
         [Array.isArray(uris) ? uris : [uris], { ...options, gid: wantedGid }],
         signal
       );
-      return typeof gid === 'string' ? gid : '';
+      if (typeof gid === 'string' && gid) return gid;
+      // A `result` that is not a gid is not an answer either: fall through to the
+      // probe rather than handing the caller an empty success it would act on
+      // (background.js cancels and erases the browser copy on a returned gid).
+      throw new RpcError(t('errBadRpcResponse'));
     } catch (err) {
-      if (!err?.isTimeout) throw err;
+      if (err?.isRefusal) throw err;
       // A probe that cannot answer leaves the outcome unknown: report the original
       // failure rather than inventing either answer.
       const found = await this.findAddedGid(wantedGid, signal).catch(() => '');
@@ -356,7 +390,8 @@ export class Aria2RPC {
    * Every sub-call carries a client-chosen gid, so a lost reply is reconciled
    * exactly like the single-link path: a batch whose answer never arrived used to
    * be reported as a flat failure, the popup kept every link in the box, and the
-   * user's retry queued all of them a second time.
+   * user's retry queued all of them a second time. A refusal is the one error
+   * that needs no probe — aria2 answered, and the answer was "no".
    */
   async addUriList(uris, options = {}) {
     const list = Array.isArray(uris) ? uris.filter((uri) => typeof uri === 'string' && uri) : [];
@@ -374,12 +409,13 @@ export class Aria2RPC {
     let results;
     // The reason to attribute to links that the probe proves never landed; see
     // the catch block below.
-    let timeoutDetail = '';
+    let lostReplyDetail = '';
     try {
       results = await this.call('system.multicall', [calls]);
     } catch (err) {
-      // Only a timeout is ambiguous; anything else means nothing was created.
-      if (!err?.isTimeout) throw err;
+      // Only a refusal is conclusive; anything else means the reply was lost and
+      // the daemon may have created some of the tasks.
+      if (err?.isRefusal) throw err;
       // Ask aria2 which of the chosen gids exist. A probe that cannot answer
       // leaves the whole batch unknown, so the original timeout is rethrown and
       // nothing is claimed either way — as does a probe that confirms *nothing*
@@ -397,7 +433,7 @@ export class Aria2RPC {
       // report — the reply that carried it was lost — so it inherits the timeout
       // that lost it. Without this every such link reported "Unknown error",
       // which is strictly less useful than the reason we actually have.
-      timeoutDetail = err.message || t('errTimeout');
+      lostReplyDetail = err.message || t('errTimeout');
       results = list.map((_, i) => (landed.has(wanted[i]) ? [wanted[i]] : undefined));
     }
     const gids = [];
@@ -420,7 +456,7 @@ export class Aria2RPC {
         // sentinel — testing the struct directly is what lets the timeout show.
         error: (row?.[0] ?? row)
           ? formatRpcErrorDetail(row?.[0] ?? row)
-          : (timeoutDetail || t('errUnknown'))
+          : (lostReplyDetail || t('errUnknown'))
       });
     }
     return { gids, failures };
@@ -442,9 +478,10 @@ export class Aria2RPC {
         [torrent, Array.isArray(uris) ? uris : [], { ...options, gid: wantedGid }],
         signal
       );
-      return typeof gid === 'string' ? gid : '';
+      if (typeof gid === 'string' && gid) return gid;
+      throw new RpcError(t('errBadRpcResponse'));
     } catch (err) {
-      if (!err?.isTimeout) throw err;
+      if (err?.isRefusal) throw err;
       const found = await this.findAddedGid(wantedGid, signal).catch(() => '');
       if (!found) throw err;
       return found;
@@ -458,6 +495,12 @@ export class Aria2RPC {
   pauseAll() { return this.call('aria2.pauseAll', []); }
   unpauseAll() { return this.call('aria2.unpauseAll', []); }
   unpause(gid, signal = null) { return this.call('aria2.unpause', [gid], signal); }
+  /**
+   * `forceRemove`: halts a running download and removes it from the queue, but
+   * leaves a `removed` record in the stopped list — `removeResult()` is what
+   * clears that. On a gid that already finished it fails with "No such download",
+   * because there is nothing left in the queue to remove.
+   */
   remove(gid) { return this.call('aria2.forceRemove', [gid]); }
   removeResult(gid) { return this.call('aria2.removeDownloadResult', [gid]); }
 
@@ -494,27 +537,63 @@ export class Aria2RPC {
     return out;
   }
 
-  /** All stopped records (newest first), for actions that must not be limited
-   *  to the page currently on screen. Only gid/status are requested. */
-  async listStopped(limit = 1000, signal = null) {
-    const rows = await this.call('aria2.tellStopped', [-1, clampCount(limit, 1000), ['gid', 'status']], signal);
-    return Array.isArray(rows) ? rows : [];
+  /**
+   * Every stopped record, oldest first, in bounded pages.
+   *
+   * `tellStopped` answers at most 1000 rows per call, so one call silently capped
+   * the popup's purge button at the newest 1000 records while its toast still
+   * reported success — a daemon configured with `--max-download-result` above the
+   * default kept the rest for ever. Paging from the front covers all of them;
+   * `MAX_PAGES` is a hard ceiling so a daemon that keeps answering full pages can
+   * never turn one click into an endless loop.
+   */
+  async listAllStopped(signal = null) {
+    const PAGE = 1000;
+    const MAX_PAGES = 20;
+    const out = [];
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const rows = await this.call('aria2.tellStopped', [page * PAGE, PAGE, ['gid', 'status']], signal);
+      if (!Array.isArray(rows) || !rows.length) break;
+      out.push(...rows);
+      if (rows.length < PAGE) break;
+    }
+    return out;
   }
 
   /**
-   * Remove several stopped records in a single request. Individual failures are
-   * ignored: a record that vanished between the poll and the click is not an
-   * error worth surfacing.
+   * Remove several stopped records, in bounded batches.
+   *
+   * Returns `{ removed, failed }` so the caller reports what really happened
+   * instead of what it asked for: a record that vanished between the poll and the
+   * click is not an error worth surfacing, but a batch whose reply never arrived
+   * must not be counted as cleared.
    */
-  async removeResults(gids) {
+  async removeResults(gids, { batchSize = 500 } = {}) {
     const list = Array.isArray(gids) ? gids.filter((gid) => typeof gid === 'string' && gid) : [];
-    if (!list.length) return [];
-    const calls = list.map((gid) => ({
-      methodName: 'aria2.removeDownloadResult',
-      params: this._withToken([gid])
-    }));
-    const results = await this.call('system.multicall', [calls]);
-    return Array.isArray(results) ? results : [];
+    let removed = 0;
+    let failed = 0;
+    for (let i = 0; i < list.length; i += batchSize) {
+      const batch = list.slice(i, i + batchSize);
+      const calls = batch.map((gid) => ({
+        methodName: 'aria2.removeDownloadResult',
+        params: this._withToken([gid])
+      }));
+      let results;
+      try {
+        results = await this.call('system.multicall', [calls]);
+      } catch {
+        // The whole batch is unknown: claim nothing for it and keep going, so one
+        // hiccup does not abandon the records behind it.
+        failed += batch.length;
+        continue;
+      }
+      for (let k = 0; k < batch.length; k++) {
+        // `[result]` on success, a bare fault struct (or a missing row) on failure.
+        if (Array.isArray(results) && Array.isArray(results[k])) removed++;
+        else failed++;
+      }
+    }
+    return { removed, failed };
   }
 
   /**
@@ -539,17 +618,25 @@ export class Aria2RPC {
    * a wrong "it did not" only costs a duplicate the user can see and delete, and
    * it is unreachable anyway because a daemon that honours `--gid` always answers
    * `tellStatus`.
+   *
+   * Returns `''` only for a *conclusive* "no such download" (aria2's own error
+   * object). A probe that could not be answered — a timeout, a dropped connection,
+   * a garbled body — throws instead, so a caller can never read "the question was
+   * not answered" as "the task does not exist".
    */
   async findAddedGid(gid, signal = null) {
     if (typeof gid !== 'string' || !gid) return '';
     const status = await this.call('aria2.tellStatus', [gid, ['gid', 'status']], signal).catch((err) => {
-      // "GID ... is not found" is the answer we are looking for. A timeout means
-      // the question is still unanswered, so it must propagate rather than be
-      // mistaken for "the task does not exist".
-      if (err?.isTimeout) throw err;
-      return null;
+      // "GID ... is not found" is the answer we are looking for, and it arrives as
+      // an aria2 error object. Anything else means the question is still
+      // unanswered, so it must propagate rather than be mistaken for absence.
+      if (err?.isRefusal) return null;
+      throw err;
     });
-    return status && typeof status.gid === 'string' ? status.gid : '';
+    if (status === null) return '';
+    if (status && typeof status.gid === 'string' && status.gid) return status.gid;
+    // A `result` that carries no gid is not evidence of absence either.
+    throw new RpcError(t('errBadRpcResponse'));
   }
 
   /**
@@ -575,8 +662,11 @@ export class Aria2RPC {
       // `[result]` on success, a bare error struct when the gid is unknown.
       if (!Array.isArray(row) || !row[0] || typeof row[0] !== 'object') continue;
       if (row[0].code !== undefined || row[0].message) continue;
+      // A result that does not echo the gid proves nothing: counting it as landed
+      // would make `addUriList` drop the link from the input box and report
+      // "added" for a download that may not exist. Missing it only costs a
+      // duplicate the user can see and delete.
       if (typeof row[0].gid === 'string' && row[0].gid) found.add(row[0].gid);
-      else found.add(list[i]);
     }
     return found;
   }

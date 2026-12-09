@@ -4,7 +4,7 @@ import {
   DEFAULT_CONFIG,
   getSafeProxy,
   validateProxy,
-  extractFilename,
+  proxyIdentity,
   parseHttpUrl,
   isSupportedDownloadUrl,
   hasConfigChanges,
@@ -12,6 +12,7 @@ import {
   getErrorMessage
 } from './lib/ext.js';
 import { t, applyI18n } from './lib/i18n.js';
+import { fileEntryName } from './lib/names.js';
 import { Aria2RPC } from './lib/rpc.js';
 
 const BYTE_UNITS = ['KB', 'MB', 'GB', 'TB'];
@@ -75,6 +76,18 @@ const busyGids = new Set();
  * Bounded by the number of rendered cards, and dropped when a card goes away.
  */
 const fileDetails = new Map();
+/**
+ * Gids whose cached `files` answer is known to be out of date (a status
+ * transition happened) but has not been replaced yet.
+ *
+ * The cache entry is *kept* while the new answer is in flight: the poll renders
+ * before the detail request returns, and a card that loses its name — or, for a
+ * task that just failed, shows a false "no recoverable source" explanation and
+ * loses its Retry button — for a whole poll interval is worse than a name that
+ * is one round trip stale. `needDetail` consults this set, so the re-read happens
+ * in the same poll that observed the transition.
+ */
+const detailStale = new Set();
 // How many times a gid's detail has been requested without success. A gid that
 // aria2 keeps failing to describe (or that vanishes between the poll and the
 // detail call) would otherwise sit at the front of the queue on every poll and
@@ -94,6 +107,8 @@ let isPolling = false;
 let isClosing = false;
 let needImmediateRefresh = false;
 let hasRunningTasks = true;
+/** True while something is actually downloading or queued — the poll-rate input. */
+let hasActiveWork = true;
 let consecutiveFails = 0;
 let editingTask = null;
 let lastMessageKey = '';
@@ -203,92 +218,6 @@ const METADATA_PREFIX = '[METADATA]';
 const isPlaceholderName = (name) => name.startsWith(METADATA_PREFIX);
 const stripPlaceholderName = (name) => (isPlaceholderName(name) ? name.slice(METADATA_PREFIX.length).trim() : name);
 
-/**
- * The path component of a URI, with the query, fragment and authority removed.
- *
- * `extractFilename('http://mirror/')` returns "mirror" because the URL's
- * authority looks like a path segment once the scheme is gone. Splitting the
- * path off explicitly is what keeps a root request from being named after its
- * host. A non-hierarchical URI (magnet:) has no authority to strip.
- */
-function uriPathPart(uri) {
-  const withoutQuery = uri.split(/[?#]/)[0];
-  const schemeMatch = /^[a-z][a-z0-9+.-]*:\/\//i.exec(withoutQuery);
-  if (!schemeMatch) return withoutQuery;
-  const afterScheme = withoutQuery.slice(schemeMatch[0].length);
-  // The authority ends at the first `/`; with no `/` there is no path at all.
-  const slash = afterScheme.indexOf('/');
-  return slash === -1 ? '' : afterScheme.slice(slash);
-}
-
-/**
- * The file name aria2 will use, taken from the *file entry* rather than its path.
- *
- * `files[0].path` is the name aria2 actually writes: the manual defines it as
- * "the value of the path key of the first struct whose selected key is true in
- * the response of aria2.getFiles", and it may change during an HTTP download
- * "because of redirection or Content-Disposition header". That is exactly what
- * the extension wants, because `background.js` passes the browser's filename as
- * `out` in the first place.
- *
- * `files[0].uris[0].uri` is NOT that name — it is the *original request* URI
- * (the manual's own example pairs `path: "/downloads/file"` with
- * `uri: "http://example.org/file"`). For a server that answers
- * `download.php?id=7` with `Content-Disposition: report.pdf`, the URI basename
- * is "download.php" while the file on disk is "report.pdf". Preferring the URI
- * therefore titled the card with a URL slug and, far worse, re-queued Retry with
- * `out=download.php`: aria2 keys resumption off `<path>.aria2`, so the retry
- * started a *second* file from zero and orphaned the partial one.
- *
- * So the path is consulted first — but only when it actually names a file rather
- * than a directory, because an unresolved task reports just the download
- * directory (`/downloads/`) and `extractFilename()` would hand back "downloads".
- * The URI is the fallback for a task whose path is still a directory.
- *
- * SECURITY: this value can be handed to aria2 as `out`, and aria2 treats `out`
- * as a path relative to `--dir` with no validation of its own (manual: "always
- * relative to the directory given in --dir"). A URI such as
- * `http://host/%2e%2e%2f.bashrc` percent-decodes to `../.bashrc` and would let a
- * remote server choose where the file lands. So the result is reduced to a bare
- * final segment, and anything that is still not a plain file name is dropped.
- *
- * A URI whose path is empty or `/` has no file name at all: `extractFilename()`
- * would then hand back the *host* (`http://mirror/` -> "mirror"), which became
- * both the task title and the `out` value on retry — renaming the download to
- * the server's hostname. The authority must be stripped before taking the
- * basename so only a real path segment can ever be returned.
- */
-function fileEntryName(file) {
-  // The on-disk name wins: it is what aria2 wrote and what a retry must reuse.
-  // `path` is a directory when it ends in a separator; extractFilename() strips
-  // that and would hand back the directory name, so check the raw value first.
-  const rawPath = text(file?.path);
-  if (rawPath && !/[\\/]$/.test(rawPath)) {
-    const fromPath = extractFilename(rawPath);
-    // `extractFilename()` already rejects "." / ".." / empty, but a bare drive
-    // letter ("C:") is still not a file name.
-    if (fromPath && !fromPath.endsWith(':')) return fromPath;
-  }
-  // Fall back to the request URI: it at least names the resource when the path
-  // is still only the download directory.
-  const uriName = text(file?.uris?.[0]?.uri);
-  if (uriName) {
-    const base = extractFilename(uriPathPart(uriName));
-    if (base && !base.endsWith(':')) {
-      let decoded = base;
-      try {
-        decoded = decodeURIComponent(base);
-      } catch {}
-      // Re-run the basename reduction *after* decoding, then re-check: decoding
-      // can reintroduce separators (`%2f`), dot segments and control characters
-      // that the raw URI never contained.
-      const safe = extractFilename(decoded);
-      if (safe) return safe;
-    }
-  }
-  return '';
-}
-
 function getTaskName(task) {
   // Every field below comes from the RPC peer, so never trust its type: an
   // unexpected shape must degrade the label, not blow up the whole list.
@@ -319,14 +248,19 @@ function getTaskName(task) {
 
 // How many gids one detail request may cover.
 //
-// The popup can order up to 80 rows: 20 active, up to 40 waiting (the head and
-// tail windows in `fetchDashboard()` can each return 20 and are deduped), and 20
-// stopped. The cap must therefore sit above that, or a gid near the end of a full
-// list is never asked in this poll. That is not a correctness bug — a satisfied
-// gid drops out of `needDetail`, so the tail is reached on a later poll — but it
-// delays the name and the Retry button of exactly the cards a busy queue pushes
-// last. Bounding the multicall still matters: this is one request per poll.
+// `tellActive` has no offset/num, so the row count is not bounded by the popup's
+// own page sizes: 20 stopped, up to 40 waiting (the head and tail windows in
+// `fetchDashboard()` can each return 20 and are deduped) plus *every* active task.
+// The cap therefore only has to be big enough not to starve the tail of a busy
+// list, and 96 covers a realistic queue. Starvation would not be a correctness bug
+// anyway — a satisfied gid drops out of `needDetail`, so the tail is reached on a
+// later poll — but it delays the name and the Retry button of exactly the cards a
+// busy queue pushes last. Bounding the multicall still matters: one request/poll.
 const DETAIL_BATCH_SIZE = 96;
+// How many *stopped torrents* may be asked for in one poll. Every other detail
+// answer is a single file entry; a torrent's is its whole file set, so a handful
+// of failed multi-file torrents can turn one request into several megabytes.
+const MAX_TORRENT_DETAILS_PER_POLL = 4;
 
 /**
  * Reduce a `files` answer to the parts the card actually reads.
@@ -425,6 +359,24 @@ function applyCardBusy(ref, busy) {
 }
 
 /**
+ * Arm the one-shot retry guard after a re-queue, so a second click cannot queue
+ * the same download twice.
+ *
+ * Both re-queue paths (the Retry button and the proxy dialog's retry branch) used
+ * to write these four lines themselves; a miss in either one would have left a
+ * visible Retry button that silently did nothing, or an armed guard with a visible
+ * button. `addUri()` either answers with the real gid — after reconciling a lost
+ * reply against it — or throws, so there is no "gid we do not know" case left to
+ * invent a sentinel for.
+ */
+function armRetryGuard(ref, newGid) {
+  ref.retriedGid = newGid;
+  ref.retriedSeen = 0;
+  ref.canRetry = false;
+  ref.retryBtn.style.display = 'none';
+}
+
+/**
  * Give each per-task button an accessible name that includes the task.
  *
  * The visible label is a bare verb ("Pause", "Delete"), which is fine next to a
@@ -435,16 +387,12 @@ function applyCardBusy(ref, busy) {
 function applyActionLabels(ref) {
   const name = ref.name || ref.gid;
   // A terminal-status card hides the toggle and clears its text (see the status
-  // block in updateTaskNode). Labelling it anyway produced a hidden control
-  // announced as "Pause: file.bin" for a finished download — and the fallback
-  // that re-derived "Pause" from the *cleared* text contradicted the comment that
-  // explains why the text is cleared. A hidden control has nothing to label, so
-  // skip it instead.
+  // block in updateTaskNode). A control that is itself `display:none` is not in
+  // the accessibility tree, so there is nothing to label — and re-deriving
+  // "Pause" from the *cleared* text would only invent a name for it.
   const toggleVisible = ref.toggleBtn.style.display !== 'none';
-  const toggleLabel = ref.toggleBtn.textContent
-    || (ref.status === 'paused' ? labels.btnResume : labels.btnPause);
   for (const [btn, label] of [
-    [toggleVisible ? ref.toggleBtn : null, toggleLabel],
+    [toggleVisible ? ref.toggleBtn : null, ref.toggleBtn.textContent],
     [ref.retryBtn, labels.btnRetry],
     [ref.delBtn, labels.btnDelete]
   ]) {
@@ -465,7 +413,14 @@ function toBase64(bytes) {
   return btoa(binary);
 }
 
-const MAX_TORRENT_BYTES = 8 * 1024 * 1024;
+// aria2's default `--rpc-max-request-size` is 2 MiB and it *drops the connection*
+// on anything larger (manual: "If aria2 detects the request is more than SIZE
+// bytes, it drops connection"). The base64 payload is 4/3 of the file and the
+// JSON envelope adds a few hundred bytes, so 1.5 MB of torrent becomes 2,000,000
+// characters and still leaves ~97 KB of headroom. The previous 8 MB cap accepted
+// files that could never reach a default daemon and reported the failure as
+// "cannot connect to Aria2".
+const MAX_TORRENT_BYTES = 1500000;
 
 // The worker's proxy handler budgets itself at ~1.2s per request with a 3.5s
 // RPC timeout, so a reply that takes longer than this is not coming.
@@ -547,7 +502,13 @@ function syncRetryProxyLabels() {
 }
 
 async function openProxyModal(ref) {
-  if (isClosing || !rpc || busyGids.has(ref.gid)) return;
+  if (isClosing || !rpc) return;
+  if (busyGids.has(ref.gid)) {
+    // A click on a busy card used to do nothing at all, which reads as a broken
+    // control rather than as "an action is still running".
+    showToast(t('toastTaskBusy'), true);
+    return;
+  }
   const mode = ref.proxyMode;
   if (mode === 'none') {
     showToast(t('toastProxyNotEditable'), true);
@@ -555,8 +516,12 @@ async function openProxyModal(ref) {
   }
 
   const targetGid = ref.gid;
-  editingTask = { gid: targetGid, name: ref.name, mode };
+  editingTask = { gid: targetGid, name: ref.name, mode, loadedProxy: null };
   dom.proxyTaskName.textContent = t('proxyDlgTaskPrefix', editingTask.name);
+  // The name is truncated with an ellipsis, so the full text has to stay reachable
+  // on hover; and it is the dialog's accessible description (see popup.html), so a
+  // screen-reader user learns which task is being edited.
+  dom.proxyTaskName.title = editingTask.name;
   dom.proxyErr.style.display = 'none';
   dom.proxyErr.textContent = '';
   dom.proxySaveBtn.textContent = mode === 'retry' ? t('proxyDlgRetry') : t('proxyDlgSave');
@@ -596,7 +561,9 @@ async function openProxyModal(ref) {
   try {
     const opts = await rpc.getOption(targetGid, controller.signal);
     if (controller.signal.aborted || editingTask?.gid !== targetGid) return;
-    dom.proxyInput.value = opts?.['all-proxy'] || '';
+    const current = opts?.['all-proxy'] || '';
+    dom.proxyInput.value = current;
+    editingTask.loadedProxy = current;
     loaded = true;
   } catch (err) {
     if (controller.signal.aborted || editingTask?.gid !== targetGid) return;
@@ -673,7 +640,12 @@ function createTaskNode(gid) {
 
   return {
     gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, toggleBtn, retryBtn, delBtn,
-    status: '', name: '', nameSig: null,
+    // `null`, not '': a task whose status is missing or is not a string must
+    // still count as "changed" on its first render. With '' as the initial value
+    // `statusChanged` was false for such a task, so the badge and the toggle
+    // button were never written at all — an empty badge plus a visible,
+    // unlabelled button whose click matched no branch and did nothing.
+    status: null, name: '', nameSig: null,
     rawTotal: null, rawDone: null, rawSpeed: null,
     // Initialised to what the freshly built DOM already holds ('' for the title,
     // `false` for the retry button that starts hidden), so the first render does
@@ -779,12 +751,11 @@ function updateTaskNode(ref, task) {
   // keeps only `files[0]`); a raw poll answer has no such key, so fall back to the
   // array it actually provided.
   const fileCount = Number.isInteger(task.fileCount) ? task.fileCount : files.length;
-  // The magnet is precomputed by `compactDetail()` so a 5,000-entry list is not
-  // re-scanned on every render pass; a raw answer still has to be searched.
-  const magnetUri = typeof task.magnet === 'string'
-    ? task.magnet
-    : files.flatMap((f) => (Array.isArray(f?.uris) ? f.uris.map((e) => text(e?.uri)) : []))
-      .find((uri) => /^magnet:/i.test(uri)) ?? '';
+  // The magnet is precomputed by `compactDetail()`, which is the only source of a
+  // `files` array here: the poll does not carry one. There is therefore no raw
+  // list left to scan, and re-scanning it on every render pass is exactly the cost
+  // the precomputation exists to avoid.
+  const magnetUri = text(task.magnet);
   const singleFile = fileCount === 1;
   const uris = status !== 'error'
     ? []
@@ -1008,8 +979,8 @@ function updateTaskNode(ref, task) {
  * The full-page empty/error box. Only for a genuinely empty list: this tears
  * every card down, so it must not be reached from a transient RPC failure.
  */
-function showMessageState(text, isErr = false, onActivate = null) {
-  const key = `${isErr ? 1 : 0}:${text}`;
+function showMessageState(message, isErr = false, onActivate = null) {
+  const key = `${isErr ? 1 : 0}:${message}`;
   if (lastMessageKey === key && taskNodes.size === 0) return;
   lastMessageKey = key;
   taskNodes.clear();
@@ -1017,10 +988,18 @@ function showMessageState(text, isErr = false, onActivate = null) {
   // away"; this is the path where *every* card goes away at once.
   fileDetails.clear();
   detailAttempts.clear();
+  detailStale.clear();
   // `busyGids` is deliberately NOT cleared here. Each action removes its own
   // gid in its finally block, so entries cannot leak; wiping them here would
   // forget an action that is still in flight if its card comes back later.
-  if (dom.listFooter) dom.listFooter.remove();
+  if (dom.listFooter) {
+    // Drop the reference as well: a detached node left in `dom` would be
+    // re-appended by the next setListFooter() with a stale `footerCount`, so a
+    // changed sentence would silently keep the old text.
+    dom.listFooter.remove();
+    dom.listFooter = null;
+    footerCount = 0;
+  }
   const box = document.createElement('div');
   box.className = isErr ? 'empty err' : 'empty';
   if (isErr) {
@@ -1052,7 +1031,7 @@ function showMessageState(text, isErr = false, onActivate = null) {
   const heldFocus = Boolean(active) && active !== document.body && dom.list.contains(active);
   dom.list.replaceChildren(box);
   // Attached first, then filled: see the comment above.
-  box.textContent = text;
+  box.textContent = message;
   if (heldFocus) {
     if (!onActivate && !box.hasAttribute('tabindex')) box.setAttribute('tabindex', '-1');
     focusWithoutScrolling(box);
@@ -1087,7 +1066,9 @@ function focusWithoutScrolling(target) {
     } else if (!target.hasAttribute?.('tabindex')) {
       target.setAttribute('tabindex', '-1');
     }
-    target.focus();
+    // `preventScroll` is the point of the function: plain focus() scrolls the
+    // target into view, so removing a card above the viewport made the list jump.
+    target.focus({ preventScroll: true });
   } catch {}
 }
 
@@ -1101,7 +1082,7 @@ let connBannerKey = '';
  * same delete/retry fire twice. Returns false when there is nothing on screen
  * yet, so the caller can fall back to the full-page error box.
  */
-function showConnBanner(text) {
+function showConnBanner(message) {
   if (!dom?.connBanner) return false;
   if (!taskNodes.size) return false;
   // Reveal before writing: `#connBanner` is a live region, and text inserted
@@ -1109,12 +1090,12 @@ function showConnBanner(text) {
   // tells a screen-reader user that polling died, so silence here is the worst
   // case.
   dom.connBanner.classList.add('show');
-  if (connBannerKey !== text) {
-    connBannerKey = text;
-    dom.connBanner.textContent = text;
+  if (connBannerKey !== message) {
+    connBannerKey = message;
+    dom.connBanner.textContent = message;
     // Even with wrapping the message can exceed the available height; `title`
     // makes the full text reachable on hover rather than lost.
-    dom.connBanner.title = text;
+    dom.connBanner.title = message;
   }
   return true;
 }
@@ -1205,11 +1186,12 @@ function scheduleNext() {
   const base = pollIntervalMs;
   let delay = base;
   if (consecutiveFails > 0) {
-    // Exponential backoff: base, 2x, 4x, then 8x forever. The shift is already
-    // bounded to 3, so `1 << n` can never exceed 8 — no extra clamp needed.
+    // Exponential backoff: base, 2x, 4x, then 8x forever. The shift is bounded to
+    // 3, so the multiplier never exceeds 8; the outer max() is what keeps a base
+    // above MAX_POLL_BACKOFF_MS (60 s * 8) from being clamped *down* to 15 s.
     const multiplier = 1 << Math.min(consecutiveFails, 3);
     delay = Math.max(base, Math.min(MAX_POLL_BACKOFF_MS, base * multiplier));
-  } else if (!hasRunningTasks) {
+  } else if (!hasActiveWork) {
     // Idle polling is a *slowdown*, so it must never shorten the configured
     // interval. Without the outer max(), a base above MAX_POLL_BACKOFF_MS was
     // clamped *down* to 15s — a user who set 60s got 4x the RPC rate they asked
@@ -1315,6 +1297,13 @@ async function refreshOnce() {
     hideConnBanner();
     // Aria2 tellWaiting includes paused tasks; only active or truly waiting tasks need fast polling.
     hasRunningTasks = active.length > 0 || waiting.some(item => item?.status === 'waiting');
+    // The poll *rate* is a separate question: a finished torrent that is only
+    // seeding still reports `active`, so a seedbox would keep polling at the full
+    // interval for ever to refresh nothing but an upload counter. The pause-all
+    // button still has to offer "Pause all" for it, which is why the two flags
+    // are kept apart.
+    hasActiveWork = active.some(item => !isSeeding(item, text(item?.status)))
+      || waiting.some(item => item?.status === 'waiting');
     const hasPausedTasks = waiting.some(item => item?.status === 'paused');
     setPauseAllMode(hasRunningTasks ? 'pause' : (hasPausedTasks ? 'resume' : 'idle'));
 
@@ -1379,6 +1368,7 @@ async function refreshOnce() {
         taskNodes.delete(gid);
         fileDetails.delete(gid);
         detailAttempts.delete(gid);
+        detailStale.delete(gid);
         // `busyGids` is intentionally left alone: an action can still be in
         // flight for a card that just dropped out of the poll, and the task
         // may reappear later — it must come back disabled. The action's own
@@ -1393,6 +1383,12 @@ async function refreshOnce() {
     // to fall back to, so "is the name empty?" was never true and no detail was
     // ever fetched — every plain HTTP download was titled with its raw gid.
     const needDetail = [];
+    // A stopped torrent is the only answer that can be huge — aria2 serialises
+    // every file of the set — so those are capped per poll. Without the cap a
+    // remote daemon that cannot deliver a multi-megabyte response inside the RPC
+    // timeout re-requests the same batch on *every* poll and never produces a
+    // Retry button; the remaining torrents are picked up by later polls.
+    let torrentDetails = 0;
     for (const { gid, item } of orderedTasks) {
       const status = text(item.status);
       const cached = fileDetails.get(gid);
@@ -1401,7 +1397,15 @@ async function refreshOnce() {
       // write-once cache would then pin that answer forever: `files.length === 1`
       // can never hold, so a perfectly retryable single-file failure showed no
       // Retry button for the rest of the popup's life.
-      const usable = isUsableDetail(cached);
+      //
+      // A cached-but-stale answer counts as *not* sufficient for the request
+      // decision (it must be re-read) while still being rendered below, which is
+      // what keeps a card from losing its name — and a just-failed card from
+      // showing a false "no recoverable source" — for a whole poll interval. The
+      // flag lives in `detailStale` rather than in this loop because the re-read
+      // has to be retried on later polls too: a detail request that fails leaves
+      // the status unchanged, so the transition branch never fires again.
+      let usable = isUsableDetail(cached) && !detailStale.has(gid);
       // Only a settled task has immutable files. Anything still running can be
       // renamed by Content-Disposition / --auto-file-renaming, so its name must
       // stay refreshable rather than frozen at the first observation.
@@ -1412,7 +1416,7 @@ async function refreshOnce() {
       // card with no Retry button). The first render ('' -> 'active') is not a
       // transition and must not keep resetting the cap.
       const ref = taskNodes.get(gid);
-      const prevStatus = ref ? ref.status : '';
+      const prevStatus = ref ? (ref.status ?? '') : '';
       if (prevStatus !== '' && prevStatus !== status) {
         detailAttempts.delete(gid);
         // The detail must be re-read on a transition too, not just the budget
@@ -1421,16 +1425,32 @@ async function refreshOnce() {
         // where the cached name is load-bearing: Retry passes it as `out`, and
         // aria2 keys resumption off `<path>.aria2`, so a stale basename starts a
         // second file from zero and orphans the partial one. Keeping the cache
-        // here made it write-once per gid — `usable` stays true forever, so the
-        // "must stay refreshable" rule above could never take effect.
-        fileDetails.delete(gid);
+        // *usable* here made it write-once per gid, so the "must stay refreshable"
+        // rule above could never take effect.
+        //
+        // The entry itself is kept until the new answer arrives: the poll renders
+        // before the detail request does, and deleting it here meant every
+        // transition (pause, failure) flashed a gid title — and for a task that
+        // had just failed, a false "no recoverable source" explanation and no
+        // Retry button — for a full poll interval. The stale name is only reachable
+        // for the one round trip it takes to replace it.
+        detailStale.add(gid);
+        // ...and this poll must already treat it as stale, because the flag above
+        // is read before this branch runs.
+        usable = false;
       }
       const attempts = detailAttempts.get(gid) ?? 0;
       if (attempts >= MAX_DETAIL_ATTEMPTS) continue;
       if (status === 'error') {
         // Retry needs `files[0].uris`, so an unusable answer must be re-asked —
         // this is the one case where the detail is load-bearing, not cosmetic.
-        if (!usable) needDetail.push(gid);
+        if (!usable) {
+          if (item.bittorrent) {
+            if (torrentDetails >= MAX_TORRENT_DETAILS_PER_POLL) continue;
+            torrentDetails++;
+          }
+          needDetail.push(gid);
+        }
       } else if (!usable && isFallbackName(item)) {
         needDetail.push(gid);
       }
@@ -1561,6 +1581,9 @@ async function refreshOnce() {
             // must not be re-asked forever either — it is charged as a miss below.
             fileDetails.set(gid, compact);
             detailAttempts.delete(gid);
+            // A fresh answer also ends the "stale" state a status transition put
+            // this gid in: the card may now show the new name.
+            detailStale.delete(gid);
             gained = true;
           } else {
             detailAttempts.set(gid, (detailAttempts.get(gid) ?? 0) + 1);
@@ -1613,15 +1636,38 @@ async function removeResultWithRetry(client, gid) {
   try {
     await client.removeResult(gid);
   } catch {
-    // The one delay in this file that is not owned by a module-level timer: it
-    // exists because aria2 can refuse `removeDownloadResult` for a gid it has just
-    // removed, and a single retry after the record settles is enough. It is
-    // bounded and short, but the page can close during it, so the retry is skipped
-    // rather than issued against a torn-down popup.
+    // The delay exists because aria2 can refuse `removeDownloadResult` for a gid it
+    // has just removed, and a single retry after the record settles is enough. It
+    // is bounded and short, but the page can close during it, so the retry is
+    // skipped rather than issued against a torn-down popup. (The only other delays
+    // in this file are the bounded waits in readConfigBounded()/withTimeout(),
+    // which a page teardown simply abandons.)
     await new Promise(r => setTimeout(r, 150));
     if (isClosing) return;
     await client.removeResult(gid).catch(() => {});
   }
+}
+
+/**
+ * Drop every card and every per-gid cache.
+ *
+ * Used when the list on screen no longer describes the daemon it would be acted
+ * on: after an endpoint swap the cards belong to the *previous* daemon, and a
+ * failed poll deliberately keeps them — so without this a click in that window
+ * sent the old daemon's gids (or, for Retry, its URIs and `dir`) to the new one.
+ */
+function resetTaskList() {
+  taskNodes.clear();
+  fileDetails.clear();
+  detailAttempts.clear();
+  detailStale.clear();
+  lastMessageKey = '';
+  if (dom?.listFooter) {
+    dom.listFooter.remove();
+    dom.listFooter = null;
+    footerCount = 0;
+  }
+  dom?.list.replaceChildren();
 }
 
 function onStorageChanged(changes, area) {
@@ -1639,6 +1685,9 @@ function onStorageChanged(changes, area) {
     abortModalFetch();
     if (dom?.proxyDlg?.open) dom.proxyDlg.close();
     rpc = new Aria2RPC(currentCfg.rpcUrl, currentCfg.rpcSecret);
+    // The cards on screen are the previous daemon's queue; keeping them would let
+    // their buttons act on the new one. Start from an empty list instead.
+    resetTaskList();
     triggerRefresh();
   } else if (changes.pollIntervalMs && !isPolling) {
     scheduleNext();
@@ -1665,8 +1714,18 @@ document.addEventListener('DOMContentLoaded', async () => {
     proxyErr: document.getElementById('proxyDlgErr'),
     proxyHint: document.getElementById('proxyDlgHint'),
     proxyCancelBtn: document.getElementById('proxyCancelBtn'),
-    proxySaveBtn: document.getElementById('proxySaveBtn')
+    proxySaveBtn: document.getElementById('proxySaveBtn'),
+    pickTorrentBtn: document.getElementById('pickTorrentBtn'),
+    torrentFileInput: document.getElementById('torrentFileInput')
   };
+
+  // Every listener below is attached after the config read, so until it answers
+  // these controls would look live and do nothing at all — a hung storage read
+  // turns that into several seconds of dead buttons. Disable them for the window
+  // instead; `openOptions` stays live because it does not need the config.
+  dom.addBtn.disabled = true;
+  dom.purgeBtn.disabled = true;
+  dom.uriInput.disabled = true;
 
   ext.storage.onChanged.addListener(onStorageChanged);
   // A single transient `storage.get` rejection used to pin the factory endpoint
@@ -1709,6 +1768,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   currentCfg = loadedCfg;
   pollIntervalMs = currentCfg.pollIntervalMs;
   rpc = new Aria2RPC(currentCfg.rpcUrl, currentCfg.rpcSecret);
+  // The endpoint is known now, so the controls can become live.
+  dom.addBtn.disabled = false;
+  dom.purgeBtn.disabled = false;
+  dom.uriInput.disabled = false;
 
   dom.list.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -1756,10 +1819,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         // it, so without this the card looks untouched and a normal double-click
         // queues the same file twice. Remember *which* gid was queued so the
         // guard lifts as soon as that download is gone.
-        ref.retriedGid = newGid || `?${ref.gid}`;
-        ref.retriedSeen = 0;
-        ref.canRetry = false;
-        ref.retryBtn.style.display = 'none';
+        armRetryGuard(ref, newGid);
         showToast(t('toastRetried'));
       } else if (act === 'toggle') {
         if (ref.status === 'active' || ref.status === 'waiting') {
@@ -1841,10 +1901,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     const activeRpc = rpc;
     dom.purgeBtn.disabled = true;
     try {
-      // Ask aria2 for every stopped record instead of trusting the page on
-      // screen: the button promises to clear them all. Errored records stay
-      // because the retry action needs their URI.
-      const rows = await activeRpc.listStopped();
+      // Ask aria2 for *every* stopped record instead of trusting the page on
+      // screen: the button promises to clear them all, and `tellStopped` answers
+      // at most 1000 rows per call, so a daemon with a raised
+      // `--max-download-result` used to be cleared only down to its newest 1000.
+      // Errored records stay because the retry action needs their URI.
+      const rows = await activeRpc.listAllStopped();
       const gids = rows
         .filter((row) => (row?.status === 'complete' || row?.status === 'removed')
           && typeof row.gid === 'string' && row.gid)
@@ -1853,8 +1915,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         showToast(t('toastNothingToPurge'));
         return;
       }
-      await activeRpc.removeResults(gids);
-      showToast(t('toastPurged', String(gids.length)));
+      // Report what was really cleared, not what was asked for: a batch whose
+      // reply never arrived leaves those records in place.
+      const { removed, failed } = await activeRpc.removeResults(gids);
+      if (!removed) {
+        showToast(t('toastPurgeFailed', t('errUnknown')), true);
+      } else if (failed) {
+        showToast(t('toastPurgedPartial', [String(removed), String(failed)]), true);
+      } else {
+        showToast(t('toastPurged', String(removed)));
+      }
       triggerRefresh();
     } catch (err) {
       showToast(t('toastPurgeFailed', getErrorMessage(err, t('errUnknown'))), true);
@@ -1901,72 +1971,126 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  /**
+   * Split pasted or dropped text into candidate links.
+   *
+   * People paste several links at once (a download list, a chat message).
+   * Validating the whole text as a single URL reported "unsupported protocol" for
+   * a perfectly good pair of links, so each link is handled on its own. Split on
+   * line breaks, plus on a *scheme* that follows whitespace.
+   *
+   * Splitting on plain whitespace mangles a URL that legitimately contains a space
+   * ("http://host/my file.pdf" became "http://host/my" — a different resource,
+   * queued silently) and truncates a magnet's `dn` parameter. Splitting on line
+   * breaks only, however, silently merged two links pasted on ONE line into a
+   * single bogus URI: the WHATWG parser turns the space into `%20` and keeps the
+   * first host, so aria2 received one download whose path contained
+   * " http://b/2.zip", the toast said "added", and the box was cleared. Anchoring
+   * on the scheme is the discriminator that tells a real separator from a space
+   * inside a path.
+   *
+   * `#` starts a comment in a `text/uri-list`, and pasted download lists use the
+   * same convention. The whole line is dropped *before* the split: splitting
+   * first turned `# see http://off.example/x.zip` into a stray `#` plus a live
+   * link, so a download the user had commented out was queued.
+   */
+  function splitLinks(text) {
+    const out = [];
+    for (const line of String(text ?? '').split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      for (const part of trimmed.split(/\s+(?=(?:https?|ftps?|sftp|magnet):)/i)) {
+        const candidate = part.trim();
+        if (candidate) out.push(candidate);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Queue every supported link of `candidates`, one `addUri` each.
+   *
+   * A single multi-element `uris` array would tell aria2 these are MIRRORS of one
+   * resource, so it would download one file (and may corrupt or fail it silently).
+   *
+   * `putLeftover(links)` is how the caller keeps what did not make it: the input
+   * box writes it back, a drop appends it. Links this extension cannot hand to
+   * aria2 (a `file:///` line, a stray word) and links aria2 refused both end up
+   * there, in the order the user gave them so they can be found again by
+   * position — the old concatenation listed the unsupported ones first and the
+   * refused ones after, which did not match the paste at all.
+   */
+  async function addLinks(candidates, { putLeftover = null } = {}) {
+    if (refuseUnknownConfig()) return;
+    const accepted = candidates.filter((c) => isSupportedDownloadUrl(c));
+    if (!accepted.length) {
+      showToast(t('errUnsupportedUrl'), true);
+      return;
+    }
+    let gids = [];
+    let failures = [];
+    try {
+      ({ gids, failures } = await rpc.addUriList(accepted, buildAddOptions()));
+    } catch (err) {
+      showToast(t('toastAddFailed', getErrorMessage(err, t('errUnknown'))), true);
+      return;
+    }
+    if (!gids.length) {
+      // aria2 refused every link; say why and keep the text untouched.
+      showToast(t('toastAddFailed', failures[0]?.error || t('errUnknown')), true);
+      return;
+    }
+    const refused = new Set(failures.map((f) => f.uri));
+    const leftover = candidates.filter((c) => !isSupportedDownloadUrl(c) || refused.has(c));
+    if (putLeftover) putLeftover(leftover);
+    if (leftover.length) {
+      showToast(t('toastAddedManyPartial',
+        [String(gids.length), String(leftover.length), failures[0]?.error || t('errUnsupportedUrl')]), true);
+    } else {
+      showToast(t('toastAddedMany', String(gids.length)));
+    }
+    triggerRefresh();
+  }
+
+  /** Keep links that did not make it in the input box, without losing what is there. */
+  function appendLeftover(links) {
+    if (!links.length) return;
+    const existing = dom.uriInput.value.trim();
+    const joined = links.join(' ');
+    dom.uriInput.value = existing ? `${existing} ${joined}` : joined;
+  }
+
   async function submitUri() {
     if (isClosing || !rpc || dom.addBtn.disabled) return;
     const raw = dom.uriInput.value.trim();
     if (!raw) return;
     dom.addBtn.disabled = true;
     try {
-      // People paste several links at once (a download list, a chat message).
-      // Validating the whole text as a single URL reported "unsupported protocol"
-      // for a perfectly good pair of links, so each line is handled on its own.
-      // Split on line breaks, plus on a *scheme* that follows whitespace.
-      //
-      // Splitting on plain whitespace mangles a URL that legitimately contains a
-      // space ("http://host/my file.pdf" became "http://host/my" — a different
-      // resource, queued silently) and truncates a magnet's `dn` parameter.
-      // Splitting on line breaks only, however, silently merged two links pasted
-      // on ONE line into a single bogus URI: the WHATWG parser turns the space
-      // into `%20` and keeps the first host, so aria2 received one download whose
-      // path contained " http://b/2.zip", the toast said "added", and the box was
-      // cleared. Anchoring on the scheme is the discriminator that tells a real
-      // separator from a space inside a path.
-      const candidates = raw
-        .split(/\r?\n|\s+(?=(?:https?|ftps?|sftp|magnet):)/i)
-        .map((part) => part.trim())
-        .filter(Boolean);
+      const candidates = splitLinks(raw);
       if (candidates.length > 1) {
-        const accepted = candidates.filter((c) => isSupportedDownloadUrl(c));
-        // Links this extension cannot hand to aria2 (a `file:///` line, a stray
-        // word) are kept in the box instead of being silently dropped: clearing
-        // the input on a partial success destroyed the user's only copy of a link
-        // that never made it.
-        const rejected = candidates.filter((c) => !isSupportedDownloadUrl(c));
-        if (!accepted.length) {
-          showToast(t('errUnsupportedUrl'), true);
-          return;
-        }
         // The batch path mutates aria2 exactly like the single-link one, so it
         // needs the same refusal on a guessed config. It had none: with storage
         // unreadable, a pasted list was queued on `127.0.0.1:6800` — the
         // documented default setup — with no secret and no user consent.
-        if (refuseUnknownConfig()) return;
-        try {
-          // One addUri per link: a single multi-element `uris` array would tell
-          // aria2 these are MIRRORS of one resource, so it would download one
-          // file (and may corrupt or fail it silently).
-          const { gids, failures } = await rpc.addUriList(accepted, buildAddOptions());
-          if (!gids.length) {
-            // aria2 refused every link; say why and keep the text untouched.
-            throw new Error(failures[0]?.error || t('errUnknown'));
+        await addLinks(candidates, {
+          putLeftover: (leftover) => {
+            // Only rewrite the box while it still holds exactly what was
+            // submitted. A batch can take seconds, and overwriting text the user
+            // typed in the meantime destroys it — on the very path whose comment
+            // promises never to destroy the user's only copy of a link.
+            if (dom.uriInput.value.trim() !== raw) return;
+            // A single-line input strips newlines from its value (HTML value
+            // sanitization), so joining with '\n' silently *merged* the leftover
+            // links into one string — and two http links merged that way are
+            // still a "valid" URL, so pressing Enter queued one bogus download
+            // and lost both real ones. A space round-trips through the splitter.
+            dom.uriInput.value = leftover.join(' ');
           }
-          // Whatever did not make it stays in the input so it can be fixed or
-          // retried, and the toast names the first reason instead of hiding it.
-          const leftover = [...rejected, ...failures.map((f) => f.uri)];
-          dom.uriInput.value = leftover.join('\n');
-          if (leftover.length) {
-            showToast(t('toastAddedManyPartial',
-              [String(gids.length), String(leftover.length), failures[0]?.error || t('errUnsupportedUrl')]), true);
-          } else {
-            showToast(t('toastAddedMany', String(gids.length)));
-          }
-          triggerRefresh();
-        } catch (err) {
-          showToast(t('toastAddFailed', getErrorMessage(err, t('errUnknown'))), true);
-        }
+        });
         return;
       }
-      if (await addLink(raw)) dom.uriInput.value = '';
+      if (!candidates.length) return;
+      if (await addLink(candidates[0]) && dom.uriInput.value.trim() === raw) dom.uriInput.value = '';
     } finally {
       dom.addBtn.disabled = false;
     }
@@ -1976,35 +2100,76 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (e.key === 'Enter' && !e.isComposing) submitUri();
   });
 
-  async function addTorrentFile(file) {
-    if (isClosing || !rpc || !file) return;
+  /**
+   * Queue one `.torrent` from a drop or the file picker.
+   *
+   * `silent` is for the multi-file path, which collects the outcome of every file
+   * and reports one sentence for the whole selection instead of N competing
+   * toasts. A single file keeps its own specific message either way.
+   */
+  async function addTorrentFile(file, { silent = false } = {}) {
+    const fail = (message) => {
+      if (!silent) showToast(message, true);
+      return { ok: false, error: message };
+    };
+    if (isClosing || !rpc || !file) return { ok: false, error: '' };
     if (!/\.torrent$/i.test(file.name || '') && file.type !== 'application/x-bittorrent') {
-      showToast(t('errNotTorrent'), true);
-      return;
+      return fail(t('errNotTorrent'));
     }
     if (file.size > MAX_TORRENT_BYTES) {
-      showToast(t('errTorrentTooBig'), true);
-      return;
+      return fail(t('errTorrentTooBig'));
     }
     // Same refusal as every other mutation: a dropped .torrent is an add, and an
     // add on a guessed endpoint lands in someone else's queue.
-    if (refuseUnknownConfig()) return;
+    if (refuseUnknownConfig()) return { ok: false, error: t('errConfigUnavailable') };
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       // Reconciled like the link paths, so a torrent whose reply was lost is not
       // reported as failed and then dropped a second time.
       await rpc.addTorrent(toBase64(bytes), [], buildAddOptions());
-      showToast(t('toastTorrentAdded'));
+      if (!silent) showToast(t('toastTorrentAdded'));
       triggerRefresh();
+      return { ok: true, error: '' };
     } catch (err) {
-      showToast(t('toastAddFailed', getErrorMessage(err, t('errUnknown'))), true);
+      return fail(t('toastAddFailed', getErrorMessage(err, t('errUnknown'))));
+    }
+  }
+
+  /**
+   * Queue every file of a drop or a picker selection.
+   *
+   * A multi-file drop used to add only `files[0]` and discard the rest without a
+   * word — and in a mixed selection (one .zip plus one .torrent) it reported "not
+   * a torrent" while silently throwing away the real torrent beside it.
+   */
+  async function addTorrentFiles(files) {
+    const list = Array.from(files ?? []).filter(Boolean);
+    if (!list.length) return;
+    if (list.length === 1) {
+      await addTorrentFile(list[0]);
+      return;
+    }
+    let added = 0;
+    let firstError = '';
+    for (const file of list) {
+      if (isClosing) return;
+      const result = await addTorrentFile(file, { silent: true });
+      if (result.ok) added++;
+      else if (!firstError) firstError = result.error;
+    }
+    const skipped = list.length - added;
+    if (!skipped) {
+      showToast(t('toastTorrentAddedMany', String(added)));
+    } else {
+      showToast(t('toastTorrentAddedManyPartial',
+        [String(added), String(skipped), firstError || t('errUnknown')]), true);
     }
   }
 
   const dragHasFiles = (e) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
   // `text/plain` is claimed too: dragging a URL out of a text editor or a plain
   // text page offers only that type, so the `text/plain` fallback in
-  // `getDroppedLink()` could never run — `dragover` returned without cancelling,
+  // `getDroppedLinks()` could never run — `dragover` returned without cancelling,
   // `drop` never fired, and the browser handled the drop by navigating the popup
   // away. The overlay already promises "a .torrent file or a download link".
   const dragHasLink = (e) => {
@@ -2014,11 +2179,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   const showDrop = (on) => dom.dropOverlay.classList.toggle('show', on);
 
   /**
-   * First usable link of a drop payload. `text/uri-list` is the standard form
-   * (one URI per line, `#` starts a comment); `text/plain` is the fallback for
-   * sources that only expose a plain string.
+   * Every usable link of a drop payload, in order and without duplicates.
+   * `text/uri-list` is the standard form (one URI per line, `#` starts a
+   * comment); `text/plain` is the fallback for sources that only expose a plain
+   * string.
    */
-  function getDroppedLink(dataTransfer) {
+  function getDroppedLinks(dataTransfer) {
     const read = (type) => {
       try {
         return dataTransfer?.getData(type) || '';
@@ -2026,14 +2192,16 @@ document.addEventListener('DOMContentLoaded', async () => {
         return '';
       }
     };
+    const seen = new Set();
+    const links = [];
     for (const type of ['text/uri-list', 'text/plain']) {
-      for (const line of read(type).split(/\r?\n/)) {
-        const candidate = line.trim();
-        if (!candidate || candidate.startsWith('#')) continue;
-        if (isSupportedDownloadUrl(candidate)) return candidate;
+      for (const candidate of splitLinks(read(type))) {
+        if (seen.has(candidate) || !isSupportedDownloadUrl(candidate)) continue;
+        seen.add(candidate);
+        links.push(candidate);
       }
     }
-    return '';
+    return links;
   }
 
   document.addEventListener('dragover', (e) => {
@@ -2055,18 +2223,34 @@ document.addEventListener('DOMContentLoaded', async () => {
     e.preventDefault();
     showDrop(false);
     if (dragHasFiles(e)) {
-      const file = e.dataTransfer?.files?.[0];
-      if (file) addTorrentFile(file);
+      const files = e.dataTransfer?.files;
+      if (files?.length) addTorrentFiles(files);
       return;
     }
-    // A dropped link used to be swallowed and silently discarded. Queue the
-    // first supported one instead, which is what the overlay implies.
-    const link = getDroppedLink(e.dataTransfer);
-    if (link) addLink(link);
+    // A dropped link used to be swallowed and silently discarded, and dropping a
+    // selection of five URLs added the first one and lost the other four without
+    // a word. Queue all of them and keep whatever aria2 refused in the input box.
+    const links = getDroppedLinks(e.dataTransfer);
+    if (links.length === 1) addLink(links[0]);
+    else if (links.length > 1) addLinks(links, { putLeftover: appendLeftover });
   });
   // An aborted drag (Esc) does not always fire dragleave with an empty
   // relatedTarget, so drop the overlay on dragend too.
   document.addEventListener('dragend', () => showDrop(false));
+
+  // Drag-and-drop is the only way to hand over a .torrent, and it is unreachable
+  // for a keyboard or screen-reader user. The button opens a file picker whose
+  // selection goes through the same addTorrentFiles() path as a drop.
+  dom.pickTorrentBtn.addEventListener('click', () => {
+    if (isClosing) return;
+    dom.torrentFileInput.click();
+  });
+  dom.torrentFileInput.addEventListener('change', () => {
+    const files = dom.torrentFileInput.files;
+    if (files?.length) addTorrentFiles(files);
+    // Clear the selection so picking the same file again still fires `change`.
+    dom.torrentFileInput.value = '';
+  });
 
   // A dead RPC backs off (up to 15s); a click is a much faster way to retry.
   dom.connBanner.addEventListener('click', () => triggerRefresh());
@@ -2103,7 +2287,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     dom.proxyErr.style.display = 'none';
 
-    const { gid, mode: openedMode } = editingTask;
+    const { gid, mode: openedMode, loadedProxy } = editingTask;
     const liveRef = taskNodes.get(gid);
     const mode = liveRef ? liveRef.proxyMode : 'none';
     // The mode the dialog was opened in is what the button *says* it will do, so
@@ -2115,7 +2299,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     // the dialog is closed and the user is told to reopen it.
     if (mode !== openedMode) {
       dom.proxyDlg.close();
-      showToast(t('toastProxyNotEditable'), true);
+      showToast(t('toastProxyTaskChanged'), true);
       return;
     }
     if (mode === 'none' || busyGids.has(gid)) {
@@ -2137,6 +2321,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     const proxyVal = check.value;
+    // Nothing to change is not a reason to touch the daemon. `changeOption` on an
+    // active download makes aria2 pause the group, swap the option and restart it
+    // (manual: "changing the other options of active download makes it restart"),
+    // which drops every live connection — and at best it is a wasted round trip
+    // through the worker's resume repair. The comparison uses aria2's own
+    // normalisation, so re-typing the same proxy in another spelling ("host:8080"
+    // vs "http://host:8080") is recognised as unchanged; a value that cannot be
+    // compared (`proxyIdentity()` → null) is always sent.
+    if (mode === 'live' && loadedProxy !== null) {
+      const before = proxyIdentity(loadedProxy);
+      const after = proxyIdentity(proxyVal);
+      if (before !== null && after !== null && before === after) {
+        dom.proxyDlg.close();
+        showToast(t('toastProxyUnchanged'));
+        return;
+      }
+    }
     dom.proxyDlg.close();
     setCardBusy(gid, true);
 
@@ -2152,10 +2353,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const newGid = await rpc.addUri(uris, options);
         // Same duplicate guard as the plain retry: this branch re-queues too, so
         // it has to arm the flag or a double-click here still queues twice.
-        liveRef.retriedGid = newGid || `?${gid}`;
-        liveRef.retriedSeen = 0;
-        liveRef.canRetry = false;
-        liveRef.retryBtn.style.display = 'none';
+        armRetryGuard(liveRef, newGid);
         showToast(proxyVal ? t('toastProxyRetried', proxyVal) : t('toastRetried'));
         triggerRefresh();
       } catch (err) {
