@@ -274,7 +274,7 @@
     }
   },
   "taskProxyTooltip": {
-    "message": "$1 (Click to set task proxy)",
+    "message": "$1 (click to set task proxy)",
     "placeholders": {
       "1": {
         "content": "$1"

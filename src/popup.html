@@ -198,6 +198,14 @@
       margin-bottom: 6px;
       font-variant-numeric: tabular-nums;
     }
+    /* Why a failed task has no Retry button. Amber because it needs attention,
+       and it wraps: the sentence is the whole point. */
+    .hint {
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--warn);
+      margin: -2px 0 6px;
+    }
     /* Failed tasks show aria2's error message here; it must truncate, not wrap. */
     .meta span {
       min-width: 0;

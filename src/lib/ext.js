@@ -271,11 +271,11 @@ export function parseExcludedDomains(text = '', dropped = null) {
     // never named stopped being intercepted. That is the same defect the comment
     // strip above fixes, reached through a different door.
     //
-    // A segment that is an absolute URL *with a path or query* therefore keeps
-    // the rest of the line whole: everything after `scheme://host` is that URL's
-    // own content. The pinned cases are unaffected — `a.com,b.com` and
-    // `https://a.com,https://b.com` both have no `/ ? #` after the authority, so
-    // they still split into separate rules.
+    // A segment that is an absolute URL *with a path, query or fragment* therefore
+    // owns the commas inside it, and the split stops at that URL's own tail — how
+    // far that tail reaches is decided below. The pinned cases are unaffected —
+    // `a.com,b.com` and `https://a.com,https://b.com` both have no `/ ? #` after
+    // the authority, so they still split into separate rules.
     //
     // The stop must be evaluated per segment, not on `parts[0]` alone: with
     // `a.com, https://t.example/r?ids=a,b.example.net` the URL is the *second*

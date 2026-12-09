@@ -1297,6 +1297,11 @@ async function tick(ms = 5) {
   // accessible description instead.
   assert.equal(cardFor(env.dom.list, 'multi').getAttribute('aria-description'), 'retryUnavailableMultiFile',
     'the explanation for the missing Retry button is announced, not just hovered');
+  const hint = cardFor(env.dom.list, 'multi').children.find((c) => c.classList.contains('hint'));
+  assert.equal(hint.textContent, 'retryUnavailableMultiFile',
+    'and it is visible on the card itself, so a sighted user does not have to hover');
+  assert.equal(hint.style.display, '', 'the hint line is shown while a reason exists');
+
   env.close();
 }
 

@@ -621,6 +621,13 @@ function createTaskNode(gid) {
   const speedEl = document.createElement('span');
   meta.append(sizeEl, speedEl);
 
+  // Why a failed task has no Retry button. The sentence used to exist only as the
+  // size line's `title` and the card's `aria-description`, so a sighted user who
+  // did not hover saw a card with no button and no explanation at all.
+  const hintEl = document.createElement('div');
+  hintEl.className = 'hint';
+  hintEl.style.display = 'none';
+
   const bar = document.createElement('div');
   bar.className = 'bar';
   // The fill is a scaled div, so without this the progress had no semantics at
@@ -653,7 +660,7 @@ function createTaskNode(gid) {
   delBtn.textContent = labels.btnDelete;
 
   actions.append(toggleBtn, retryBtn, delBtn);
-  card.append(head, meta, bar, actions);
+  card.append(head, meta, hintEl, bar, actions);
   // The card is a group so a screen reader announces the task name together with
   // the three buttons below it, instead of reading "Pause, Retry, Delete" with no
   // idea which download they belong to (there can be twenty cards on screen).
@@ -663,7 +670,7 @@ function createTaskNode(gid) {
   card.setAttribute('role', 'group');
 
   return {
-    gid, card, nameEl, badgeEl, sizeEl, speedEl, fillEl, barEl: bar, toggleBtn, retryBtn, delBtn,
+    gid, card, nameEl, badgeEl, sizeEl, speedEl, hintEl, fillEl, barEl: bar, toggleBtn, retryBtn, delBtn,
     // `null`, not '': a task whose status is missing or is not a string must
     // still count as "changed" on its first render. With '' as the initial value
     // `statusChanged` was false for such a task, so the badge and the toggle
@@ -675,6 +682,7 @@ function createTaskNode(gid) {
     // `false` for the retry button that starts hidden), so the first render does
     // not "write" a default over an identical default.
     sizeText: '', sizeTitle: '', speedText: '', scaleStr: '0.0000', progressValue: '', errorMessage: '', seeding: false,
+    hint: '',
     // `retryBlocked` is the *reason key* ('' when retry is available), so the
     // explanation can differ per cause instead of naming only the multi-file one.
     retryBlocked: '', description: '',
@@ -987,6 +995,14 @@ function updateTaskNode(ref, task) {
     ref.description = description;
     if (description) ref.card.setAttribute('aria-description', description);
     else ref.card.removeAttribute('aria-description');
+    // The same sentence, visibly, so the reason is not hover-only.
+    if (description) {
+      ref.hintEl.textContent = description;
+      ref.hintEl.style.display = '';
+    } else {
+      ref.hintEl.textContent = '';
+      ref.hintEl.style.display = 'none';
+    }
   }
 
   // A seeding task's interesting number is its upload rate, not its (zero)
