@@ -161,9 +161,6 @@
   "popupDisconnected": {
     "message": "未连接"
   },
-  "popupPurge": {
-    "message": "清理已结束"
-  },
   "popupPauseAll": {
     "message": "全部暂停"
   },
@@ -172,9 +169,6 @@
   },
   "popupPurgeTitle": {
     "message": "清除已完成与已移除的任务记录（出错记录会保留）"
-  },
-  "popupSettings": {
-    "message": "设置"
   },
   "popupUriPlaceholder": {
     "message": "输入链接回车添加，或拖入 .torrent 文件"
@@ -187,9 +181,6 @@
   },
   "popupListLabel": {
     "message": "下载任务列表"
-  },
-  "popupAddBtn": {
-    "message": "下载"
   },
   "popupMoreTasks": {
     "message": "还有 $1 个任务未显示",
@@ -506,6 +497,12 @@
   "optRpcSecretPlaceholder": {
     "message": "若 aria2c 配置了 rpc-secret 则必填"
   },
+  "optShowSecret": {
+    "message": "显示"
+  },
+  "optHideSecret": {
+    "message": "隐藏"
+  },
   "optGlobalProxy": {
     "message": "全局代理地址（HTTP / HTTPS）"
   },
@@ -652,5 +649,59 @@
   },
   "proxyDlgHintRetryDirect": {
     "message": "该失败任务将以直连方式重新下载（不使用代理）。"
+  },
+  "optMaxDownloadLimit": {
+    "message": "全局下载限速"
+  },
+  "optMaxUploadLimit": {
+    "message": "全局上传限速"
+  },
+  "optSpeedLimitPlaceholder": {
+    "message": "例如 2M、500K（留空不限速）"
+  },
+  "optSpeedLimitHint": {
+    "message": "用于弹窗一键限速的预设值。支持非负整数及可选 K / M 后缀（如 500K、2M），0 或留空表示不限速。"
+  },
+  "errInvalidSpeedLimit": {
+    "message": "保存失败：限速值必须是非负整数，可选 K 或 M 后缀（例如 500K、2M，0 表示不限速）。"
+  },
+  "popupSpeedLimitTitle": {
+    "message": "一键切换全局限速"
+  },
+  "popupSpeedLimitActiveTitle": {
+    "message": "全局限速已开启（$1）— 点击取消限速",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastSpeedLimitOn": {
+    "message": "已开启全局限速（$1）。",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastSpeedLimitOff": {
+    "message": "已取消全局限速（恢复不限速）。"
+  },
+  "toastSpeedLimitNotConfigured": {
+    "message": "尚未配置限速预设，请先在设置页填写全局下载或上传限速。"
+  },
+  "toastSpeedLimitFailed": {
+    "message": "切换限速失败：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "popupSettingsTitle": {
+    "message": "打开扩展设置"
+  },
+  "popupAddBtnTitle": {
+    "message": "添加下载链接到 Aria2"
   }
 }

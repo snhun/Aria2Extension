@@ -373,6 +373,10 @@ export class FakeDocument {
     return new FakeElement(tag, this);
   }
 
+  createElementNS(_ns, tag) {
+    return new FakeElement(tag, this);
+  }
+
   createTextNode(text) {
     return new FakeTextNode(text, this);
   }

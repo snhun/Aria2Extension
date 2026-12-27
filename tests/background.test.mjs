@@ -534,6 +534,30 @@ const scenarios = {
       requests
     };
   },
+  firefoxPauseWatchdogRace: async () => {
+    // Watchdog fires while Firefox downloads.pause() is still pending. Once pause()
+    // resolves late, interceptDownload must issue a follow-up resume() and never
+    // dispatch to Aria2 so the browser download is never stranded paused.
+    globalThis.chrome.downloads.pause = (id) => new Promise((resolve) => {
+      calls.push(['pause-start', id]);
+      setTimeout(() => {
+        calls.push(['pause-done', id]);
+        resolve();
+      }, 5300);
+    });
+    const item = {
+      id: 42,
+      state: 'in_progress',
+      url: 'https://example.com/slow-pause.bin',
+      finalUrl: 'https://example.com/slow-pause.bin',
+      filename: '/tmp/slow-pause.bin',
+      fileSize: 20 * 1024 * 1024,
+      referrer: ''
+    };
+    listeners.created[0](item);
+    await settle(5700);
+    return { calls, requests };
+  },
   headersRemembered: async () => {
     // An intercepted download is queued with a Referer (and, when the user opted
     // in, the cookies the browser would have sent). aria2 keeps those only inside
@@ -1095,6 +1119,20 @@ const methods = (requests) => requests.map((r) => r.body.method);
     'the cleanup is attempted');
   assert.equal(r.notifications.includes('notifyDuplicateLeft'), false,
     "a refusal means aria2 has no such download any more, so nothing is announced as a duplicate");
+}
+
+// ------------------------- Firefox pause racing the watchdog never leaves a download paused
+{
+  const r = runScenario('firefoxPauseWatchdogRace', {
+    firefox: true,
+    storage: { interceptEnabled: true, minSizeMB: 10 }
+  });
+  const names = r.calls.map(([name]) => name);
+  const pauseDoneIdx = names.indexOf('pause-done');
+  const lastResumeIdx = names.lastIndexOf('resume');
+  assert.ok(pauseDoneIdx > 0, 'pause resolved after the watchdog fired');
+  assert.ok(lastResumeIdx > pauseDoneIdx, 'a follow-up resume() runs after late pause() settles so the download cannot stay paused');
+  assert.equal(r.requests.length, 0, 'released download is never dispatched to Aria2');
 }
 
 console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, an unanswerable reconciliation and a stale same-URI task neither invent nor delete a gid, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working, \"Task added\" is announced only once ownership is settled so a fallback never claims success, an unreadable status is reported as unconfirmed rather than as a definite \"not resumed\", a non-string proxy in an applyTaskProxy message is refused instead of clearing the task\u2019s proxy, a watchdog release that races a winning cancel keeps the aria2 copy (the only one left) and announces it instead of deleting both, the proxy handler answering on its own config budget, a dropped changeOption reply still repairing a parked task, zero observations being reported as unconfirmed rather than as "not resumed", and a failed cleanup or an unreadable config being announced instead of silently leaving a duplicate)');

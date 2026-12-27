@@ -19,7 +19,7 @@ const sessionArea = {
 };
 globalThis.chrome = { storage: { session: sessionArea } };
 
-const { rememberTaskHeaders, readTaskHeaders, forgetTaskHeaders, clearTaskHeaders } = await import('../src/lib/headers.js');
+const { rememberTaskHeaders, readTaskHeaders, forgetTaskHeaders, forgetTaskHeadersMany, clearTaskHeaders } = await import('../src/lib/headers.js');
 
 assert.deepEqual(await readTaskHeaders('g1'), [], 'an unknown gid has no remembered headers');
 assert.equal(await rememberTaskHeaders('g1', []), false, 'nothing to remember is not stored');
@@ -60,6 +60,13 @@ await rememberTaskHeaders('keep', ['Referer: https://keep/']);
 assert.equal(await forgetTaskHeaders('keep'), true, 'a deleted task\'s headers are dropped');
 assert.deepEqual(await readTaskHeaders('keep'), [], 'and read back as nothing');
 assert.equal(await forgetTaskHeaders('never-stored'), true, 'forgetting an unknown gid is a no-op success');
+await rememberTaskHeaders('batch1', ['Referer: https://b1/']);
+await rememberTaskHeaders('batch2', ['Referer: https://b2/']);
+await rememberTaskHeaders('stay', ['Referer: https://stay/']);
+assert.equal(await forgetTaskHeadersMany(['batch1', 'batch2', 'missing']), true, 'batch forget removes multiple gids atomically');
+assert.deepEqual(await readTaskHeaders('batch1'), [], 'batch1 is removed');
+assert.deepEqual(await readTaskHeaders('batch2'), [], 'batch2 is removed');
+assert.deepEqual(await readTaskHeaders('stay'), ['Referer: https://stay/'], 'unrelated entries survive batch forget');
 assert.equal(await clearTaskHeaders(), true, 'the whole store can be cleared');
 assert.deepEqual(await readTaskHeaders('bulk59'), [], 'and nothing survives it');
 
@@ -91,6 +98,40 @@ assert.deepEqual(await readTaskHeaders('g1'), [], 'a throwing session area reads
 assert.equal(await rememberTaskHeaders('g1', ['Referer: https://a/']), false,
   'and a failing write reports false instead of rejecting');
 
+// A read failure during rememberTaskHeaders must NOT clobber existing entries.
+{
+  const preserved = { aria2TaskHeaders: { existing: { h: ['Referer: https://keep/'], at: Date.now() } } };
+  let writes = 0;
+  globalThis.chrome.storage.session = {
+    get: async () => { throw new Error('transient read error'); },
+    set: async (patch) => { writes++; Object.assign(preserved, patch); }
+  };
+  const safeMod = await import('../src/lib/headers.js?no-clobber=1');
+  assert.equal(await safeMod.rememberTaskHeaders('new1', ['Referer: https://new/']), false,
+    'a failed read aborts the write instead of clobbering existing entries');
+  assert.equal(writes, 0, 'no set() is issued when readStore fails');
+  assert.ok(preserved.aria2TaskHeaders.existing, 'existing headers remain intact');
+}
+
+// readTaskHeaders waits for an in-flight clearTaskHeaders so cleared cookies are never replayed.
+{
+  const mem = { aria2TaskHeaders: { g1: { h: ['Cookie: sid=secret'], at: Date.now() } } };
+  let releaseClear = null;
+  globalThis.chrome.storage.session = {
+    get: async (key) => ({ [key]: mem[key] }),
+    set: async (patch) => {
+      await new Promise((r) => { releaseClear = r; });
+      Object.assign(mem, patch);
+    }
+  };
+  const linearMod = await import('../src/lib/headers.js?linear=1');
+  const clearP = linearMod.clearTaskHeaders();
+  const readP = linearMod.readTaskHeaders('g1');
+  await new Promise((r) => setTimeout(r, 15));
+  releaseClear();
+  await clearP;
+  assert.deepEqual(await readP, [], 'readTaskHeaders observes the completed clearTaskHeaders');
+}
 delete globalThis.chrome;
 
 console.log('ALL TESTS PASSED: headers (the intercepted-request headers are remembered per gid in memory-only session storage so a retry can replay them, carried over to the gid a retry creates, serialised against concurrent writes, capped and TTL-bounded, and degrading to "no headers" on a browser without storage.session or on a throwing area)');

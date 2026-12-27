@@ -6,7 +6,7 @@
   <link rel="stylesheet" href="theme.css">
   <style>
     body {
-      width: 410px;
+      width: 460px;
       max-height: 560px;
       overflow: hidden;
       font-size: 13px;
@@ -52,22 +52,18 @@
     input[type="text"], #uriInput {
       flex: 1;
       min-width: 0;
-      padding: 6px 10px;
+      padding: 6px 8px;
       font-size: 12px;
     }
-    /* The link box is a one-row <textarea>, not an <input>: a single-line input
-       silently rewrites a pasted multi-line list (Chrome turns the newlines into
-       spaces, other engines strip them), which glued a note onto the previous
-       link, merged two links into one bogus URL, and made the `#` comment rule
-       unreachable. A textarea keeps the line breaks, so the splitter sees what
-       the user actually pasted. Enter still submits; Shift+Enter adds a line. */
+    /* 使用单行 <textarea> 而非 <input>：单行 input 粘贴多行链接时会静默吞掉或改写换行符，
+       导致 `#` 注释规则失效、多条 URL 粘连；textarea 保留原始换行，Enter 提交、Shift+Enter 换行。 */
     #uriInput {
       resize: none;
       height: 31px;
       line-height: 17px;
-      overflow: hidden;
+      overflow-x: hidden;
+      overflow-y: auto;
       white-space: pre;
-      font-family: inherit;
     }
 
     button {
@@ -103,14 +99,36 @@
       border-color: var(--danger);
     }
 
-    /* The .torrent picker is an icon button so the URL field keeps its width. */
+    button.active {
+      background: var(--warn-soft);
+      color: var(--warn);
+      border-color: var(--warn);
+      font-weight: 600;
+    }
+    button.active:hover:not(:disabled) {
+      background: var(--warn-soft);
+      color: var(--warn);
+      border-color: var(--warn);
+    }
+
+    /* 统一图标按钮尺寸与双态图标切换（零 DOM 重建），为输入框与状态栏释放最大空间 */
     button.icon {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      padding: 5px 7px;
+      width: 28px;
+      height: 28px;
+      padding: 0;
       flex-shrink: 0;
     }
+    .toolbar button.icon {
+      width: 31px;
+      height: 31px;
+    }
+    button.icon svg { display: block; pointer-events: none; }
+    button.icon .icon-resume { display: none; }
+    button.icon.is-resume .icon-pause { display: none; }
+    button.icon.is-resume .icon-resume { display: block; }
 
     #toast {
       display: none;
@@ -123,9 +141,8 @@
     }
     #toast.err { background: var(--danger-soft); color: var(--danger); }
 
-    /* Persistent RPC failure notice. Unlike #toast it does not replace the
-       task list, so a single timed-out poll no longer throws away the cards
-       the user was looking at. */
+    /* 常驻 RPC 异常横幅：不覆盖下方任务列表（单次轮询超时时不清空既有卡片），
+       最多允许 3 行折行以完整展示错误信息与“点击重试”提示。 */
     #connBanner {
       display: none;
       padding: 7px 14px;
@@ -135,10 +152,6 @@
       border-bottom: 1px solid var(--border);
       flex-shrink: 0;
       cursor: pointer;
-      /* This is the only place the RPC error is spelled out, so it must not be
-         clipped: a single-line ellipsis hid ~55% of the message (and of the
-         "click to retry" hint) exactly when the daemon was down. Allow up to
-         three wrapped lines instead. */
       overflow: hidden;
       word-break: break-word;
       -webkit-line-clamp: 3;
@@ -174,8 +187,7 @@
       margin-bottom: 5px;
     }
     .name {
-      /* flex item: without min-width:0 the ellipsis never kicks in and a long
-         unbreakable filename pushes the badge out of the card. */
+      /* Flex 子项必须设 min-width: 0，否则超长无空格文件名会撑破省略号并把状态徽章挤出卡片 */
       flex: 1 1 auto;
       min-width: 0;
       overflow: hidden;
@@ -199,7 +211,7 @@
     .badge.active { background: var(--accent-soft); color: var(--accent); }
     .badge.complete { background: var(--ok-soft); color: var(--ok); }
     .badge.paused, .badge.waiting { background: var(--warn-soft); color: var(--warn); }
-    /* Seeding is a healthy end state, not progress: use the "ok" palette. */
+    /* 做种（Seeding）属于健康完成态，使用绿色成功色板 */
     .badge.seeding { background: var(--ok-soft); color: var(--ok); }
     .badge.error, .badge.removed { background: var(--danger-soft); color: var(--danger); }
 
@@ -212,15 +224,13 @@
       margin-bottom: 6px;
       font-variant-numeric: tabular-nums;
     }
-    /* Why a failed task has no Retry button. Amber because it needs attention,
-       and it wraps: the sentence is the whole point. */
+    /* 失败任务缺少源 URI 时的说明提示：允许自动折行以完整阅读 */
     .hint {
       font-size: 11px;
       line-height: 1.4;
       color: var(--warn);
       margin: -2px 0 6px;
     }
-    /* Failed tasks show aria2's error message here; it must truncate, not wrap. */
     .meta span {
       min-width: 0;
       overflow: hidden;
@@ -237,8 +247,7 @@
       transform: scaleX(0);
       transition: transform 0.25s ease;
     }
-    /* Every poll animates the fill; a user who asks for reduced motion should not
-       get a transition per second. */
+    /* 尊重系统减弱动态效果偏好，避免每秒轮询触发连续过渡动画 */
     @media (prefers-reduced-motion: reduce) {
       .fill, .name.editable, button { transition: none; }
     }
@@ -248,7 +257,7 @@
     .fill.error, .fill.removed { background: var(--danger); }
 
     .actions { display: flex; gap: 6px; margin-top: 8px; justify-content: flex-end; }
-    .actions button { font-size: 11px; padding: 3px 8px; }
+    .actions button.icon { width: 26px; height: 26px; }
     .empty { color: var(--muted); padding: 28px 16px; text-align: center; font-size: 12px; }
     .list-footer { color: var(--muted); font-size: 11px; text-align: center; padding: 6px 0 2px; }
 
@@ -302,53 +311,71 @@
 <body>
   <header>
     <div class="brand">
-      <!-- Decorative: the stats text beside it is the content, so an alt text
-           would only make a screen reader announce "Aria2" twice. -->
+      <!-- 装饰性图标：alt="" 避免读屏器重复朗读扩展名称 -->
       <img src="icons/icon32.png" alt="" />
       <span class="stats" id="globalStat" data-i18n="popupConnecting">Connecting...</span>
     </div>
     <div class="head-btns">
-      <button id="purgeBtn" type="button" data-i18n="popupPurge" data-i18n-title="popupPurgeTitle">Clear Done</button>
-      <button id="openOptions" type="button" data-i18n="popupSettings">Settings</button>
+      <button id="speedLimitBtn" type="button" class="icon" aria-pressed="false" data-i18n-title="popupSpeedLimitTitle" data-i18n-aria-label="popupSpeedLimitTitle">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
+          <path d="M2.5 12a6 6 0 1 1 11 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          <path d="M8 10.5l3-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          <circle cx="8" cy="11" r="1.1" fill="currentColor" />
+        </svg>
+      </button>
+      <button id="purgeBtn" type="button" class="icon" data-i18n-title="popupPurgeTitle" data-i18n-aria-label="popupPurgeTitle">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
+          <path d="M2.5 4h11M2.5 8h7M2.5 12h5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          <path d="M10.5 10.5l3 3m0-3l-3 3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+        </svg>
+      </button>
+      <button id="openOptions" type="button" class="icon" data-i18n-title="popupSettingsTitle" data-i18n-aria-label="popupSettingsTitle">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
+          <circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.4" />
+          <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+        </svg>
+      </button>
     </div>
   </header>
 
   <div class="toolbar">
     <textarea id="uriInput" rows="1" wrap="off" autocomplete="off" spellcheck="false" data-i18n-placeholder="popupUriPlaceholder" data-i18n-aria-label="popupUriLabel"></textarea>
-    <!-- Drag-and-drop is the documented way to hand over a .torrent and it is
-         unreachable for a keyboard or screen-reader user, so the same path is
-         also reachable through a real button. -->
+    <!-- 为键盘与读屏用户提供 .torrent 文件选择入口（与拖放路径等价） -->
     <button id="pickTorrentBtn" type="button" class="icon" data-i18n-title="popupPickTorrentTitle" data-i18n-aria-label="popupPickTorrentTitle">
-      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false">
-        <path d="M4 1.5h5.5L13 5v9.5H4z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
-        <path d="M9.5 1.5V5H13" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
+        <path d="M4 1.5h5.5L13 5v9.5H4z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+        <path d="M9.5 1.5V5H13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
       </svg>
     </button>
     <input id="torrentFileInput" type="file" accept=".torrent,application/x-bittorrent" multiple hidden />
-    <button id="pauseAllBtn" type="button" data-i18n="popupPauseAll" disabled>Pause all</button>
-    <button id="addBtn" type="button" class="primary" data-i18n="popupAddBtn">Download</button>
+    <button id="pauseAllBtn" type="button" class="icon" data-i18n-title="popupPauseAll" data-i18n-aria-label="popupPauseAll" disabled>
+      <svg class="icon-pause" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
+        <path d="M5.5 3.5v9M10.5 3.5v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+      </svg>
+      <svg class="icon-resume" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
+        <path d="M5 3.2l7.5 4.8L5 12.8z" fill="currentColor" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round" />
+      </svg>
+    </button>
+    <button id="addBtn" type="button" class="primary icon" data-i18n-title="popupAddBtnTitle" data-i18n-aria-label="popupAddBtnTitle">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
+        <path d="M8 2.5v8M4.8 7.5L8 10.8l3.2-3.3M3 13.2h10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </button>
   </div>
 
   <div id="toast" role="status" aria-live="polite"></div>
   <div id="connBanner" role="button" tabindex="0" aria-live="polite"></div>
-  <!-- tabindex="-1" so the list itself can receive focus when the last card is
-       removed (see focusWithoutScrolling() in popup.js): a plain <div> is not
-       focusable, so focus would otherwise fall to <body> and a keyboard user
-       would have to tab in from the header again. -1 keeps it out of the tab
-       order, so this is not an extra stop for anyone navigating normally. -->
+  <!-- tabindex="-1"：不占用正常 Tab 顺序，但删除最后一张卡片时可作为焦点落脚点，防止焦点回落到 body -->
   <div id="list" tabindex="-1" role="region" data-i18n-aria-label="popupListLabel"></div>
   <div id="dropOverlay" aria-hidden="true"><span data-i18n="dropTorrentHint"></span></div>
 
-  <!-- The task name is the field's description (below), which is what a screen
-       reader announces as soon as the dialog focuses it. Repeating it on the
-       dialog itself made it read out twice. -->
+  <!-- 任务名已绑定在输入框的 aria-describedby 中，dialog 仅绑定标题避免重复播报 -->
   <dialog id="proxyDialog" aria-labelledby="proxyDlgTitle">
     <div class="dlg-title" id="proxyDlgTitle" data-i18n="proxyDlgTitle">Task Proxy Settings</div>
     <div class="dlg-sub" id="proxyTaskName"></div>
     <input id="taskProxyInput" type="text" autocomplete="off" spellcheck="false"
            aria-describedby="proxyTaskName proxyDlgHint proxyDlgErr" aria-labelledby="proxyDlgTitle"
            data-i18n-placeholder="proxyDlgPlaceholder" />
-    <!-- role=alert so a validation failure is announced, not just shown. -->
     <div class="dlg-err" id="proxyDlgErr" role="alert"></div>
     <div class="dlg-hint" id="proxyDlgHint" data-i18n="proxyDlgHint"></div>
     <div class="dlg-actions">

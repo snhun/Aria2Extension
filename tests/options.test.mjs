@@ -31,10 +31,11 @@ const MESSAGES = {
   optTestFailed: { message: 'Connection failed: $1', placeholders: { 1: { content: '$1' } } },
   optCookiePermDenied: { message: 'Cookie permission was not granted.' },
   errInvalidProxy: { message: 'Invalid proxy' },
-  errSocksProxyUnsupported: { message: 'SOCKS is not supported' }
+  errSocksProxyUnsupported: { message: 'SOCKS is not supported' },
+  errInvalidSpeedLimit: { message: 'Invalid speed limit' }
 };
 
-const FIELDS = ['rpcUrl', 'rpcSecret', 'globalProxy', 'minSizeMB', 'pollIntervalMs', 'excludedDomains'];
+const FIELDS = ['rpcUrl', 'rpcSecret', 'globalProxy', 'maxDownloadLimit', 'maxUploadLimit', 'minSizeMB', 'pollIntervalMs', 'excludedDomains'];
 const CHECKS = ['interceptEnabled', 'forwardCookies'];
 const ALL_IDS = [...FIELDS, ...CHECKS, 'saveBtn', 'testBtn', 'resetBtn', 'msg', 'version'];
 
@@ -362,6 +363,73 @@ async function loadOptions({ cfg = {}, storageGet = null } = {}) {
   await settle(20);
   assert.equal(page.byId('resetBtn').disabled, false, 'both are released once the write is done');
   assert.equal(page.byId('testBtn').disabled, false, 'including Test');
+  page.close();
+}
+
+// ------------------- Reset + Save actually turns off forwardCookies when permission is granted
+{
+  const page = await loadOptions({ cfg: { rpcUrl: 'http://a:1/jsonrpc', forwardCookies: true } });
+  // Simulate a page that loaded with cookie permission already granted.
+  page.close();
+
+  const env = installBrowserEnv({ messages: MESSAGES, manifest: { version: '1.2.3' } });
+  const { document } = env;
+  Object.assign(env.chrome.store, { rpcUrl: 'http://a:1/jsonrpc', forwardCookies: true });
+  let cookieGranted = true;
+  let removeCalls = 0;
+  env.chrome.api.permissions.contains = async () => cookieGranted;
+  env.chrome.api.permissions.remove = async () => { removeCalls++; cookieGranted = false; return true; };
+
+  for (const id of ALL_IDS) {
+    const tag = CHECKS.includes(id) ? 'input' : (id.endsWith('Btn') ? 'button' : (id === 'msg' || id === 'version' ? 'span' : 'input'));
+    const el = document.createElement(tag);
+    el.id = id;
+    if (tag === 'input') el.value = '';
+    document.body.append(el);
+  }
+  const byId = (id) => document.getElementById(id);
+  await import(`${OPTIONS_URL.href}?options=${Math.random()}`);
+  document.dispatchEvent({ type: 'DOMContentLoaded', target: document });
+  await settle(50);
+
+  assert.equal(byId('forwardCookies').checked, true, 'loaded with forwardCookies enabled');
+  byId('resetBtn').dispatchEvent({ type: 'click', target: byId('resetBtn') });
+  assert.equal(byId('forwardCookies').checked, false, 'Reset unchecks forwardCookies');
+  byId('saveBtn').dispatchEvent({ type: 'click', target: byId('saveBtn') });
+  await settle(30);
+  assert.equal(byId('forwardCookies').checked, false, 'Save keeps forwardCookies unchecked after Reset');
+  assert.equal(env.chrome.store.forwardCookies, false, 'Save persists forwardCookies: false');
+  assert.equal(removeCalls, 1, 'Save revokes the cookie permission');
+  env.teardown();
+}
+// ------------------- global speed limit fields: normalise on save, reject invalid, clear on reset
+{
+  const page = await loadOptions({ cfg: { rpcUrl: 'http://a:1/jsonrpc' } });
+  page.byId('maxDownloadLimit').value = ' 2m ';
+  page.byId('maxUploadLimit').value = '512k';
+  page.click('saveBtn');
+  await settle(30);
+  assert.equal(page.byId('maxDownloadLimit').value, '2M', 'download limit is normalised in the form');
+  assert.equal(page.byId('maxUploadLimit').value, '512K', 'upload limit is normalised in the form');
+  assert.equal(page.env.chrome.store.maxDownloadLimit, '2M', 'normalised download limit is persisted');
+  assert.equal(page.env.chrome.store.maxUploadLimit, '512K', 'normalised upload limit is persisted');
+
+  // Invalid decimal speed limit is rejected without overwriting stored values.
+  page.byId('maxDownloadLimit').value = '1.5M';
+  page.click('saveBtn');
+  await settle(30);
+  assert.equal(page.byId('msg').textContent, MESSAGES.errInvalidSpeedLimit.message, 'invalid speed limit shows error');
+  assert.equal(page.env.chrome.store.maxDownloadLimit, '2M', 'rejected speed limit does not overwrite storage');
+
+  // 0 normalises to empty string (unlimited) and Reset clears both fields.
+  page.byId('maxDownloadLimit').value = '0';
+  page.click('saveBtn');
+  await settle(30);
+  assert.equal(page.byId('maxDownloadLimit').value, '', '0 normalises to empty string');
+  assert.equal(page.env.chrome.store.maxDownloadLimit, '', 'unlimited speed limit is persisted as empty string');
+
+  page.click('resetBtn');
+  assert.equal(page.byId('maxUploadLimit').value, '', 'Reset clears maxUploadLimit');
   page.close();
 }
 

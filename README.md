@@ -1,57 +1,96 @@
-# Aria2 下载 / Aria2 Download
+# Aria2 Download
 
-> 轻量、无广告、零依赖的浏览器扩展，用于连接并管理本地或远程 Aria2 RPC 下载服务，支持 Chrome / Edge 与 Firefox。
->
-> A lightweight, ad-free, zero-dependency browser extension for managing local or remote Aria2 RPC download services, on Chrome / Edge and Firefox.
+一款零第三方依赖、跨 **Chrome / Edge（Chromium MV3）** 与 **Firefox（MV3）** 的轻量级 Aria2 RPC 下载管理扩展。
 
-## 中文简介
+> **设计哲学（第一性原理）**：浏览器扩展与本地/远程 `aria2c` 守护进程之间隔着不可靠的进程通信（IPC）与网络边界。本扩展不靠堆叠功能，而是围绕 **5 条第一性公理** 构建：
+> 1. **零丢失、零重复**：下载拦截与添加任务通过客户端预设 16 位 `gid` 对账 + 5 秒看门狗兜底，绝不让文件静默消失或双份下载。
+> 2. **配置未知则闭环拒绝（Fail-Closed）**：`storage.local` 读取失败时，绝不拿 `127.0.0.1:6800` 默认值冒充用户配置去拦截或写入。
+> 3. **忠实映射 Aria2 语义**：区分多文件镜像与独立批量任务、正确识别做种（Seeding）与热切代理重启、保留 `dir + out` 与请求头供续传重试。
+> 4. **按需传输与增量渲染**：主轮询不拉 `files` 大数组，按需批量补齐并裁剪缓存；弹窗卡片级记忆化比对，无变化时零 DOM 写入。
+> 5. **最小权限与零依赖**：仅在用户开启 Cookie 转发时动态申请可选 `cookies` 权限，请求头仅存内存级 `storage.session`（24h TTL）；纯原生 ES Modules + Node.js >= 18 构建与测试。
 
-**Aria2 下载**是一款轻量、无广告、零第三方前端框架依赖的浏览器扩展，支持 **Chrome / Edge（Chromium MV3）** 与 **Firefox（MV3）**，用于连接并管理本地或远程 Aria2 RPC 下载服务。
-
-纯事件驱动后台架构，不注入任何内容脚本，闲置期几乎不占资源；弹窗采用增量 DOM 更新、页面可见性感知与 `system.multicall` 合并轮询，界面自动跟随深浅色模式与中英文语言。轮询不再请求每个任务的完整文件列表（仅按需批量拉取，5000 文件的种子任务轮询响应从约 450 KB 降到约 2 KB）；做种中的种子任务单独显示「做种中」与上传速率，而不是误标成 0 B/s 的「下载中」。
-
-### 核心特性
-- **智能下载拦截与降级保护**：Chromium 内核下通过 `onDeterminingFilename` 精准保留服务器返回的文件名；若 Aria2 RPC 不可达则自动恢复浏览器原生下载，支持最小拦截体积与排除域名配置。降级与接管之间不会出现「两边都没了」：若浏览器副本已取消而 aria2 任务已入队，保留 aria2 那一份并正常提示，而不是把仅剩的副本也删掉。
-- **右键快捷发送**：网页任意链接、图片、视频、音频右键即可发送至 Aria2 下载队列。
-- **灵活代理控制**：支持配置全局 HTTP/HTTPS 代理，或点击弹窗中“下载中 / 等待中 / 已暂停”的任务名称实时修改单任务代理。
-- **轻量任务管理**：支持一次粘贴多个链接批量入队（每个链接单独入队，不会被当成同一文件的镜像；部分失败时未入队的链接会留在输入框并显示 aria2 给出的原因）；支持新建 HTTP / HTTPS / FTP / 磁力链接任务，也可把 `.torrent` 文件或下载链接（含纯文本链接）直接拖进弹窗：一次拖入多个种子会全部入队并用一句话汇总结果，一次拖入多条链接会全部入队（而不是只取第一条），键盘用户还可以用输入框旁的按钮选择种子文件；`.torrent` 上限 1.5 MB——aria2 默认的 `--rpc-max-request-size` 为 2 MiB，超过会被直接断开连接，因此更大的种子会被明确拒绝而不是报成「连不上 Aria2」；暂停/继续、删除、一键清理**全部**已完成/已移除记录（分页读取，单次点击最多清 2 万条；出错记录会保留以便重试，清理结果按真正清掉的条数提示），出错任务直接显示 aria2 的失败原因，以及 RPC 连接测试与鉴权错误提示。
-- **批量操作与失败重试**：一键暂停 / 恢复全部任务；出错任务可一键重试（重试按钮在一次重试后隐藏，避免双击重复入队；经任务名指定代理重试同样受此保护），也可点击任务名指定代理后重试，均沿用原链接、文件名与下载目录重新入队，并**重放该下载被拦截时携带的请求头**（Referer，以及开启 Cookie 转发时的 Cookie）：aria2 只把请求头存在任务内部，而 `getOption` 对已停止的任务不返回，所以没有这一步时需要登录态的下载每次重试都会再失败一次；这些请求头按 gid 记在内存态的 `storage.session` 里（浏览器关闭即清空、最多保留 50 条、24 小时过期，删除任务或关闭 Cookie 转发时立即清除），重试成功后还会转到新 gid 上，以便再次失败时仍可重试；只有经拦截与右键菜单入队的任务才有记录，弹窗里手输的链接没有；无法重试的失败任务会说明原因（多文件种子只知道各文件的 web seed，或 aria2 未能给出任何源链接），而不是只留一个没有按钮、没有解释的死角。所有入队路径（单链接、批量粘贴、`.torrent` 拖放、重试）都会在入队前自选 gid，因此「请求发出去了但回包丢了」不会显示成失败并诱发重复入队，而是先向 aria2 核实这条任务是否真的存在——超时、连接被断开、回了非 JSON 的页面都属于「回包丢了」，都会核实；只有 aria2 明确返回错误对象才直接判失败。点击任务名修改单任务代理时，如果代理与任务当前值相同（按 aria2 自己的归一化比较），不会发送任何请求，也就不会让正在下载的任务被重启。
-- **最小权限与隐私保护**：主机权限仅限 `http` / `https`（RPC 与 Cookie 是扩展唯一会主动发起的网络访问）；Cookie 转发默认关闭并采用 `optional_permissions` 按需动态申请，关闭时自动释放；无广告、无遥测。配置读不出来时弹窗与后台一样拒绝操作（含批量粘贴与拖放 `.torrent`），不会退回到 `127.0.0.1:6800` 去显示或改动别的 aria2 队列；弹窗会持续重试读取配置，一旦恢复即自动接上，无需重开。设置页会指出排除域名里无法识别为域名的行（内部通配符、`data:`/`magnet:` 之类），不再悄悄忽略；保存时只写入本次真正改动过的项，并且每次保存成功后把基线推进到已写入的值，因此另一个标签页里改过的地址或密钥不会被旧页面覆盖（同一标签页的第二次保存也不会再把上一次的字段重发一遍）；刷新间隔为 0 或负数会被明确拒绝，而不是悄悄存成默认值。
-
-### 使用前提
-本扩展仅作为浏览器端控制器，使用前需确保本机或远程服务器已运行开启 RPC 功能的 `aria2c` 服务（默认接口：`http://127.0.0.1:6800/jsonrpc`）。若 RPC 位于需要 HTTP Basic 认证的反向代理之后，可直接在地址中内嵌凭据（`http://用户名:密码@主机:6800/jsonrpc`），扩展会自动转换为 `Authorization` 头，远程地址建议配合 HTTPS 使用。浏览器要求：Chrome / Edge 109 及以上，Firefox 121 及以上。
-
-### 构建与发布
-- **GitHub Actions（纯手动触发）**：在仓库 `Actions -> Build Aria2Extension -> Run workflow` 手动运行，输出商店直传格式的 `Aria2-Download-Chromium.zip` 与 `Aria2-Download-Firefox.zip`（`manifest.json` 位于 ZIP 根目录）及 `SHA256SUMS.txt`。
-- **本地构建**：需 Node.js >= 18（无需 `npm install`），执行 `node scripts/build.mjs`。
-- **本地测试**：`npm test`（同样零依赖，8 个套件全部通过才退出 0）。构建脚本会在打包时校验：模块导出绑定是否与引用方一致（含嵌套解构声明出的名字）、图标是否为声明尺寸的**完整** PNG（含结尾 IEND 块；`"default_icon"` 写成单一路径的合法形式也支持）、CSP 是否为 MV3 允许的取值、清单引用是否越出包根、`web_accessible_resources` / `content_scripts` / `sandbox` / `declarative_net_request` 是否指向真实文件、页面/样式表中的每个相对引用（含未加引号与单引号属性、`srcset`、`url()`、`@import`、`image-set()`、`<meta http-equiv="refresh">` 的 `url=`）是否存在且不含远程子资源（协议相对的 `//主机/…` 也算远程，会被拒绝；属性值里出现 `>` 或媒体查询不会再让标签逃过检查；`<object data>`、`<video poster>` 等取子资源的属性也在覆盖范围内；`srcset` 按 HTML 规范切分候选，逗号后没有空格也算分隔、URL 内部的逗号不会被切开，因此内联 `data:` 图标与 `a,b.png` 这类文件名都不会被误判）、`<base href>` 是否被指向外部域、以及各语言占位符的**映射**是否一一对应（不只是键集合）。`<script src>` 只允许包内文件（远程、`data:`、`blob:` 都一样会被 `script-src 'self'` 拦下，构建时直接拒绝）；`import{a}from'./x.js'` 这类无空格的写法同样会被校验；模板字符串 `${…}` 里的注释与正则也不会让词法分析错位；失败时 `dist/` 会被清掉，避免手工打包到半成品。注释、字符串字面量、正则字面量与 `<style>`/`<script>` 等文本元素的内容都不算引用，因此注释掉一段标记、在 CSS 注释里写一段旧 HTML、写一句 `t('...')` 备忘或写一个 `/['"]/` 正则都不会误报构建失败；模板字符串的 `${…}` 内部仍按代码校验，嵌套模板与 `if (…) /正则/` 也不会让词法分析错位。
-
-### 许可证
-本项目基于 MIT 许可证开源，详见 [LICENSE](LICENSE)。
+想深入了解每一条公理的工程实现与状态机推演，请阅读 [ARCHITECTURE.md](./ARCHITECTURE.md)。
 
 ---
 
-## English Introduction
+## 核心功能
 
-**Aria2 Download** is a lightweight, ad-free, zero-dependency browser extension supporting **Chrome / Edge (Chromium MV3)** and **Firefox (MV3)** to connect and manage local or remote Aria2 RPC download services.
+- **自动接管浏览器下载**：按文件体积阈值与排除域名自动将 HTTP / HTTPS / FTP / Magnet 下载移交 Aria2；若 Aria2 离线或超 5 秒无响应，自动交还浏览器原路下载。
+- **单任务热切代理与重试**：点击进行中任务名称可实时修改 `all-proxy`（后台自动观察重启并在必要时 `unpause`）；点击失败任务可按指定代理或直连重试，自动携带原 `out`、`dir` 与内存级 `Referer` / `Cookie`。
+- **多入口极速添加与效率交互**：支持弹窗任意位置直接 `Ctrl+V` / `Cmd+V` 粘贴链接自动填入输入框、批量多行粘贴（自动忽略 `#` 注释与保护含空格 URL）、拖拽或文件选择器批量上传 `.torrent` 种子（带并发锁）、网页右键直接投递链接/图片/音视频；鼠标悬停活跃任务速度即可查看 **ETA 预计剩余时间**；设置页支持 `Ctrl+S` / `Cmd+S` 及单行 `Enter` 快捷保存。
+- **双端统一构建与静态防线**：内置零依赖构建器，一套源码同时产出 Chromium 与 Firefox 包，并在打包时自动校验 i18n 键/占位符一致性、ES Module 导入导出绑定、PNG 完整性与 MV3 CSP 合规性。
 
-A pure event-driven Manifest V3 background, no content scripts and no third-party framework, so it costs almost nothing when idle. The popup uses incremental DOM updates, visibility-aware polling and batched `system.multicall` requests, and follows the system light/dark theme and UI language. Polls no longer request every task's full file list (it is fetched in batches only when needed), which takes a 5,000-file torrent's poll response from ~450 KB down to ~2 KB; a seeding torrent is labelled "Seeding" with its upload rate instead of appearing as a stalled download.
+---
 
-### Key Features
-- **Smart Download Interception with Fallback**: Uses `onDeterminingFilename` on Chromium browsers to preserve accurate server-provided filenames; automatically resumes native browser downloads if Aria2 RPC is unreachable. Supports minimum file size thresholds and domain exclusions. The handover never loses the file on both sides at once: if the browser copy was cancelled but the aria2 task was queued, the aria2 copy is kept and reported rather than deleting the only one left.
-- **Context Menu Integration**: Right-click any link, image, video or audio on a webpage to send it directly to Aria2.
-- **Flexible Proxy Control**: Supports global HTTP/HTTPS proxy settings and real-time per-task proxy editing by clicking any active, waiting, or paused task name in the popup.
-- **Streamlined Task Management**: Paste several links at once to queue them together (each link is queued separately, never as a mirror of one file; when only some are accepted, the rest stay in the box with aria2's own reason); add HTTP, HTTPS, FTP, or Magnet links, or drop a `.torrent` file / download link (including a plain-text link) onto the popup — a drop of several torrents adds all of them and reports the selection in one sentence, a drop of several links queues all of them instead of only the first, and a button next to the URL field gives keyboard users the same `.torrent` path; torrents are capped at 1.5 MB because aria2's default `--rpc-max-request-size` is 2 MiB and it drops the connection on anything larger, so a bigger file is refused with a clear message instead of failing as "cannot connect to Aria2"; pause/resume, delete, one-click cleanup of **all** completed/removed records (paged, so a raised `--max-download-result` is cleared too — up to 20,000 records per click; failed ones are kept so they can be retried and the toast counts what was really cleared), aria2's failure reason shown inline for errored tasks, plus built-in RPC connection testing and authentication diagnostics.
-- **Bulk Actions & Retry**: Pause or resume every task in one click; failed tasks can be re-queued from the popup (the retry button hides after one retry so a double-click cannot queue the file twice — the proxy retry reached through the task name honours the same guard) — optionally through a proxy chosen on the spot — keeping their original URI, filename and download directory, and **replaying the request headers the download was intercepted with** (the Referer and, when cookie forwarding is on, the cookies): aria2 keeps those headers only inside the task and `getOption` does not answer for a stopped gid, so without this a login-gated download failed again on every retry. The headers are remembered per gid in memory-only `storage.session` (cleared when the browser closes, at most 50 entries, 24-hour expiry, and dropped at once when the task is deleted or cookie forwarding is turned off) and carried over to the gid a retry creates, so a second failure is still retryable; only downloads queued by interception or the context menu have a record — a link typed into the popup has none; a failure that cannot be retried says why (a multi-file torrent only knows per-file web seeds, or aria2 reported no source link at all) instead of leaving a dead end with no button and no explanation. Every add path (single link, pasted list, dropped `.torrent`, retry) picks its own gid first, so a reply that is lost in transit is reconciled with aria2 instead of being reported as a failure and re-sent as a duplicate — a timeout, a dropped connection and a non-JSON error page all count as "lost", and only an aria2 error object is treated as a refusal. Saving a per-task proxy that already matches the task's current value (compared the way aria2 normalises it) sends nothing, so a running download is never restarted for a no-op.
-- **Privacy-First Minimal Permissions**: Host access is limited to `http` / `https`, the only protocols the extension ever fetches (the RPC endpoint and cookies). Domain cookie forwarding is disabled by default and dynamically requests the optional `cookies` permission only when enabled, revoking it when disabled. Zero ads and zero telemetry. When the configuration cannot be read, the popup refuses to act — like the background, and including the batch paste and `.torrent` drop paths — instead of falling back to `127.0.0.1:6800` and showing or mutating another aria2's queue; it also keeps retrying the read and reconnects on its own once storage recovers. The settings page names the excluded-domain lines it could not turn into a rule (an interior wildcard, a `data:`/`magnet:` scheme) instead of ignoring them silently, and saves only the fields it actually changed and advances its baseline after every successful write, so a stale tab cannot overwrite an endpoint or secret set elsewhere — not even on a second Save from the same tab; a zero or negative refresh interval is refused with a message instead of being stored as the default.
+## 快速开始
 
-### Prerequisite
-This extension functions strictly as a browser controller and requires a running local or remote `aria2c` instance with RPC enabled (default endpoint: `http://127.0.0.1:6800/jsonrpc`). If the RPC endpoint sits behind an HTTP Basic auth reverse proxy, credentials can be embedded in the URL (`http://user:password@host:6800/jsonrpc`); they are converted into an `Authorization` header automatically. Prefer HTTPS for remote hosts. Requires Chrome / Edge 109+ or Firefox 121+.
+### 1. 启动 Aria2 RPC 服务
 
-### Build & Release
-- **GitHub Actions (Manual Trigger Only)**: Trigger via `Actions -> Build Aria2Extension -> Run workflow` to generate store-ready `Aria2-Download-Chromium.zip`, `Aria2-Download-Firefox.zip` (`manifest.json` at ZIP root), and `SHA256SUMS.txt`.
-- **Local Build**: Requires Node.js >= 18 (zero `npm install` needed); run `node scripts/build.mjs`.
-- **Local Test**: `npm test` (also dependency-free; it exits 0 only when all 8 suites pass). The build also validates, at packaging time: that every module export its importers bind actually exists (nested destructuring patterns included), that each icon is a **complete** PNG of its declared size (terminating IEND included, and the single-path `"default_icon"` form is accepted), that the CSP only uses values MV3 accepts, that no manifest reference escapes the package root, that every `web_accessible_resources` / `content_scripts` / `sandbox` / `declarative_net_request` entry points at a real file, that every relative reference in a page or stylesheet (unquoted and single-quoted attributes, `srcset`, `url()`, `@import`, `image-set()` and the `url=` of a `<meta http-equiv="refresh">` included) resolves and no remote subresource is pulled in (a protocol-relative `//host/...` counts as remote and is rejected; a `>` inside a quoted attribute or a media query no longer hides a tag; `<object data>` and `<video poster>` are covered; and `srcset` is split per the HTML candidate algorithm — a comma alone separates a descriptor but a comma inside a URL does not, so an inline `data:` icon or a name like `a,b.png` is not mistaken for a missing file), that `<base href>` does not point off-origin, and that each locale's placeholder **mapping** matches — not merely its key set. A `<script src>` must be a package file (remote, `data:` and `blob:` sources are all blocked by `script-src 'self'` and are rejected at build time), space-free forms such as `import{a}from'./x.js'` are validated like the spaced ones, a comment or a regex inside a `${...}` hole no longer desyncs the tokenizer, and a failed build removes `dist/` so no half-built package can be zipped by hand. Comments, string literals, regex literals and the contents of raw-text elements (`<style>`, `<script>`, `<textarea>`, `<title>`) are not references, so commenting out markup, quoting old HTML inside a CSS comment, leaving a `t('...')` reminder or writing a `/['"]/` regex can no longer fail the build; a template literal's `${...}` holes are still validated as code, and nested templates or an `if (...) /regex/` no longer desync the tokenizer.
+```bash
+aria2c --enable-rpc --rpc-listen-all=false --rpc-secret=YOUR_SECRET
+```
 
-### License
-Released under the [MIT License](LICENSE).
+### 2. 构建扩展
+
+需要 Node.js >= 18（无需 `npm install`）：
+
+```bash
+npm test      # 运行全部 9 套单元测试与集成测试
+npm run build # 生成 Chromium 与 Firefox 产物
+```
+
+构建产物位于 `dist/`：
+- `dist/Aria2-Download-Chromium`
+- `dist/Aria2-Download-Firefox`
+
+### 3. 加载到浏览器
+
+- **Chrome / Edge**：打开 `chrome://extensions`（或 `edge://extensions`）→ 开启“开发者模式”→ 点击“加载已解压的扩展程序”→ 选择 `dist/Aria2-Download-Chromium`。
+- **Firefox**：打开 `about:debugging#/runtime/this-firefox` → 点击“临时载入附加组件”→ 选择 `dist/Aria2-Download-Firefox/manifest.json`。
+
+### 4. 配置选项说明
+
+在扩展设置页（Options）中可配置（支持 `Ctrl+S` / `Cmd+S` 或单行 `Enter` 保存）：
+- **RPC 地址与密钥**：支持 `http://`、`https://` 以及内嵌 Basic Auth（`http://user:pass@host/jsonrpc`，自动转为 `Authorization` 请求头），密钥输入框提供无障碍显隐切换按钮。
+- **全局代理**：支持 `http://` / `https://` 代理（Aria2 的 `--all-proxy` 不支持 SOCKS，填写时会被明确拦截提示）。
+- **全局下载/上传限速预设与弹窗一键切换**：支持填写符合 Aria2 规范的非负整数与可选 `K` / `M` 后缀（如 `2M`、`500K`，`0` 或留空为不限速）；在弹窗顶栏点击限速图标按钮即可基于守护进程实时状态一键开启/取消全局限速（悬停图标可查看当前状态与速率上限）。
+- **自动接管与最小体积（MB）**：填 `0` 表示接管全部文件；留空表示使用默认值（10 MB）。
+- **排除域名**：支持裸域名、`*.example.com`、IPv6、完整 URL、逗号/分号分隔与 `#` / `//` 注释；无法匹配的无效行会在保存时明确提示。
+- **转发 Cookie（可选权限）**：默认关闭；开启时按需申请 `cookies` 权限，关闭时立即清空内存中的请求头记忆并尽力回收权限。
+
+---
+
+## 目录结构
+
+```text
+src/
+├── manifest.base.json      # MV3 基础清单（由构建脚本派生 Chromium / Firefox 版本）
+├── background.js           # 后台 Service Worker：下载拦截、右键菜单、单任务热切代理
+├── popup.html / popup.js   # 弹窗仪表盘：受控轮询、增量 DOM 渲染、ETA 提示、全局粘贴与种子投递
+├── options.html / options.js # 设置页：Fail-Closed 加载、增量差分保存、快捷键、权限管理
+├── theme.css               # 浅色/深色自适应主题样式（WCAG AA 对比度）
+├── _locales/{en,zh_CN}/    # 双语国际化文案
+└── lib/
+    ├── async.js            # 统一异步超时、32 位延时钳制与可中止等待原语（resolveWithTimeout / rejectAfterTimeout / sleepAbortable / withAbortBudget）
+    ├── ext.js              # 浏览器 API 适配、配置规范化、域名解析与代理校验
+    ├── headers.js          # storage.session 请求头短期记忆（供重试回放）
+    ├── i18n.js             # 本地化文案读取与声明式 DOM 翻译
+    ├── names.js            # 安全文件名提取（磁盘路径优先 + 防路径穿越）
+    ├── rpc.js              # Aria2 JSON-RPC 2.0 客户端（预设 GID 对账 + 自适应双窗 + 预构建只读载荷）
+    ├── task-model.js       # 纯函数任务领域模型（命名、做种判定、ETA、错误码翻译、链接切分）
+    ├── task-card.js        # 增量任务卡片 DOM 视图组件（属性记忆化 + ARIA + 防重重试守卫）
+    └── detail-cache.js     # 按需文件详情缓存与调度器（Stale-While-Revalidate + 退避保序轮转）
+scripts/build.mjs           # 零依赖打包器与静态校验器
+tests/                      # 9 套自动化测试（涵盖协议、状态机、构建校验与弹窗运行时）
+```
+
+---
+
+## English Summary
+
+**Aria2 Download** is a zero-dependency Manifest V3 browser extension for **Chrome / Edge** and **Firefox** that connects your browser to an Aria2 JSON-RPC daemon.
+
+- **Reliable Interception**: Intercepts eligible downloads with a 5-second watchdog and client-chosen 16-hex `gid` reconciliation so downloads are neither silently lost nor duplicated.
+- **Fail-Closed Safety**: Never falls back to `127.0.0.1:6800` defaults when `storage.local` is unreadable; optional `cookies` permission is strictly opt-in and retry headers live only in memory-backed `storage.session`.
+- **Lean Polling & Ergonomic UI**: Separates lightweight dashboard polling from on-demand `files` metadata (`TaskDetailCache`), patches task cards incrementally with accessible ARIA state, shows ETA tooltips on hover, uses compact icon buttons with descriptive tooltips (including a one-click global speed-limit toggle), supports global clipboard paste and `.torrent` uploads, and supports `Ctrl+S`/Enter save in Options.
+- **Build & Test**: Requires Node.js >= 18. Run `npm test` (9 suites) and `npm run build` to produce `dist/Aria2-Download-Chromium` and `dist/Aria2-Download-Firefox`. See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full design rationale.

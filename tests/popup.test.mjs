@@ -34,6 +34,8 @@ const traversalUris = [
   'http://host/%2e%2e',
   'http://host/..',
   'http://host/.',
+  'http://host/C%3A',
+  'http://host/dir%2FC%3A',
 ];
 for (const uri of traversalUris) {
   const out = fileEntryName({ uris: [{ uri }], path: '/downloads/' });
@@ -69,8 +71,12 @@ assert.equal(fileEntryName({ uris: [{ uri: 'http://user:pw@mirror/a.bin' }], pat
 assert.equal(fileEntryName({ uris: [], path: '/downloads/' }), '', 'a directory-only path yields no name');
 assert.equal(fileEntryName({ uris: [], path: '/downloads/sub/' }), '', 'a nested directory-only path yields no name');
 assert.equal(fileEntryName({ uris: [], path: 'C:\\downloads\\' }), '', 'a directory-only Windows path yields no name');
+assert.equal(fileEntryName({ uris: [], path: '/downloads/   ' }), '', 'a directory path with trailing whitespace yields no name');
+assert.equal(fileEntryName({ uris: [], path: '/downloads/\n' }), '', 'a directory path with trailing newline yields no name');
 assert.equal(fileEntryName({ uris: [{ uri: 'magnet:?xt=urn:btih:abc' }], path: '/downloads/' }), '',
   'a magnet URI has no filename to offer');
+assert.equal(fileEntryName({ uris: [{ uri: 'http://host/C%3A' }], path: '/downloads/' }), '',
+  'a percent-encoded Windows drive letter yields no filename');
 
 // Legitimate names must survive intact, including percent-encoded ones.
 assert.equal(fileEntryName({ uris: [{ uri: 'http://h/movie.mkv' }], path: '/dl/movie.mkv' }), 'movie.mkv',

@@ -11,19 +11,8 @@
   --btn-primary-bg: #2563eb;
   --btn-primary-hover: #1d4ed8;
   --btn-primary-fg: #ffffff;
-  /* These are used as *text* at 11-13px on a tinted background, so they have to
-     clear WCAG AA (4.5:1). The previous values were chosen as accent fills:
-     #16a34a measured 2.89:1 on its own 12% tint and #d97706 2.81:1, i.e. every
-     status badge and the "Settings saved" line failed in light mode. The darker
-     shades below keep the same hue and reach 4.9-6.3:1 while the soft tints are
-     unchanged, so the badges still read as green/amber/red.
-     The same measurement caught four more pairs that sat just under the line —
-     `--accent` on its own tint (4.37:1), `--muted` on `--surface-hover` (4.34:1)
-     and `--warn` on its tint (4.50:1) in light mode, `--danger` on its tint
-     (4.26:1) in dark mode — so those tokens were nudged as well (and `--ok`, at
-     4.51:1, was given a little margin); the tints themselves are unchanged. `tests/` has no contrast check, so re-measure after
-     touching a colour token (relative luminance, 4.5:1 for text below 18.66px
-     bold / 24px). */
+  /* 无障碍约束：以下状态色会作为 11-13px 文本叠加在各自的 *-soft 浅底上，
+     必须满足 WCAG AA 对比度（>= 4.5:1）。调整任何色值后请重新复测浅/深色模式的相对亮度比。 */
   --ok: #147a38;
   --ok-soft: rgba(21, 128, 61, 0.08);
   --warn: #a14a08;
@@ -76,9 +65,7 @@ input[type="text"], input[type="password"], input[type="number"], textarea {
   outline: none;
   transition: border-color 0.15s;
 }
-/* Buttons get a 2px outline; the text fields used to get only a 1px border
-   colour change, which is the sole keyboard-focus cue in a seven-field form and
-   disappears entirely in forced-colours mode. Give them the same ring. */
+/* 键盘聚焦环：强制高对比度模式下边框变色不可见，统一提供 2px focus-visible 轮廓 */
 input:focus-visible, textarea:focus-visible {
   border-color: var(--accent);
   outline: 2px solid var(--accent);
@@ -95,7 +82,5 @@ button {
 button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 button:disabled { opacity: 0.6; cursor: not-allowed; }
 
-/* Form controls do not inherit `font-family` from `body`, so every button and
-   field was rendering in the UA default face while the rest of the page used the
-   declared stack (and its CJK fallbacks). */
+/* 表单控件默认不继承 body 字体，统一显式继承以保持中英文字体栈一致 */
 button, input, textarea, select { font-family: inherit; }

@@ -26,6 +26,10 @@ import {
   isHostExcluded,
   validateProxy,
   getSafeProxy,
+  validateSpeedLimit,
+  getSafeSpeedLimit,
+  parseSpeedLimitBytes,
+  isSpeedLimitActive,
   clampPollInterval,
   clampMinSizeMB,
   isValidMinSize,
@@ -831,6 +835,39 @@ globalThis.chrome.permissions.contains = async () => { throw new Error('permissi
 assert.equal(await browserBound.hasCookiePermission(), false, 'hasCookiePermission() treats a throwing permission check as "not granted"');
 globalThis.chrome.permissions = undefined;
 assert.equal(await browserBound.hasCookiePermission(), false, 'hasCookiePermission() returns false when the API does not exist');
+// Port 0 is never a valid proxy port, even though WHATWG URL parses it.
+assert.equal(validateProxy('http://proxy:0').ok, false, 'validateProxy rejects port 0');
+assert.equal(validateProxy('proxy:0').ok, false, 'validateProxy rejects schemeless port 0');
+assert.equal(proxyIdentity('http://proxy:0'), null, 'proxyIdentity rejects port 0');
+// Global speed limit validation, normalisation, and live-option detection.
+assert.deepEqual(validateSpeedLimit(''), { ok: true, value: '' }, 'empty speed limit means unlimited');
+assert.deepEqual(validateSpeedLimit('   '), { ok: true, value: '' }, 'whitespace speed limit means unlimited');
+assert.deepEqual(validateSpeedLimit('0'), { ok: true, value: '' }, '0 speed limit normalises to empty (unlimited)');
+assert.deepEqual(validateSpeedLimit('0K'), { ok: true, value: '' }, '0K speed limit normalises to empty (unlimited)');
+assert.deepEqual(validateSpeedLimit('0m'), { ok: true, value: '' }, '0m speed limit normalises to empty (unlimited)');
+assert.deepEqual(validateSpeedLimit('500k'), { ok: true, value: '500K' }, 'lowercase K suffix is normalised to uppercase');
+assert.deepEqual(validateSpeedLimit(' 02m '), { ok: true, value: '2M' }, 'leading zeros and whitespace are stripped');
+assert.deepEqual(validateSpeedLimit('1048576'), { ok: true, value: '1048576' }, 'raw integer bytes/s is accepted');
+for (const bad of ['-1', '-500K', '1.5M', '2G', '500KB', '2 M', 'abc', '9999999999999999M']) {
+  const res = validateSpeedLimit(bad);
+  assert.equal(res.ok, false, `validateSpeedLimit rejects ${JSON.stringify(bad)}`);
+  assert.equal(res.errorKey, 'errInvalidSpeedLimit', `validateSpeedLimit reports errInvalidSpeedLimit for ${JSON.stringify(bad)}`);
+  assert.equal(getSafeSpeedLimit(bad), '', `getSafeSpeedLimit degrades ${JSON.stringify(bad)} to empty`);
+}
+assert.equal(parseSpeedLimitBytes('0'), 0, 'parseSpeedLimitBytes returns 0 for unlimited');
+assert.equal(parseSpeedLimitBytes('500K'), 512000, 'parseSpeedLimitBytes converts K using 1024');
+assert.equal(parseSpeedLimitBytes('2M'), 2097152, 'parseSpeedLimitBytes converts M using 1024*1024');
+assert.equal(parseSpeedLimitBytes('12345'), 12345, 'parseSpeedLimitBytes preserves raw bytes');
+assert.equal(isSpeedLimitActive({ 'max-overall-download-limit': '0', 'max-overall-upload-limit': '0' }), false,
+  'both limits at 0 means not active');
+assert.equal(isSpeedLimitActive({ 'max-overall-download-limit': '2097152', 'max-overall-upload-limit': '0' }), true,
+  'non-zero download limit means active');
+assert.equal(isSpeedLimitActive({ 'max-overall-download-limit': '0', 'max-overall-upload-limit': '512K' }), true,
+  'non-zero upload limit means active');
+assert.equal(isSpeedLimitActive(null), false, 'null options object means not active');
+const normSpeed = normalizeConfig({ maxDownloadLimit: '2M', maxUploadLimit: 512 });
+assert.equal(normSpeed.maxDownloadLimit, '2M', 'normalizeConfig preserves maxDownloadLimit');
+assert.equal(normSpeed.maxUploadLimit, '512', 'normalizeConfig stringifies maxUploadLimit');
 delete globalThis.chrome;
 
 console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected, percent-encoded passwords preserved for aria2 to decode, explicit default ports kept, IPv6 brackets kept), poll-interval and min-size clamping at every documented boundary (with negatives and non-numeric values rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, a comma inside a trailing comment or inside a URL\u2019s own path/query never becoming a live rule (while a comma between two bare hosts or two scheme-only URLs still separates them), a comma inside a URL that follows a bare host never becoming a live rule either, percent-encoded/userinfo/scheme-without-slashes/control-character rules being normalised or dropped instead of stored as silent no-ops, a proxy identity comparison that mirrors the daemon normalisation, a zero/negative poll interval being refused by the options page while an empty one still means the default, and the single config reader propagating a storage failure instead of substituting defaults, browser-storage/permission wrappers and the i18n key fallback)');

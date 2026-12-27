@@ -116,10 +116,14 @@ async function tick(ms = 5) {
 
   const w1 = readCard(cardFor(env.dom.list, 'w1'));
   assert.equal(w1.speed, '', 'a waiting task shows no speed even if aria2 reports one');
-  assert.equal(w1.buttons.find((b) => b.act === 'toggle').text, 'btnPause', 'a waiting task offers Pause');
+  const w1Toggle = w1.buttons.find((b) => b.act === 'toggle');
+  assert.equal(w1Toggle.isResume, false, 'a waiting task shows the Pause icon');
+  assert.equal(w1Toggle.title, 'taskActionLabel', 'a waiting task Pause icon exposes its hover tooltip');
 
   const p1 = readCard(cardFor(env.dom.list, 'p1'));
-  assert.equal(p1.buttons.find((b) => b.act === 'toggle').text, 'btnResume', 'a paused task offers Resume');
+  const p1Toggle = p1.buttons.find((b) => b.act === 'toggle');
+  assert.equal(p1Toggle.isResume, true, 'a paused task shows the Resume icon');
+  assert.equal(p1Toggle.title, 'taskActionLabel', 'a paused task Resume icon exposes its hover tooltip');
 
   const s1 = readCard(cardFor(env.dom.list, 's1'));
   assert.equal(s1.buttons.find((b) => b.act === 'toggle').display, 'none', 'a finished task hides the toggle button');
@@ -772,7 +776,9 @@ async function tick(ms = 5) {
       return 'OK';
     }
   });
-  assert.equal(env.dom.pauseAllBtn.textContent, 'popupPauseAll', 'with a running task the button offers Pause all');
+  assert.equal(env.dom.pauseAllBtn.getAttribute('aria-label'), 'popupPauseAll', 'with a running task the button offers Pause all');
+  assert.equal(env.dom.pauseAllBtn.title, 'popupPauseAll', 'Pause all icon button exposes its hover tooltip');
+  assert.equal(env.dom.pauseAllBtn.classList.contains('is-resume'), false, 'Pause all shows pause icon');
   env.dom.pauseAllBtn.click();
   await tick(10);
   assert.ok(env.requests.some((r) => r.body.method === 'aria2.pauseAll'), 'Pause all calls aria2.pauseAll');
@@ -785,8 +791,12 @@ async function tick(ms = 5) {
       return 'OK';
     }
   });
-  assert.equal(env.dom.pauseAllBtn.textContent, 'popupResumeAll',
+  assert.equal(env.dom.pauseAllBtn.getAttribute('aria-label'), 'popupResumeAll',
     'with only paused tasks the button flips to Resume all');
+  assert.equal(env.dom.pauseAllBtn.title, 'popupResumeAll',
+    'Resume all icon button updates its hover tooltip');
+  assert.equal(env.dom.pauseAllBtn.classList.contains('is-resume'), true,
+    'Resume all toggles the resume icon class');
   env.dom.pauseAllBtn.click();
   await tick(10);
   assert.ok(env.requests.some((r) => r.body.method === 'aria2.unpauseAll'), 'Resume all calls aria2.unpauseAll');
@@ -2913,6 +2923,192 @@ async function tick(ms = 5) {
     `the cap must rotate, not re-ask the same first four (asked: ${JSON.stringify([...distinct])})`);
   assert.equal(distinct.size <= 8, true, 'and never asks for more than exist');
   env.close();
+}
+
+// ------------------- one-click global speed limit toggle (live daemon state, presets & fail-closed)
+{
+  // 1. No preset configured & daemon unlimited -> prompts user to configure in Settings, no changeGlobalOption sent.
+  let changeCalls = 0;
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') return dashboard();
+      if (body.method === 'aria2.getGlobalOption') {
+        return { 'max-overall-download-limit': '0', 'max-overall-upload-limit': '0' };
+      }
+      if (body.method === 'aria2.changeGlobalOption') {
+        changeCalls++;
+        return 'OK';
+      }
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+  assert.equal(env.requests.length, 1, 'no extra getGlobalOption RPC on boot when no preset is configured');
+  env.dom.speedLimitBtn.dispatchEvent({ type: 'click', target: env.dom.speedLimitBtn });
+  await tick(); await tick();
+  assert.equal(changeCalls, 0, 'unconfigured preset never writes a limit to Aria2');
+  assert.equal(env.dom.toast.textContent, 'toastSpeedLimitNotConfigured', 'user is told to configure a preset first');
+  assert.equal(env.dom.speedLimitBtn.getAttribute('aria-pressed'), 'false', 'button stays unpressed');
+  env.close();
+}
+
+{
+  // 2. Preset configured -> syncs live state on boot, toggles ON then OFF using live daemon state.
+  let liveOpts = { 'max-overall-download-limit': '0', 'max-overall-upload-limit': '0' };
+  const applied = [];
+  const env = await loadPopup({
+    cfg: { maxDownloadLimit: '2M', maxUploadLimit: '512K' },
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') return dashboard();
+      if (body.method === 'aria2.getGlobalOption') return { ...liveOpts };
+      if (body.method === 'aria2.changeGlobalOption') {
+        const next = body.params[0];
+        applied.push(next);
+        liveOpts = { ...liveOpts, ...next };
+        return 'OK';
+      }
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+  assert.equal(env.dom.speedLimitBtn.getAttribute('aria-pressed'), 'false', 'synced as off when daemon is unlimited');
+
+  // Toggle ON
+  env.dom.speedLimitBtn.dispatchEvent({ type: 'click', target: env.dom.speedLimitBtn });
+  await tick(); await tick();
+  assert.deepEqual(applied[0], {
+    'max-overall-download-limit': '2M',
+    'max-overall-upload-limit': '512K'
+  }, 'enabling applies configured global download and upload limits');
+  assert.equal(env.dom.speedLimitBtn.getAttribute('aria-pressed'), 'true', 'button reflects active speed limit');
+  assert.equal(env.dom.speedLimitBtn.classList.contains('active'), true, 'active class is set');
+
+  // Toggle OFF
+  env.dom.speedLimitBtn.dispatchEvent({ type: 'click', target: env.dom.speedLimitBtn });
+  await tick(); await tick();
+  assert.deepEqual(applied[1], {
+    'max-overall-download-limit': '0',
+    'max-overall-upload-limit': '0'
+  }, 'disabling resets both global limits to 0');
+  assert.equal(env.dom.speedLimitBtn.getAttribute('aria-pressed'), 'false', 'button reflects unlimited state');
+  assert.equal(env.dom.speedLimitBtn.classList.contains('active'), false, 'active class is cleared');
+  env.close();
+}
+
+{
+  // 3. Daemon already limited externally even with no preset -> clicking still turns it OFF.
+  const applied = [];
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') return dashboard();
+      if (body.method === 'aria2.getGlobalOption') {
+        return { 'max-overall-download-limit': '1048576', 'max-overall-upload-limit': '0' };
+      }
+      if (body.method === 'aria2.changeGlobalOption') {
+        applied.push(body.params[0]);
+        return 'OK';
+      }
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+  env.dom.speedLimitBtn.dispatchEvent({ type: 'click', target: env.dom.speedLimitBtn });
+  await tick(); await tick();
+  assert.deepEqual(applied[0], {
+    'max-overall-download-limit': '0',
+    'max-overall-upload-limit': '0'
+  }, 'clicking disables an externally enabled daemon limit even without a local preset');
+  assert.equal(env.dom.toast.textContent, 'toastSpeedLimitOff', 'toast confirms speed limit disabled');
+  env.close();
+}
+
+{
+  // 4. Fail-Closed: unreadable config refuses speed limit toggle with zero RPC calls.
+  const env = await loadPopup({
+    storageFails: 10,
+    rpcHandler: () => dashboard()
+  });
+  await tick(); await tick();
+  const before = env.requests.length;
+  env.dom.speedLimitBtn.dispatchEvent({ type: 'click', target: env.dom.speedLimitBtn });
+  await tick(); await tick();
+  assert.equal(env.requests.length, before, 'unreadable config issues no RPC when toggling speed limit');
+  assert.equal(env.dom.toast.textContent, 'errConfigUnavailable', 'fail-closed toast is shown');
+  env.close();
+}
+
+{
+  // 5. Offline on boot -> user clicks retry error box (which resets consecutiveFails) ->
+  //    reconnects and still syncs live daemon speed-limit state.
+  let online = false;
+  let getOptCalls = 0;
+  const env = await loadPopup({
+    cfg: { maxDownloadLimit: '2M', maxUploadLimit: '' },
+    rpcHandler: (body) => {
+      if (!online) throw new Error('Failed to fetch');
+      if (body.method === 'system.multicall') return dashboard();
+      if (body.method === 'aria2.getGlobalOption') {
+        getOptCalls++;
+        return { 'max-overall-download-limit': '2097152', 'max-overall-upload-limit': '0' };
+      }
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+  assert.equal(env.dom.speedLimitBtn.getAttribute('aria-pressed'), 'false', 'button stays unpressed while offline');
+  assert.equal(getOptCalls, 0, 'initial offline getGlobalOption failed before daemon was reachable');
+
+  online = true;
+  const errBox = env.dom.list.children[0];
+  errBox.dispatchEvent({ type: 'click', target: errBox });
+  await tick(); await tick(); await tick();
+  assert.equal(getOptCalls, 1, 'reconnecting via manual retry triggers getGlobalOption once');
+  assert.equal(env.dom.speedLimitBtn.getAttribute('aria-pressed'), 'true', 'button reflects live daemon limit after reconnect');
+  assert.equal(env.dom.speedLimitBtn.classList.contains('active'), true, 'active class is set after reconnect');
+  env.close();
+}
+
+{
+  // 6. Bare-byte speed limit preset (e.g. "500000") formats with byte units on toggle
+  //    instead of emitting a unitless "500000/s", matching daemon-synced formatting.
+  let liveOpts = { 'max-overall-download-limit': '0', 'max-overall-upload-limit': '0' };
+  const env = await loadPopup({
+    cfg: { maxDownloadLimit: '500000', maxUploadLimit: '512' },
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') return dashboard();
+      if (body.method === 'aria2.getGlobalOption') return { ...liveOpts };
+      if (body.method === 'aria2.changeGlobalOption') {
+        liveOpts = { ...liveOpts, ...body.params[0] };
+        return 'OK';
+      }
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+  const seenSubs = {};
+  const origGetMessage = globalThis.chrome.i18n.getMessage;
+  globalThis.chrome.i18n.getMessage = (key, subs) => {
+    seenSubs[key] = subs;
+    return subs ? `${key}:${subs}` : key;
+  };
+  try {
+    env.dom.speedLimitBtn.dispatchEvent({ type: 'click', target: env.dom.speedLimitBtn });
+    await tick(); await tick();
+    assert.equal(env.dom.speedLimitBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(
+      seenSubs.popupSpeedLimitActiveTitle,
+      '↓ 488.3 KB/s / ↑ 512 B/s',
+      'bare-byte presets render with consistent human-readable byte units in button tooltip'
+    );
+    assert.equal(
+      seenSubs.toastSpeedLimitOn,
+      '↓ 488.3 KB/s / ↑ 512 B/s',
+      'bare-byte presets render with consistent human-readable byte units in toast'
+    );
+  } finally {
+    globalThis.chrome.i18n.getMessage = origGetMessage;
+    env.close();
+  }
 }
 
 console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, an unconfirmed proxy change being reported as such instead of claimed as applied, a retry whose reply was lost being reconciled rather than reported as failed (so the duplicate guard still arms), a huge file list not being retained in the detail cache while the multi-file and magnet decisions keep working, an unreadable config never talking to a guessed daemon (batch paste and torrent drop included) and recovering on its own once storage works again, a proxy dialog that performs only what its button says after the task changed underneath it, keyboard focus staying in the list when a card disappears, a storage read that never settles being bounded instead of leaving a dead popup with no timer, malformed RPC payload tolerance, the waiting queue rendered in run order, a commented-out link in a paste never being queued and text typed during a batch never being overwritten, a multi-file drop adding every torrent with one sentence for the selection, a multi-link drop queueing them all, the keyboard-reachable .torrent picker, a torrent that cannot fit the daemon request limit being refused as too big rather than failing as a connection error, an unchanged proxy never being sent to the worker, a busy task name saying why it does nothing, a status transition keeping the name and the retry data, a non-string status still rendering, an endpoint swap dropping the previous daemon cards, and purge reporting what was really cleared)');

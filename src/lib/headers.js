@@ -1,61 +1,33 @@
-import { ext } from './ext.js';
-
 /**
- * The request headers an intercepted download was queued with, remembered so a
- * retry can replay them.
+ * 拦截任务的请求头短期记忆（`storage.session` 内存级存储）。
  *
- * WHY THIS EXISTS: an intercepted download is queued with `header` (a `Referer`
- * and, when the user opted in, the `Cookie` the browser would have sent). A failed
- * task keeps those only inside aria2, and `aria2.getOption` does not answer for a
- * *stopped* gid — so the popup's Retry could re-queue the URI but not the headers,
- * and a download that needed a Referer or a session cookie failed again on every
- * retry. The headers are therefore kept here, keyed by the gid they were used for,
- * and carried over to the gid a retry creates so a second failure still has them.
+ * 【第一性原理】
+ * 为什么需要它？浏览器拦截下载时，后台会把 `Referer`（及用户授权时的 `Cookie`）
+ * 作为 `header` 传给 Aria2；但 Aria2 对“已停止（stopped）”的任务不再开放 `getOption`。
+ * 如果不在这里按 `gid` 记住这份请求头，用户在弹窗点“重试”时就会丢失登录态或防盗链
+ * Referer，导致重试必败。
  *
- * STORAGE: `storage.session` (Chrome 102+, Firefox 115+) is memory-only, is not
- * exposed to content scripts, and is cleared when the browser closes — which is
- * the right lifetime for a session cookie. Everything degrades to "no headers" on
- * a browser without the API or when the area throws: a retry then behaves exactly
- * as it did before this existed.
- *
- * BOUNDS: at most `MAX_ENTRIES` tasks are kept (the oldest are dropped) and an
- * entry older than `TTL_MS` is ignored, so the store cannot grow with a long
- * browsing session. Writes are serialised through a promise chain so two downloads
- * landing together cannot lose each other's entry in the read-modify-write.
- *
- * The TTL is a day, not a week: a replayed session cookie is the *snapshot* the
- * browser would have sent at interception time, so a retry hours later may present
- * a session that has since expired. That is still strictly better than the
- * previous behaviour (no headers at all, so every retry failed), and it keeps a
- * logged-out cookie from being replayed for long.
+ * 【安全与生命周期边界】
+ * - 仅存放在 `storage.session`（纯内存、不落盘、不暴露给网页脚本、关闭浏览器即销毁）；
+ * - 最多保留 50 条、单条 TTL 24 小时，防止长会话内存膨胀或陈旧 Cookie 长期回放；
+ * - 所有写入通过 Promise 链串行化，避免两个并发下载的“读-改-写”互相覆盖；
+ * - 所有读写均有超时兜底且永不 reject，确保任何存储异常都不会卡死下载或重试主流程。
  */
+import { ext } from './ext.js';
+import { resolveWithTimeout } from './async.js';
+
 const STORE_KEY = 'aria2TaskHeaders';
 const MAX_ENTRIES = 50;
 const TTL_MS = 24 * 60 * 60 * 1000;
-// Every access is bounded. `storage.session` is in-memory, so a hang is not
-// expected — but a wedged extension process must not leave a retry awaiting for
-// ever, nor a serialised write chain blocked behind one stuck write.
 const ACCESS_TIMEOUT_MS = 1500;
 
-/** The session area, or null when this browser has none. */
 function sessionArea() {
   const area = ext?.storage?.session;
   return area && typeof area.get === 'function' && typeof area.set === 'function' ? area : null;
 }
 
-/** Serialises the read-modify-write below; see the note above. */
+/** 串行写队列：保证并发的 remember / forget / clear 不会发生丢写竞争。 */
 let writeChain = Promise.resolve();
-
-/** Resolve `promise`, or `fallback()` once `ms` has passed. Never rejects. */
-function withTimeout(promise, ms, fallback) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(fallback()), ms);
-    promise.then(
-      (value) => { clearTimeout(timer); resolve(value); },
-      () => { clearTimeout(timer); resolve(fallback()); }
-    );
-  });
-}
 
 async function readStore(area) {
   const stored = await area.get(STORE_KEY);
@@ -67,23 +39,25 @@ async function writeStore(area, map) {
   await area.set({ [STORE_KEY]: map });
 }
 
-/** Drop malformed, expired and oldest-first overflow entries. */
-function prune(map, now) {
-  const entries = Object.entries(map).filter(([gid, entry]) => (
-    typeof gid === 'string' && gid
-    && entry && typeof entry === 'object'
+function isValidEntry(entry, now) {
+  return Boolean(
+    entry && typeof entry === 'object'
     && Array.isArray(entry.h)
     && Number.isFinite(entry.at)
     && now - entry.at <= TTL_MS
+  );
+}
+
+/** 剔除格式异常、超期（> 24h）以及超出容量上限的最旧记录。 */
+function prune(map, now) {
+  const entries = Object.entries(map).filter(([gid, entry]) => (
+    typeof gid === 'string' && gid && isValidEntry(entry, now)
   ));
   entries.sort((a, b) => a[1].at - b[1].at);
   return Object.fromEntries(entries.slice(-MAX_ENTRIES));
 }
 
-/**
- * Remember the headers `gid` was queued with. Resolves `true` when they were
- * stored. Never rejects.
- */
+/** 记录某个 `gid` 对应的请求头数组；单次 `prune()` 完成校验与淘汰，永不 reject。 */
 export function rememberTaskHeaders(gid, headers) {
   const area = sessionArea();
   if (!area || typeof gid !== 'string' || !gid) return Promise.resolve(false);
@@ -92,49 +66,62 @@ export function rememberTaskHeaders(gid, headers) {
   const run = async () => {
     try {
       const now = Date.now();
-      const map = prune(await withTimeout(readStore(area), ACCESS_TIMEOUT_MS, () => ({})), now);
+      const map = await resolveWithTimeout(readStore(area), ACCESS_TIMEOUT_MS, () => null);
+      if (!map) return false;
       map[gid] = { h: clean, at: now };
-      const ok = await withTimeout(writeStore(area, prune(map, now)), ACCESS_TIMEOUT_MS, () => false);
+      const ok = await resolveWithTimeout(writeStore(area, prune(map, now)), ACCESS_TIMEOUT_MS, () => false);
       return ok !== false;
     } catch {
       return false;
     }
   };
-  // `then(run, run)`: a failed predecessor must not stop the chain.
+  // 使用 `.then(run, run)`：前一条写失败绝不能阻塞后续写队列。
   writeChain = writeChain.then(run, run);
   return writeChain;
 }
 
-/**
- * The headers `gid` was queued with, or `[]` when none were recorded (or they have
- * expired, or the area is unavailable). Never rejects.
- */
+/** 读取某个 `gid` 对应的请求头（O(1) 单键校验）；无记录、过期或存储不可用时返回空数组。 */
 export async function readTaskHeaders(gid) {
   const area = sessionArea();
   if (!area || typeof gid !== 'string' || !gid) return [];
   try {
-    const map = prune(await withTimeout(readStore(area), ACCESS_TIMEOUT_MS, () => ({})), Date.now());
+    await resolveWithTimeout(writeChain, ACCESS_TIMEOUT_MS, () => undefined);
+    const map = await resolveWithTimeout(readStore(area), ACCESS_TIMEOUT_MS, () => ({}));
+    if (!Object.hasOwn(map, gid)) return [];
     const entry = map[gid];
-    return entry ? entry.h.filter((h) => typeof h === 'string' && h) : [];
+    if (!isValidEntry(entry, Date.now())) return [];
+    return entry.h.filter((h) => typeof h === 'string' && h);
   } catch {
     return [];
   }
 }
 
-/**
- * Drop what is remembered for `gid`. Called when the user deletes the task, so a
- * cookie captured for it does not outlive the download it belonged to. Never
- * rejects; a failure only means the entry stays until it expires or is evicted.
- */
+/** 删除单条任务对应的记忆（删除任务时调用，避免 Cookie 活得比任务更久）。 */
 export function forgetTaskHeaders(gid) {
+  if (typeof gid !== 'string' || !gid) return Promise.resolve(false);
+  return forgetTaskHeadersMany([gid]);
+}
+
+/** 批量删除多条已完成/已清理任务的请求头记忆（单次原子读-改-写）。 */
+export function forgetTaskHeadersMany(gids) {
   const area = sessionArea();
-  if (!area || typeof gid !== 'string' || !gid) return Promise.resolve(false);
+  if (!area || !Array.isArray(gids)) return Promise.resolve(false);
+  const targets = gids.filter((gid) => typeof gid === 'string' && gid);
+  if (!targets.length) return Promise.resolve(false);
   const run = async () => {
     try {
-      const map = prune(await withTimeout(readStore(area), ACCESS_TIMEOUT_MS, () => ({})), Date.now());
-      if (!Object.hasOwn(map, gid)) return true;
-      delete map[gid];
-      const ok = await withTimeout(writeStore(area, map), ACCESS_TIMEOUT_MS, () => false);
+      const rawMap = await resolveWithTimeout(readStore(area), ACCESS_TIMEOUT_MS, () => null);
+      if (!rawMap) return false;
+      const map = prune(rawMap, Date.now());
+      let changed = false;
+      for (let i = 0; i < targets.length; i++) {
+        if (Object.hasOwn(map, targets[i])) {
+          delete map[targets[i]];
+          changed = true;
+        }
+      }
+      if (!changed) return true;
+      const ok = await resolveWithTimeout(writeStore(area, map), ACCESS_TIMEOUT_MS, () => false);
       return ok !== false;
     } catch {
       return false;
@@ -144,16 +131,13 @@ export function forgetTaskHeaders(gid) {
   return writeChain;
 }
 
-/**
- * Drop everything. Called when the user turns cookie forwarding off, so no
- * captured cookie stays in memory after the feature that captured it is disabled.
- */
+/** 清空所有记忆（用户关闭 Cookie 转发时立即调用，兑现最小权限承诺）。 */
 export function clearTaskHeaders() {
   const area = sessionArea();
   if (!area) return Promise.resolve(false);
   const run = async () => {
     try {
-      const ok = await withTimeout(writeStore(area, {}), ACCESS_TIMEOUT_MS, () => false);
+      const ok = await resolveWithTimeout(writeStore(area, {}), ACCESS_TIMEOUT_MS, () => false);
       return ok !== false;
     } catch {
       return false;

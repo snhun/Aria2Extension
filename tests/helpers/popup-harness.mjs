@@ -21,7 +21,7 @@ const POPUP_URL = new URL('../../src/popup.js', import.meta.url);
 /** The element ids src/popup.html defines, in the order the popup reads them. */
 const POPUP_IDS = [
   'globalStat', 'list', 'toast', 'connBanner', 'uriInput', 'addBtn', 'pauseAllBtn',
-  'dropOverlay', 'purgeBtn', 'openOptions', 'proxyDialog', 'proxyTaskName',
+  'dropOverlay', 'speedLimitBtn', 'purgeBtn', 'openOptions', 'proxyDialog', 'proxyTaskName',
   'taskProxyInput', 'proxyDlgErr', 'proxyDlgHint', 'proxyCancelBtn', 'proxySaveBtn',
   'pickTorrentBtn', 'torrentFileInput'
 ];
@@ -87,18 +87,20 @@ function buildDom(document) {
   proxySaveBtn.id = 'proxySaveBtn';
   proxyDlg.append(proxyTaskName, proxyInput, proxyErr, proxyHint, proxyCancelBtn, proxySaveBtn);
 
+  const speedLimitBtn = document.createElement('button');
+  speedLimitBtn.id = 'speedLimitBtn';
   const openOptions = document.createElement('button');
   openOptions.id = 'openOptions';
   const purgeBtn = document.createElement('button');
   purgeBtn.id = 'purgeBtn';
 
-  body.append(header, toolbar, toast, connBanner, list, dropOverlay, proxyDlg, openOptions, purgeBtn);
+  body.append(header, toolbar, toast, connBanner, list, dropOverlay, proxyDlg, speedLimitBtn, openOptions, purgeBtn);
 
   for (const id of POPUP_IDS) {
     const el = document.getElementById(id);
     if (!el) throw new Error(`harness bug: #${id} was not created`);
   }
-  return { document, list, connBanner, toast, uriInput, addBtn, pauseAllBtn, proxyDlg, proxyInput, proxyErr, proxySaveBtn, proxyTaskName, proxyHint, purgeBtn, globalStat, pickTorrentBtn, torrentFileInput };
+  return { document, list, connBanner, toast, uriInput, addBtn, pauseAllBtn, proxyDlg, proxyInput, proxyErr, proxySaveBtn, proxyTaskName, proxyHint, speedLimitBtn, purgeBtn, globalStat, pickTorrentBtn, torrentFileInput };
 }
 
 /**
@@ -279,7 +281,7 @@ export function readCard(card) {
     speed: meta?.children[1]?.textContent ?? '',
     scale: fill?.style.transform ?? '',
     fillClass: fill?.className ?? '',
-    buttons: buttons.map((b) => ({ act: b.dataset.act, text: b.textContent, display: b.style.display, disabled: b.disabled, aria: b.getAttribute('aria-label') })),
+    buttons: buttons.map((b) => ({ act: b.dataset.act, text: b.textContent, title: b.title, isResume: b.classList.contains('is-resume'), display: b.style.display, disabled: b.disabled, aria: b.getAttribute('aria-label') })),
     aria: card.getAttribute('aria-label')
   };
 }

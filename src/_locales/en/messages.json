@@ -161,9 +161,6 @@
   "popupDisconnected": {
     "message": "Disconnected"
   },
-  "popupPurge": {
-    "message": "Clear Done"
-  },
   "popupPauseAll": {
     "message": "Pause all"
   },
@@ -172,9 +169,6 @@
   },
   "popupPurgeTitle": {
     "message": "Clear completed and removed task records (failed ones are kept)"
-  },
-  "popupSettings": {
-    "message": "Settings"
   },
   "popupUriPlaceholder": {
     "message": "Enter a link and press Enter, or drop a .torrent file"
@@ -187,9 +181,6 @@
   },
   "popupListLabel": {
     "message": "Download tasks"
-  },
-  "popupAddBtn": {
-    "message": "Download"
   },
   "popupMoreTasks": {
     "message": "$1 more task(s) not shown in this popup.",
@@ -506,6 +497,12 @@
   "optRpcSecretPlaceholder": {
     "message": "Required if aria2c is configured with rpc-secret"
   },
+  "optShowSecret": {
+    "message": "Show"
+  },
+  "optHideSecret": {
+    "message": "Hide"
+  },
   "optGlobalProxy": {
     "message": "Global Proxy URL (HTTP / HTTPS)"
   },
@@ -652,5 +649,59 @@
   },
   "proxyDlgHintRetryDirect": {
     "message": "This failed task will be downloaded again directly (no proxy)."
+  },
+  "optMaxDownloadLimit": {
+    "message": "Global Download Limit"
+  },
+  "optMaxUploadLimit": {
+    "message": "Global Upload Limit"
+  },
+  "optSpeedLimitPlaceholder": {
+    "message": "e.g. 2M, 500K (blank = unlimited)"
+  },
+  "optSpeedLimitHint": {
+    "message": "Preset for the popup speed-limit toggle. Integer bytes/s with optional K or M suffix (e.g. 500K, 2M); 0 or blank means unlimited."
+  },
+  "errInvalidSpeedLimit": {
+    "message": "Save failed: speed limit must be a non-negative integer with optional K or M suffix (e.g. 500K, 2M, or 0 for unlimited)."
+  },
+  "popupSpeedLimitTitle": {
+    "message": "Toggle global speed limit"
+  },
+  "popupSpeedLimitActiveTitle": {
+    "message": "Global speed limit active ($1) — click to disable",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastSpeedLimitOn": {
+    "message": "Global speed limit enabled ($1).",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "toastSpeedLimitOff": {
+    "message": "Global speed limit disabled (unlimited)."
+  },
+  "toastSpeedLimitNotConfigured": {
+    "message": "No speed limit preset configured. Set a download or upload limit in Settings first."
+  },
+  "toastSpeedLimitFailed": {
+    "message": "Failed to toggle speed limit: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "popupSettingsTitle": {
+    "message": "Open extension settings"
+  },
+  "popupAddBtnTitle": {
+    "message": "Add download link(s) to Aria2"
   }
 }

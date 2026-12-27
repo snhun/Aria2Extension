@@ -27,10 +27,10 @@
       font-weight: 600;
     }
     .title img { width: 28px; height: 28px; border-radius: 7px; }
-    /* Each field is a block so the spacing that used to come from a wrapping
-       <label> survives; the label itself is now a separate element associated by
-       `for`, which keeps the hint out of the field's accessible name. */
+    /* 使用独立 label[for] 与 aria-describedby 分离名称和说明，避免读屏器把整段提示拼进字段名 */
     .field { margin-top: 14px; }
+    .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; }
+    .field-row .field { margin-top: 0; }
     label { display: block; font-weight: 600; font-size: 13px; }
     .hint { font-size: 12px; color: var(--muted); font-weight: 400; margin-top: 3px; }
     input[type="text"], input[type="password"], input[type="number"], textarea {
@@ -38,6 +38,9 @@
       margin-top: 5px;
       font-size: 13px;
     }
+    .secret-wrap { display: flex; align-items: center; gap: 6px; margin-top: 5px; }
+    .secret-wrap input { margin-top: 0; flex: 1; min-width: 0; }
+    .secret-wrap button { padding: 7px 10px; font-size: 12px; flex-shrink: 0; }
     .row { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 13px; cursor: pointer; font-weight: 400; }
     .btns { display: flex; align-items: center; gap: 10px; margin-top: 22px; }
     button {
@@ -71,8 +74,7 @@
 <body>
   <div class="card">
     <h1 class="title">
-      <!-- Decorative: the heading right beside it already names the extension, so
-           an alt text would make a screen reader announce "Aria2" twice. -->
+      <!-- 装饰性图标：alt="" 避免读屏器重复朗读标题 -->
       <img src="icons/icon48.png" alt="" />
       <span data-i18n="optionsHeading">Aria2 Download Settings</span>
     </h1>
@@ -86,7 +88,10 @@
 
     <div class="field">
       <label for="rpcSecret" data-i18n="optRpcSecret">RPC Secret Token</label>
-      <input id="rpcSecret" type="password" autocomplete="new-password" spellcheck="false" data-i18n-placeholder="optRpcSecretPlaceholder" />
+      <div class="secret-wrap">
+        <input id="rpcSecret" type="password" autocomplete="new-password" spellcheck="false" data-i18n-placeholder="optRpcSecretPlaceholder" />
+        <button id="toggleSecretBtn" type="button" class="sec" aria-pressed="false" data-i18n="optShowSecret">Show</button>
+      </div>
     </div>
 
     <div class="field">
@@ -95,6 +100,20 @@
              data-i18n-placeholder="optGlobalProxyPlaceholder" aria-describedby="globalProxyHint" />
       <div class="hint" id="globalProxyHint" data-i18n="optGlobalProxyHint"></div>
     </div>
+
+    <div class="field-row">
+      <div class="field">
+        <label for="maxDownloadLimit" data-i18n="optMaxDownloadLimit">Global Download Limit</label>
+        <input id="maxDownloadLimit" type="text" autocomplete="off" spellcheck="false"
+               data-i18n-placeholder="optSpeedLimitPlaceholder" aria-describedby="speedLimitHint" />
+      </div>
+      <div class="field">
+        <label for="maxUploadLimit" data-i18n="optMaxUploadLimit">Global Upload Limit</label>
+        <input id="maxUploadLimit" type="text" autocomplete="off" spellcheck="false"
+               data-i18n-placeholder="optSpeedLimitPlaceholder" aria-describedby="speedLimitHint" />
+      </div>
+    </div>
+    <div class="hint" id="speedLimitHint" data-i18n="optSpeedLimitHint"></div>
 
     <div class="field">
       <label for="minSizeMB" data-i18n="optMinSize">Minimum Intercept File Size (MB)</label>

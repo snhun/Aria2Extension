@@ -673,17 +673,41 @@ function validateHtmlAssets(outDir) {
   }
 }
 
-/** ES modules are validated by piping the source through `node --check`. */
+const BATCH_SYNTAX_CHECKER = `
+import fs from 'node:fs';
+import vm from 'node:vm';
+if (typeof vm.SourceTextModule !== 'function') process.exit(2);
+const entries = JSON.parse(fs.readFileSync(0, 'utf8'));
+for (const [file, rel] of entries) {
+  try {
+    new vm.SourceTextModule(fs.readFileSync(file, 'utf8'), { identifier: rel });
+  } catch (err) {
+    const msg = String(err?.stack || err?.message || err).trim().split('\\n').slice(0, 4).join('\\n');
+    process.stderr.write('Syntax error in ' + rel + ':\\n' + msg + '\\n');
+    process.exit(1);
+  }
+}
+`;
+
+/** ES modules are validated in a single V8 batch pass (with per-file `--check` fallback). */
 function validateScriptSyntax(outDir) {
-  // Both targets ship byte-identical sources, and `node --check` is a process
-  // spawn (~35 ms of startup each, which dominated the whole build). Checking each
-  // distinct source once roughly halves the cost without changing what is
-  // validated: an identical file cannot have a different syntax.
-  const checked = new Set();
-  for (const file of collectFiles(outDir, '.js')) {
+  const files = collectFiles(outDir, '.js');
+  if (!files.length) return;
+  const entries = files.map((file) => [file, path.relative(outDir, file)]);
+  try {
+    execFileSync(process.execPath, ['--experimental-vm-modules', '--no-warnings', '--input-type=module', '-e', BATCH_SYNTAX_CHECKER], {
+      input: JSON.stringify(entries),
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    return;
+  } catch (err) {
+    if (err.status === 1) {
+      throw new Error(String(err.stderr || err.message).trim());
+    }
+  }
+  // Fallback if `--experimental-vm-modules` is unavailable in the host Node runtime.
+  for (const [file, rel] of entries) {
     const source = fs.readFileSync(file, 'utf8');
-    if (checked.has(source)) continue;
-    checked.add(source);
     try {
       execFileSync(process.execPath, ['--input-type=module', '--check'], {
         input: source,
@@ -691,7 +715,7 @@ function validateScriptSyntax(outDir) {
       });
     } catch (err) {
       const detail = String(err.stderr || err.message).trim().split('\n').slice(0, 4).join('\n');
-      throw new Error(`Syntax error in ${path.relative(outDir, file)}:\n${detail}`);
+      throw new Error(`Syntax error in ${rel}:\n${detail}`);
     }
   }
 }
@@ -915,7 +939,11 @@ function skipRegexLiteral(source, start) {
  * `kind` is `code` for real code, `comment` for `//` and block comments, and
  * `literal` for string/template/regex contents.
  */
+const scannedSourceCache = new Map();
+
 function scanModuleSource(source) {
+  const cached = scannedSourceCache.get(source);
+  if (cached !== undefined) return cached;
   const parts = [];
   const n = source.length;
   let i = 0;
@@ -1045,6 +1073,7 @@ function scanModuleSource(source) {
     i++;
   }
   pushCode(n);
+  scannedSourceCache.set(source, parts);
   return parts;
 }
 
@@ -1147,12 +1176,14 @@ function ignoredRanges(source) {
 
 /** True when `index` falls inside one of the `[start, end)` ranges. */
 function inRanges(ranges, index) {
-  // The ranges are produced in source order, so a linear scan from the end is
-  // cheap and correct for the handful a module contains.
-  for (let i = ranges.length - 1; i >= 0; i--) {
-    const [start, end] = ranges[i];
-    if (index >= start && index < end) return true;
-    if (index >= end) break;
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const [start, end] = ranges[mid];
+    if (index < start) hi = mid - 1;
+    else if (index >= end) lo = mid + 1;
+    else return true;
   }
   return false;
 }
@@ -1340,6 +1371,7 @@ function collectImportBindings(rawSource, specifier) {
  */
 function validateModuleImports(outDir) {
   const problems = [];
+  const exportNamesCache = new Map();
   for (const file of collectFiles(outDir, '.js')) {
     const raw = fs.readFileSync(file, 'utf8');
     // Comments *and* string-literal contents are masked first: neither a
@@ -1394,7 +1426,11 @@ function validateModuleImports(outDir) {
       // source text to scan and always provides `default`, so there is nothing to
       // compare; its existence was already checked above.
       if (/\.json$/i.test(spec)) continue;
-      const exported = collectExportNames(fs.readFileSync(target, 'utf8'));
+      let exported = exportNamesCache.get(target);
+      if (!exported) {
+        exported = collectExportNames(fs.readFileSync(target, 'utf8'));
+        exportNamesCache.set(target, exported);
+      }
       if (exported.hasStar) continue;
       // `raw`, not the masked `source`: collectImportBindings matches the real
       // specifier text, which the mask has blanked out. It strips comments itself.
@@ -1564,15 +1600,22 @@ const TARGETS = {
 fs.rmSync(DIST_DIR, { recursive: true, force: true });
 
 try {
+  // All targets copy byte-identical source files from `SRC_DIR` and share the same
+  // `default_locale`; manifest-independent source validators therefore only need to
+  // run once per build, halving file I/O, HTML/JS scanning, and `node --check` spawns.
+  let sharedSourceValidated = false;
   for (const [folderName, manifest] of Object.entries(TARGETS)) {
     const outDir = path.join(DIST_DIR, folderName);
     copyDir(SRC_DIR, outDir);
     validateManifestSemantics(manifest, folderName);
     validateManifestAssets(outDir, manifest);
-    validateHtmlAssets(outDir);
-    validateScriptSyntax(outDir);
-    validateModuleImports(outDir);
-    validateI18nKeys(outDir, path.join(SRC_DIR, '_locales'), manifest.default_locale);
+    if (!sharedSourceValidated) {
+      validateHtmlAssets(outDir);
+      validateScriptSyntax(outDir);
+      validateModuleImports(outDir);
+      validateI18nKeys(outDir, path.join(SRC_DIR, '_locales'), manifest.default_locale);
+      sharedSourceValidated = true;
+    }
     fs.writeFileSync(
       path.join(outDir, 'manifest.json'),
       JSON.stringify(manifest, null, 2) + '\n',

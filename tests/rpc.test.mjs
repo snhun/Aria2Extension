@@ -901,6 +901,55 @@ assert.match(String(captured[0].body.params[2].gid), /^[0-9a-f]{16}$/,
   assert.equal(torrentParams[2].gid, torrentGid, 'the torrent add also carries the gid it is reconciled against');
 }
 
+{
+  // Missing stat.numWaiting must not assume 0 waiting tasks and collapse to single-window mode.
+  const client = new Aria2RPC(RPC_URL, '', 1000);
+  installFetch((entry) => {
+    const calls = entry.body.params[0];
+    return resultResponse(calls.map((c) => {
+      if (c.methodName === 'aria2.getGlobalStat') return [{}];
+      return [[]];
+    }));
+  });
+  await client.fetchDashboard(20, 20);
+  await client.fetchDashboard(20, 20);
+  assert.equal(captured[1].body.params[0].length, 5,
+    'missing numWaiting keeps dual-window mode on the next poll');
+}
+
+{
+  // An externally aborted addUri must not waste a follow-up tellStatus probe.
+  const client = new Aria2RPC(RPC_URL, '', 1000);
+  const ac = new AbortController();
+  installFetch((entry) => new Promise((_, reject) => {
+    entry.init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+    queueMicrotask(() => ac.abort());
+  }));
+  await assert.rejects(client.addUri('https://example.com/a.bin', {}, ac.signal), { name: 'AbortError' });
+  assert.equal(captured.length, 1, 'external abort does not issue a reconciliation tellStatus probe');
+}
+{
+  // Global option read/write for the speed-limit toggle.
+  const client = new Aria2RPC(RPC_URL, 'tok', 1000);
+  installFetch((entry) => {
+    if (entry.body.method === 'aria2.getGlobalOption') {
+      return resultResponse({ 'max-overall-download-limit': '0', 'max-overall-upload-limit': '0' });
+    }
+    return resultResponse('OK');
+  });
+  const opts = await client.getGlobalOption();
+  assert.equal(opts['max-overall-download-limit'], '0', 'getGlobalOption returns the daemon option map');
+  assert.deepEqual(captured[0].body.params, ['token:tok'], 'getGlobalOption sends the secret token');
+  const res = await client.changeGlobalOption({
+    'max-overall-download-limit': '2M',
+    'max-overall-upload-limit': '512K'
+  });
+  assert.equal(res, 'OK', 'changeGlobalOption resolves with Aria2 OK');
+  assert.deepEqual(captured[1].body.params, [
+    'token:tok',
+    { 'max-overall-download-limit': '2M', 'max-overall-upload-limit': '512K' }
+  ], 'changeGlobalOption forwards token and option map');
+}
 uninstallFetch();
 assert.equal(globalThis.fetch, realFetch, 'the global fetch is restored when the suite finishes');
 
