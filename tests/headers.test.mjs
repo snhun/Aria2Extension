@@ -132,6 +132,24 @@ assert.equal(await rememberTaskHeaders('g1', ['Referer: https://a/']), false,
   await clearP;
   assert.deepEqual(await readP, [], 'readTaskHeaders observes the completed clearTaskHeaders');
 }
+// forgetTaskHeadersMany short-circuits on an empty store and persists pruning of expired entries.
+{
+  const staleAt = Date.now() - 25 * 60 * 60 * 1000;
+  const mem = { aria2TaskHeaders: {} };
+  let writes = 0;
+  globalThis.chrome.storage.session = {
+    get: async (key) => ({ [key]: mem[key] }),
+    set: async (patch) => { writes++; Object.assign(mem, patch); }
+  };
+  const pruneMod = await import('../src/lib/headers.js?prune-forget=1');
+  assert.equal(await pruneMod.forgetTaskHeadersMany(['missing']), true, 'empty store returns true');
+  assert.equal(writes, 0, 'empty store avoids unnecessary set()');
+
+  mem.aria2TaskHeaders = { expired: { h: ['Cookie: old=1'], at: staleAt } };
+  assert.equal(await pruneMod.forgetTaskHeadersMany(['other']), true, 'pruning expired entry returns true');
+  assert.equal(writes, 1, 'expired entry eviction is persisted even when target gid was absent');
+  assert.deepEqual(mem.aria2TaskHeaders, {}, 'expired entry is removed from storage.session');
+}
 delete globalThis.chrome;
 
 console.log('ALL TESTS PASSED: headers (the intercepted-request headers are remembered per gid in memory-only session storage so a retry can replay them, carried over to the gid a retry creates, serialised against concurrent writes, capped and TTL-bounded, and degrading to "no headers" on a browser without storage.session or on a throwing area)');

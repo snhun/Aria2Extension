@@ -171,7 +171,7 @@
     "message": "Clear completed and removed task records (failed ones are kept)"
   },
   "popupUriPlaceholder": {
-    "message": "Enter a link and press Enter, or drop a .torrent file"
+    "message": "Paste link(s) or infohash, Enter to add"
   },
   "popupUriLabel": {
     "message": "Download link (paste several; press Enter to add)"

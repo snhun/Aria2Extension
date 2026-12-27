@@ -303,4 +303,19 @@ assert.equal(
   await assert.rejects(pending, { name: 'AbortError' }, 'rejectAfterTimeout rejects with AbortError on signal abort');
 }
 
+{
+  const h1 = '0123456789abcdef0123456789abcdef01234567';
+  const h2 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  assert.deepEqual(
+    splitLinks(`${h1} ${h2}`),
+    [h1, h2],
+    'space-separated bare BTIH hashes on one line split cleanly'
+  );
+  assert.deepEqual(
+    splitLinks(`https://example.com/my file.zip ${h1}`),
+    ['https://example.com/my file.zip', h1],
+    'URLs with spaces stay intact while a trailing bare hash splits cleanly'
+  );
+}
+
 console.log('ALL TESTS PASSED: task-model (async timeout/sleep primitives, safeDecodeURIComponent, pure task naming/seeding/error/byte/ETA formatting/link splitting/base64, and TaskDetailCache stale-while-revalidate, backoff-safe torrent rotation, and exponential backoff)');

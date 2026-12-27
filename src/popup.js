@@ -21,6 +21,7 @@ import {
   validateProxy,
   proxyIdentity,
   isSupportedDownloadUrl,
+  normalizeDownloadUrl,
   hasConfigChanges,
   applyStorageChanges,
   getErrorMessage
@@ -183,7 +184,7 @@ function hasSpeedLimitPreset() {
 }
 
 async function syncSpeedLimitState(activeRpc = rpc) {
-  if (isClosing || !activeRpc || !configKnown || !hasSpeedLimitPreset()) return;
+  if (isClosing || speedLimitBusy || !activeRpc || !configKnown || !hasSpeedLimitPreset()) return;
   abortSpeedLimitSync();
   const controller = new AbortController();
   speedLimitAbort = controller;
@@ -504,7 +505,7 @@ async function refreshOnce() {
 
     const wasOffline = lastStatOffline === true;
     consecutiveFails = 0;
-    if (wasOffline && speedLimitActive === null && !speedLimitBusy) syncSpeedLimitState(activeRpc);
+    if (wasOffline && speedLimitActive === null) syncSpeedLimitState(activeRpc);
     hideConnBanner();
     let hasWaitingTasks = false;
     let hasPausedTasks = false;
@@ -743,7 +744,7 @@ function appendLeftover(links) {
 async function addLink(url) {
   if (isClosing || !rpc) return false;
   if (refuseUnknownConfig()) return false;
-  const clean = typeof url === 'string' ? url.trim() : '';
+  const clean = normalizeDownloadUrl(url);
   if (!clean) return false;
   if (!isSupportedDownloadUrl(clean)) {
     showToast(t('errUnsupportedUrl'), true);
@@ -765,11 +766,14 @@ async function addLinks(candidates, { putLeftover = null } = {}) {
   if (refuseUnknownConfig()) return;
   const activeRpc = rpc;
   const accepted = [];
+  const normalized = new Array(candidates.length);
   const supportedFlags = new Array(candidates.length);
   for (let i = 0; i < candidates.length; i++) {
-    const ok = isSupportedDownloadUrl(candidates[i]);
+    const uri = normalizeDownloadUrl(candidates[i]);
+    normalized[i] = uri;
+    const ok = isSupportedDownloadUrl(uri);
     supportedFlags[i] = ok;
-    if (ok) accepted.push(candidates[i]);
+    if (ok) accepted.push(uri);
   }
   if (!accepted.length) {
     showToast(t('errUnsupportedUrl'), true);
@@ -797,9 +801,9 @@ async function addLinks(candidates, { putLeftover = null } = {}) {
     if (!supportedFlags[i]) {
       leftover.push(candidates[i]);
     } else {
-      const rem = refusedCounts.get(candidates[i]) ?? 0;
+      const rem = refusedCounts.get(normalized[i]) ?? 0;
       if (rem > 0) {
-        refusedCounts.set(candidates[i], rem - 1);
+        refusedCounts.set(normalized[i], rem - 1);
         leftover.push(candidates[i]);
       }
     }
@@ -861,6 +865,7 @@ async function addTorrentFile(file, { silent = false, deferRefresh = false, clie
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
     if (isClosing) return { ok: false, error: '' };
+    if (bytes.length > MAX_TORRENT_BYTES) return fail(t('errTorrentTooBig'));
     await client.addTorrent(toBase64(bytes), [], buildAddOptions());
     if (!silent) showToast(t('toastTorrentAdded'));
     if (!deferRefresh) triggerRefresh();
@@ -873,6 +878,7 @@ async function addTorrentFile(file, { silent = false, deferRefresh = false, clie
 async function addTorrentFiles(files) {
   const list = Array.from(files ?? []).filter(Boolean);
   if (!list.length || isUploadingTorrent || !rpc) return;
+  if (refuseUnknownConfig()) return;
   const activeRpc = rpc;
   isUploadingTorrent = true;
   if (dom?.pickTorrentBtn) dom.pickTorrentBtn.disabled = true;
@@ -935,7 +941,8 @@ function getDroppedLinks(dataTransfer) {
   const seen = new Set();
   const links = [];
   for (const type of ['text/uri-list', 'text/plain']) {
-    for (const candidate of splitLinks(read(type))) {
+    for (const raw of splitLinks(read(type))) {
+      const candidate = normalizeDownloadUrl(raw);
       if (seen.has(candidate) || !isSupportedDownloadUrl(candidate)) continue;
       seen.add(candidate);
       links.push(candidate);

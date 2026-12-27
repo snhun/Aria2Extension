@@ -16,7 +16,7 @@ import { fileEntryName } from './names.js';
 
 const BYTE_UNITS = ['KB', 'MB', 'GB', 'TB'];
 const MAGNET_RE = /^magnet:/i;
-const SPLIT_SCHEME_RE = /\s+(?=(?:https?|ftps?|sftp|magnet):)/i;
+const SPLIT_SCHEME_RE = /\s+(?=(?:(?:https?|ftps?|sftp|magnet):|(?:[0-9a-f]{40}|[a-z2-7]{32})(?:&\S+)?(?=\s|$)))/i;
 const LINE_SPLIT_RE = /\r?\n/;
 const MAX_ETA_SECONDS = 99 * 86400;
 

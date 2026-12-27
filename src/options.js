@@ -104,7 +104,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     setMsg(t('optLoadFailed', loadError), true);
     return;
   }
-  setFormLocked(false);
 
   fields.forEach(k => { if (els[k]) els[k].value = cfg[k] ?? ''; });
   checks.forEach(k => { if (els[k]) els[k].checked = Boolean(cfg[k]); });
@@ -294,7 +293,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       setMsg(getErrorMessage(err, t('errUnknown')), true);
     } finally {
       saving = false;
-      syncSaveEnabled();
+      if (!pageAbort.signal.aborted) syncSaveEnabled();
     }
   });
 
@@ -341,6 +340,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       syncSaveEnabled();
     }
   });
+
+  // 所有初始化校验（含异步权限探测）与事件监听就绪后再解锁表单，消除空窗期点击失效。
+  setFormLocked(false);
 });
 
 window.addEventListener('pagehide', () => {

@@ -28,6 +28,8 @@ export const DEFAULT_CONFIG = Object.freeze({
 });
 
 const SUPPORTED_PROTOCOLS = new Set(['http:', 'https:', 'ftp:', 'magnet:']);
+// 支持省略 `magnet:?xt=urn:btih:` 前缀的 40 位十六进制或 32 位 Base32 InfoHash（可附带 &dn=... 等查询参数）。
+const BARE_BTIH_RE = /^(?:[0-9a-f]{40}|[a-z2-7]{32})(?:&[^\s\0]+)?$/i;
 const CTRL_CHARS_RE = /[\r\n\0]/;
 const CTRL_CHARS_GLOBAL_RE = /[\r\n\0]+/g;
 const WHITESPACE_OR_CTRL_RE = /[\s\0]/;
@@ -129,6 +131,17 @@ export function parseSupportedUrl(url) {
 
 export function isSupportedDownloadUrl(url) {
   return parseSupportedUrl(url) !== null;
+}
+
+/**
+ * 归一化用户输入的下载链接：若为裸 BitTorrent InfoHash（40 位 Hex 或 32 位 Base32，
+ * 可选附带 `&dn=...` 等磁力参数），自动补全 `magnet:?xt=urn:btih:` 前缀。
+ */
+export function normalizeDownloadUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || CTRL_CHARS_RE.test(trimmed)) return trimmed;
+  return BARE_BTIH_RE.test(trimmed) ? `magnet:?xt=urn:btih:${trimmed}` : trimmed;
 }
 
 /**
@@ -305,8 +318,8 @@ export function validateProxy(raw) {
   }
 
   const scheme = normalized.includes('://') ? normalized.slice(0, normalized.indexOf('://')).toLowerCase() : '';
-  const explicitPort = explicitPortOf(normalized);
-  const port = parsed.port ? `:${parsed.port}` : (explicitPort ? `:${explicitPort}` : '');
+  const portNum = parsed.port || explicitPortOf(normalized);
+  const port = portNum ? `:${portNum}` : '';
   const userinfo = parsed.username || parsed.password
     ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
     : '';

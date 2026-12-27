@@ -433,4 +433,34 @@ async function loadOptions({ cfg = {}, storageGet = null } = {}) {
   page.close();
 }
 
+// ------------------- form stays locked until async cookie permission check finishes
+{
+  const env = installBrowserEnv({ messages: MESSAGES, manifest: { version: '1.2.3' } });
+  const { document } = env;
+  Object.assign(env.chrome.store, { rpcUrl: 'http://a:1/jsonrpc', forwardCookies: true });
+  let releasePerm = () => {};
+  env.chrome.api.permissions.contains = () => new Promise((r) => { releasePerm = r; });
+
+  for (const id of ALL_IDS) {
+    const tag = CHECKS.includes(id) ? 'input' : (id.endsWith('Btn') ? 'button' : (id === 'msg' || id === 'version' ? 'span' : 'input'));
+    const el = document.createElement(tag);
+    el.id = id;
+    if (tag === 'input') el.value = '';
+    document.body.append(el);
+  }
+  const byId = (id) => document.getElementById(id);
+  await import(`${OPTIONS_URL.href}?options=${Math.random()}`);
+  document.dispatchEvent({ type: 'DOMContentLoaded', target: document });
+  await settle(20);
+
+  assert.equal(byId('saveBtn').disabled, true, 'Save stays disabled while load-time cookie permission check is pending');
+  assert.equal(byId('forwardCookies').disabled, true, 'checkbox stays disabled while permission check is pending');
+
+  releasePerm(true);
+  await settle(20);
+  assert.equal(byId('saveBtn').disabled, false, 'Save unlocks once permission check and listener setup finish');
+  assert.equal(byId('forwardCookies').checked, true, 'checkbox remains checked when permission is granted');
+  env.teardown();
+}
+
 console.log('ALL TESTS PASSED: options (healthy load fills the form from stored settings and reports the manifest version, an unreadable config is surfaced and disables Save/Reset/fields instead of presenting the factory defaults as the stored values — the failure that would otherwise let a Save overwrite a real endpoint and secret, a transient read failure is retried and recovers the real configuration, Save rejects an invalid endpoint without writing, Reset only repopulates the form without persisting, a Save writes only the keys this page actually changed so a stale tab cannot revert the endpoint or secret set by another tab (including on a second Save in the same tab), a Save with no edits writes nothing, a cookie permission revoked elsewhere is not silently rewritten, the cookie box is locked while a Save is in flight, a zero or negative refresh interval is refused instead of being stored as the default, a missing permission API is reported as denied, and Test is withheld when the settings cannot be read)');

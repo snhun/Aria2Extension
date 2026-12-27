@@ -112,8 +112,13 @@ export function forgetTaskHeadersMany(gids) {
     try {
       const rawMap = await resolveWithTimeout(readStore(area), ACCESS_TIMEOUT_MS, () => null);
       if (!rawMap) return false;
+      let rawCount = 0;
+      for (const k in rawMap) {
+        if (Object.hasOwn(rawMap, k)) rawCount++;
+      }
+      if (!rawCount) return true;
       const map = prune(rawMap, Date.now());
-      let changed = false;
+      let changed = Object.keys(map).length !== rawCount;
       for (let i = 0; i < targets.length; i++) {
         if (Object.hasOwn(map, targets[i])) {
           delete map[targets[i]];

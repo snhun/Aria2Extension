@@ -6,7 +6,7 @@
   <link rel="stylesheet" href="theme.css">
   <style>
     body {
-      width: 460px;
+      width: 416px;
       max-height: 560px;
       overflow: hidden;
       font-size: 13px;
@@ -49,6 +49,13 @@
       flex-shrink: 0;
     }
 
+    .input-wrap {
+      position: relative;
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+    }
     input[type="text"], #uriInput {
       flex: 1;
       min-width: 0;
@@ -61,10 +68,13 @@
       resize: none;
       height: 31px;
       line-height: 17px;
+      padding: 6px 32px 6px 8px;
       overflow-x: hidden;
       overflow-y: auto;
+      scrollbar-width: none;
       white-space: pre;
     }
+    #uriInput::-webkit-scrollbar { display: none; }
 
     button {
       background: var(--surface);
@@ -125,6 +135,24 @@
       width: 31px;
       height: 31px;
     }
+    /* 输入框内最右侧的种子图标按钮：去除外框与底色，图标左右保持对称留白 */
+    .toolbar button.input-icon {
+      position: absolute;
+      right: 4px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 23px;
+      height: 23px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+    }
+    .toolbar button.input-icon:hover:not(:disabled) {
+      background: transparent;
+      border-color: transparent;
+      color: var(--accent);
+    }
+    .toolbar button.input-icon:focus-visible { outline-offset: 0; }
     button.icon svg { display: block; pointer-events: none; }
     button.icon .icon-resume { display: none; }
     button.icon.is-resume .icon-pause { display: none; }
@@ -158,7 +186,7 @@
       -webkit-box-orient: vertical;
     }
     #connBanner.show { display: -webkit-box; }
-    #connBanner:hover { text-decoration: underline; }
+    #connBanner:hover { opacity: 0.85; }
     #connBanner:focus-visible { outline: 2px solid var(--danger); outline-offset: -2px; }
 
     #list {
@@ -197,7 +225,7 @@
       font-size: 13px;
     }
     .name.editable { cursor: pointer; transition: color 0.15s; }
-    .name.editable:hover { color: var(--accent); text-decoration: underline; }
+    .name.editable:hover { color: var(--accent); }
     .name.editable:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
     .badge {
       font-size: 11px;
@@ -280,7 +308,7 @@
     #dropOverlay.show { display: flex; }
     .empty.err { color: var(--danger); }
     .empty.action { cursor: pointer; }
-    .empty.action:hover { text-decoration: underline; }
+    .empty.action:hover { color: var(--text); }
     .empty.action:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
     dialog {
@@ -316,13 +344,6 @@
       <span class="stats" id="globalStat" data-i18n="popupConnecting">Connecting...</span>
     </div>
     <div class="head-btns">
-      <button id="speedLimitBtn" type="button" class="icon" aria-pressed="false" data-i18n-title="popupSpeedLimitTitle" data-i18n-aria-label="popupSpeedLimitTitle">
-        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
-          <path d="M2.5 12a6 6 0 1 1 11 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          <path d="M8 10.5l3-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          <circle cx="8" cy="11" r="1.1" fill="currentColor" />
-        </svg>
-      </button>
       <button id="purgeBtn" type="button" class="icon" data-i18n-title="popupPurgeTitle" data-i18n-aria-label="popupPurgeTitle">
         <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
           <path d="M2.5 4h11M2.5 8h7M2.5 12h5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
@@ -331,22 +352,31 @@
       </button>
       <button id="openOptions" type="button" class="icon" data-i18n-title="popupSettingsTitle" data-i18n-aria-label="popupSettingsTitle">
         <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
-          <circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.4" />
-          <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          <path d="M6.6 1.5h2.8l.4 1.6a5 5 0 0 1 1.2.7l1.6-.5 1.4 2.4-1.2 1.1c.1.4.1.8.1 1.2s0 .8-.1 1.2l1.2 1.1-1.4 2.4-1.6-.5a5 5 0 0 1-1.2.7l-.4 1.6H6.6l-.4-1.6a5 5 0 0 1-1.2-.7l-1.6.5-1.4-2.4 1.2-1.1a5 5 0 0 1 0-2.4L2 5.7l1.4-2.4 1.6.5a5 5 0 0 1 1.2-.7z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+          <circle cx="8" cy="8" r="2.1" fill="none" stroke="currentColor" stroke-width="1.3" />
         </svg>
       </button>
     </div>
   </header>
 
   <div class="toolbar">
-    <textarea id="uriInput" rows="1" wrap="off" autocomplete="off" spellcheck="false" data-i18n-placeholder="popupUriPlaceholder" data-i18n-aria-label="popupUriLabel"></textarea>
-    <!-- 为键盘与读屏用户提供 .torrent 文件选择入口（与拖放路径等价） -->
-    <button id="pickTorrentBtn" type="button" class="icon" data-i18n-title="popupPickTorrentTitle" data-i18n-aria-label="popupPickTorrentTitle">
+    <button id="speedLimitBtn" type="button" class="icon" aria-pressed="false" data-i18n-title="popupSpeedLimitTitle" data-i18n-aria-label="popupSpeedLimitTitle">
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
-        <path d="M4 1.5h5.5L13 5v9.5H4z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-        <path d="M9.5 1.5V5H13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+        <path d="M2.5 12a6 6 0 1 1 11 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+        <path d="M8 10.5l3-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+        <circle cx="8" cy="11" r="1.1" fill="currentColor" />
       </svg>
     </button>
+    <div class="input-wrap">
+      <textarea id="uriInput" rows="1" wrap="off" autocomplete="off" spellcheck="false" data-i18n-placeholder="popupUriPlaceholder" data-i18n-aria-label="popupUriLabel"></textarea>
+      <!-- 为键盘与读屏用户提供 .torrent 文件选择入口（与拖放路径等价） -->
+      <button id="pickTorrentBtn" type="button" class="icon input-icon" data-i18n-title="popupPickTorrentTitle" data-i18n-aria-label="popupPickTorrentTitle">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
+          <path d="M4 1.5h5.5L13 5v9.5H4z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+          <path d="M9.5 1.5V5H13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+        </svg>
+      </button>
+    </div>
     <input id="torrentFileInput" type="file" accept=".torrent,application/x-bittorrent" multiple hidden />
     <button id="pauseAllBtn" type="button" class="icon" data-i18n-title="popupPauseAll" data-i18n-aria-label="popupPauseAll" disabled>
       <svg class="icon-pause" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">

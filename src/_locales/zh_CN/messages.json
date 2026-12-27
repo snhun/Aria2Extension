@@ -171,7 +171,7 @@
     "message": "清除已完成与已移除的任务记录（出错记录会保留）"
   },
   "popupUriPlaceholder": {
-    "message": "输入链接回车添加，或拖入 .torrent 文件"
+    "message": "输入链接或磁力哈希，回车添加"
   },
   "popupUriLabel": {
     "message": "下载链接（可粘贴多个，回车添加）"

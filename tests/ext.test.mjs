@@ -22,6 +22,7 @@ import {
   isHttpUrl,
   parseSupportedUrl,
   isSupportedDownloadUrl,
+  normalizeDownloadUrl,
   parseExcludedDomains,
   isHostExcluded,
   validateProxy,
@@ -869,5 +870,28 @@ const normSpeed = normalizeConfig({ maxDownloadLimit: '2M', maxUploadLimit: 512 
 assert.equal(normSpeed.maxDownloadLimit, '2M', 'normalizeConfig preserves maxDownloadLimit');
 assert.equal(normSpeed.maxUploadLimit, '512', 'normalizeConfig stringifies maxUploadLimit');
 delete globalThis.chrome;
+
+// ------------------------- normalizeDownloadUrl (bare BTIH magnet shorthand)
+{
+  const hex40 = '0123456789abcdef0123456789abcdef01234567';
+  const upperHex40 = 'ABCDEF0123456789ABCDEF0123456789ABCDEF01';
+  const base32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  assert.equal(normalizeDownloadUrl(hex40), `magnet:?xt=urn:btih:${hex40}`, '40-char hex hash expands to magnet URI');
+  assert.equal(normalizeDownloadUrl(`  ${upperHex40}  `), `magnet:?xt=urn:btih:${upperHex40}`, 'whitespace trimmed and uppercase hex accepted');
+  assert.equal(normalizeDownloadUrl(base32), `magnet:?xt=urn:btih:${base32}`, '32-char Base32 hash expands to magnet URI');
+  assert.equal(
+    normalizeDownloadUrl(`${hex40}&dn=Ubuntu&tr=udp://tracker.example:80`),
+    `magnet:?xt=urn:btih:${hex40}&dn=Ubuntu&tr=udp://tracker.example:80`,
+    'bare hash with trailing magnet query params expands cleanly'
+  );
+  assert.equal(normalizeDownloadUrl('magnet:?xt=urn:btih:' + hex40), 'magnet:?xt=urn:btih:' + hex40, 'full magnet URI unchanged');
+  assert.equal(normalizeDownloadUrl('https://example.com/a.iso'), 'https://example.com/a.iso', 'HTTP URL unchanged');
+  // Non-BTIH inputs must remain unchanged so isSupportedDownloadUrl rejects them.
+  assert.equal(normalizeDownloadUrl(hex40.slice(0, 39)), hex40.slice(0, 39), '39-char hex is not expanded');
+  assert.equal(normalizeDownloadUrl(hex40 + 'a'), hex40 + 'a', '41-char hex is not expanded');
+  assert.equal(normalizeDownloadUrl('ABCDEFGHIJKLMNOPQRSTUVWXYZ0189AB'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0189AB', 'invalid Base32 digits (0,1,8,9) not expanded');
+  assert.equal(normalizeDownloadUrl(`${hex40} extra`), `${hex40} extra`, 'hash with spaces not expanded');
+  assert.equal(normalizeDownloadUrl(null), '', 'non-string degrades to empty');
+}
 
 console.log('ALL TESTS PASSED: ext (URL gates for http/https/ftp/magnet, control-character and non-string rejection, credential parsing, path-to-filename extraction incl. separators and dot segments, excluded-domain textarea normalisation to bare lowercase hostnames with wildcard/port/IPv6/URL/comment/IDN/pasted-list forms and unmatchable-wildcard recovery, label-boundary host matching, proxy validation (http/https accepted, socks and path/query/fragment/whitespace/port rejected, percent-encoded passwords preserved for aria2 to decode, explicit default ports kept, IPv6 brackets kept), poll-interval and min-size clamping at every documented boundary (with negatives and non-numeric values rejected rather than coerced to "intercept all"), config normalisation and storage-change merging with type safety and deletion fallback, header sanitisation, error-message extraction, config-change detection, a comma inside a trailing comment or inside a URL\u2019s own path/query never becoming a live rule (while a comma between two bare hosts or two scheme-only URLs still separates them), a comma inside a URL that follows a bare host never becoming a live rule either, percent-encoded/userinfo/scheme-without-slashes/control-character rules being normalised or dropped instead of stored as silent no-ops, a proxy identity comparison that mirrors the daemon normalisation, a zero/negative poll interval being refused by the options page while an empty one still means the default, and the single config reader propagating a storage failure instead of substituting defaults, browser-storage/permission wrappers and the i18n key fallback)');

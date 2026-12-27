@@ -316,12 +316,12 @@ export function updateTaskNode(ref, task, labels, detail = null, outSuppressed =
     }
   }
 
-  const sizeTitle = ref.retryBlocked ? t(ref.retryBlocked) : errorMessage;
+  const description = ref.retryBlocked ? t(ref.retryBlocked) : '';
+  const sizeTitle = description || errorMessage;
   if (ref.sizeTitle !== sizeTitle) {
     ref.sizeTitle = sizeTitle;
     ref.sizeEl.title = sizeTitle;
   }
-  const description = ref.retryBlocked ? t(ref.retryBlocked) : '';
   if (ref.description !== description) {
     ref.description = description;
     if (description) {

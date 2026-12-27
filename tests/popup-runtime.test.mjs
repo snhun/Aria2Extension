@@ -3111,4 +3111,62 @@ async function tick(ms = 5) {
   }
 }
 
+{
+  // 7. Bare magnet info-hash shorthand (40-hex & 32-Base32) works for single submit,
+  //    multi-line batch paste (including partial refusal leftover), and drag-and-drop.
+  const hex40 = '0123456789abcdef0123456789abcdef01234567';
+  const base32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const addedUris = [];
+  const env = await loadPopup({
+    rpcHandler: (body) => {
+      if (body.method === 'system.multicall') {
+        const calls = body.params?.[0] ?? [];
+        if (calls[0]?.methodName === 'aria2.addUri') {
+          return calls.map((c, idx) => {
+            const uri = c.params[0][0];
+            addedUris.push(uri);
+            return idx === 1 ? { code: 1, message: 'Duplicate' } : [`gid-m-${idx}`];
+          });
+        }
+        return dashboard();
+      }
+      if (body.method === 'aria2.addUri') {
+        addedUris.push(body.params[0][0]);
+        return 'gid-single';
+      }
+      return 'OK';
+    }
+  });
+  await tick(); await tick();
+
+  // Single bare 40-hex hash
+  env.dom.uriInput.value = hex40;
+  env.dom.addBtn.dispatchEvent({ type: 'click', target: env.dom.addBtn });
+  await tick(); await tick();
+  assert.equal(addedUris[0], `magnet:?xt=urn:btih:${hex40}`, 'single bare 40-hex hash submits full magnet URI');
+  assert.equal(env.dom.uriInput.value, '', 'input clears after successful bare hash submit');
+
+  // Batch paste: 40-hex (ok) + 32-Base32 (refused by Aria2) -> refused raw hash stays in input
+  env.dom.uriInput.value = `${hex40}
+${base32}`;
+  env.dom.addBtn.dispatchEvent({ type: 'click', target: env.dom.addBtn });
+  await tick(); await tick();
+  assert.equal(addedUris[1], `magnet:?xt=urn:btih:${hex40}`, 'batch expands 40-hex hash');
+  assert.equal(addedUris[2], `magnet:?xt=urn:btih:${base32}`, 'batch expands 32-Base32 hash');
+  assert.equal(env.dom.uriInput.value, base32, 'refused bare hash is preserved as leftover in input');
+
+  // Drag-and-drop bare hash
+  env.document.dispatchEvent({
+    type: 'drop',
+    preventDefault() {},
+    dataTransfer: {
+      types: ['text/plain'],
+      getData: (t) => (t === 'text/plain' ? base32 : '')
+    }
+  });
+  await tick(); await tick();
+  assert.equal(addedUris[3], `magnet:?xt=urn:btih:${base32}`, 'dropped bare hash expands to magnet URI');
+  env.close();
+}
+
 console.log('ALL TESTS PASSED: popup-runtime (single-multicall render without the per-file array, on-demand file detail for plain downloads (with aria2 key projection emulated) while torrents need none, active/waiting/stopped ordering with a just-paused task kept visible from the queue head, stable card identity across reorder, card removal, empty and error states, failure banner with list preservation and recovery, in-flight busy guards incl. rebuilt cards, delete paths for running vs stopped tasks, pause/resume, retry URI+out derivation, the retry guard also covering the proxy-dialog re-queue path, directory-only out rejection, purge-all keeping errored records, pause-all/resume-all mode flip, hidden-task footer, seeding vs stalled labelling (seeder flag preferred over upload rate), unknown-status fallback, detail-budget recovery across a status transition, multi-link paste, a partial batch keeping the refused and unsupported links in the input with the aria2 reason, link add + local scheme rejection, live RPC endpoint swap, pagehide teardown with no leaked timers, non-string gid actionability, live-region reveal-before-write ordering, a text/plain link drag being claimed so its drop handler runs, the retry grace period counting polls rather than render passes, the multi-file retry explanation reaching assistive technology, an unconfirmed proxy change being reported as such instead of claimed as applied, a retry whose reply was lost being reconciled rather than reported as failed (so the duplicate guard still arms), a huge file list not being retained in the detail cache while the multi-file and magnet decisions keep working, an unreadable config never talking to a guessed daemon (batch paste and torrent drop included) and recovering on its own once storage works again, a proxy dialog that performs only what its button says after the task changed underneath it, keyboard focus staying in the list when a card disappears, a storage read that never settles being bounded instead of leaving a dead popup with no timer, malformed RPC payload tolerance, the waiting queue rendered in run order, a commented-out link in a paste never being queued and text typed during a batch never being overwritten, a multi-file drop adding every torrent with one sentence for the selection, a multi-link drop queueing them all, the keyboard-reachable .torrent picker, a torrent that cannot fit the daemon request limit being refused as too big rather than failing as a connection error, an unchanged proxy never being sent to the worker, a busy task name saying why it does nothing, a status transition keeping the name and the retry data, a non-string status still rendering, an endpoint swap dropping the previous daemon cards, and purge reporting what was really cleared)');
