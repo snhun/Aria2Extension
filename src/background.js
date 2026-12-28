@@ -15,6 +15,8 @@ import {
   DEFAULT_CONFIG,
   getSafeProxy,
   validateProxy,
+  validateSpeedLimit,
+  proxyIdentity,
   sanitizeHeaderValue,
   extractFilename,
   parseHttpUrl,
@@ -53,7 +55,9 @@ const RESUME_POLL_MS = 150;
 const RESUME_BUDGET_MS = 1200;
 const REPAIR_MIN_MS = 400;
 const HANDLER_BUDGET_MS = 3000;
+// 全局代理/限速批量生效墙钟预算（含配置读取与批量变更，最坏总耗时 <= 6.5 + 0.4 + 1.2 + 0.4 + 0.4 = 8.9s < 设置页 10s 超时）。
 const PROXY_CONFIG_BUDGET_MS = 1500;
+const GLOBAL_APPLY_BUDGET_MS = 6500;
 
 // 拦截看门狗上限（5s > RPC 3.5s 超时）：避免慢节点或异常 Worker 永久卡死浏览器下载管线。
 const SUGGEST_WATCHDOG_MS = 5000;
@@ -138,7 +142,12 @@ function getRpcClient(cfg) {
 ext.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !hasConfigChanges(changes)) return;
   cfgVersion++;
-  if (!cachedCfg) return;
+  if (!cachedCfg) {
+    if (changes.forwardCookies && changes.forwardCookies.newValue === false) {
+      clearTaskHeaders().catch(() => {});
+    }
+    return;
+  }
   applyStorageChanges(cachedCfg, changes);
   if (changes.excludedDomains) {
     excludedSet = parseExcludedDomains(cachedCfg.excludedDomains);
@@ -344,7 +353,8 @@ async function handleApplyTaskProxy({ gid, proxy }) {
 
   const deadline = Date.now() + HANDLER_BUDGET_MS;
   const remaining = () => Math.max(0, deadline - Date.now());
-  const resumeDeadline = () => Math.max(deadline, Date.now() + RESUME_BUDGET_MS);
+  // 观察窗口固定为 RESUME_BUDGET_MS（1.2s），避免本地快节点白等完剩余 HANDLER_BUDGET_MS 才执行 unpause 修复。
+  const resumeDeadline = () => Date.now() + RESUME_BUDGET_MS;
 
   const before = await withAbortBudget(
     HANDLER_BUDGET_MS,
@@ -375,10 +385,257 @@ async function handleApplyTaskProxy({ gid, proxy }) {
     : { proxy: check.value, resumed: outcome === 'resumed' };
 }
 
+/**
+ * 批量观察多个曾处于 `active` 的任务在修改 `all-proxy` 后是否自动恢复；
+ * 若 Aria2 将其中部分任务卡在 `paused`，则统一批量 `unpause` 并复查。
+ * 绝不触碰原本就是用户主动暂停（`paused`）的任务。
+ */
+async function ensureResumedMany(client, gids, deadline = Date.now() + RESUME_BUDGET_MS) {
+  const pending = new Set(gids);
+  if (!pending.size) return { parkedCount: 0, unknownCount: 0 };
+  const remaining = () => Math.max(0, deadline - Date.now());
+  const sawPaused = new Set();
+
+  await withAbortBudget(remaining(), async (signal) => {
+    for (;;) {
+      if (!pending.size || remaining() <= 0 || signal.aborted) break;
+      const statuses = await client.getStatuses([...pending], { signal }).catch(() => new Map());
+      let sawAny = false;
+      for (const gid of [...pending]) {
+        const status = statuses.get(gid) || '';
+        if (!status) continue;
+        sawAny = true;
+        if (status !== 'paused') {
+          pending.delete(gid);
+        } else {
+          sawPaused.add(gid);
+        }
+      }
+      if (!pending.size || (!sawAny && !sawPaused.size)) break;
+      const pause = Math.min(RESUME_POLL_MS, remaining());
+      if (pause <= 0 || !(await sleepAbortable(pause, signal))) break;
+    }
+  });
+
+  if (!pending.size) return { parkedCount: 0, unknownCount: 0 };
+  const stuckPaused = [];
+  let unknownCount = 0;
+  for (const gid of pending) {
+    if (sawPaused.has(gid)) stuckPaused.push(gid);
+    else unknownCount++;
+  }
+  if (!stuckPaused.length) return { parkedCount: 0, unknownCount };
+
+  const repairTimeout = Math.max(REPAIR_MIN_MS, Math.min(RESUME_BUDGET_MS, remaining()));
+  const { failed } = await withAbortBudget(
+    repairTimeout,
+    (signal) => client.unpauseMany(stuckPaused, { signal }).catch(() => ({ resumed: 0, failed: stuckPaused.length }))
+  );
+  if (failed === 0) return { parkedCount: 0, unknownCount };
+
+  const verify = await withAbortBudget(
+    REPAIR_MIN_MS,
+    (signal) => client.getStatuses(stuckPaused, { signal }).catch(() => new Map())
+  );
+  let parkedCount = 0;
+  for (const gid of stuckPaused) {
+    const status = verify.get(gid) || '';
+    if (!status) unknownCount++;
+    else if (status === 'paused') parkedCount++;
+  }
+  return { parkedCount, unknownCount };
+}
+
+/**
+ * 立刻将全局代理与全局限速设置应用到 Aria2 守护进程及全部现存任务：
+ * 1. 单次 `changeGlobalOption` 同步全局默认代理（影响后续任务）与全局限速（立刻对所有任务生效）；
+ * 2. 若修改了全局代理，拉取全部未结束任务（active / waiting / paused），跳过代理已一致的任务避免无谓断流，
+ *    批量 `changeOption` 更新 `all-proxy`，并对原本处于 `active` 的任务执行批量防卡死恢复校验。
+ * 托管在后台 Service Worker 中执行，即使用户点击保存后立刻关闭设置页也能完整收尾。
+ */
+async function handleApplyGlobalSettings(msg) {
+  const applyProxy = Boolean(msg?.applyProxy);
+  const applySpeedLimit = Boolean(msg?.applySpeedLimit);
+  if (!applyProxy && !applySpeedLimit) return { applied: false };
+
+  let proxyVal = '';
+  if (applyProxy) {
+    if (typeof msg.globalProxy !== 'string') throw new Error(t('errInvalidProxy'));
+    const check = validateProxy(msg.globalProxy);
+    if (!check.ok) throw new Error(t(check.errorKey));
+    proxyVal = check.value;
+  }
+
+  let dlVal = '';
+  let ulVal = '';
+  if (applySpeedLimit) {
+    const dlCheck = validateSpeedLimit(msg.maxDownloadLimit);
+    if (!dlCheck.ok) throw new Error(t(dlCheck.errorKey));
+    const ulCheck = validateSpeedLimit(msg.maxUploadLimit);
+    if (!ulCheck.ok) throw new Error(t(ulCheck.errorKey));
+    dlVal = dlCheck.value;
+    ulVal = ulCheck.value;
+  }
+
+  // 从入口即锚定统一墙钟预算，防止慢配置读取叠加后续 RPC 突破设置页 10s 超时。
+  const deadline = Date.now() + GLOBAL_APPLY_BUDGET_MS;
+  const remaining = () => Math.max(0, deadline - Date.now());
+
+  // 直接从 storage 读取刚提交的最新配置，并以 cfgVersion 乐观校验防止覆盖读取期间的新变更。
+  const version = cfgVersion;
+  const freshCfg = await resolveWithTimeout(readConfig(), Math.min(PROXY_CONFIG_BUDGET_MS, remaining()), () => null);
+  let cfg = null;
+  if (freshCfg && version === cfgVersion) {
+    configKnown = true;
+    announcedConfigUnavailable = false;
+    cachedCfg = freshCfg;
+    excludedSet = parseExcludedDomains(freshCfg.excludedDomains);
+    cfg = freshCfg;
+  } else if (configKnown && cachedCfg) {
+    cfg = cachedCfg;
+  } else if (freshCfg) {
+    cfg = freshCfg;
+  }
+  if (!cfg) throw new Error(t('errConfigUnavailable'));
+  const rpc = getRpcClient(cfg);
+
+  const globalOpts = {};
+  if (applyProxy) globalOpts['all-proxy'] = proxyVal;
+  if (applySpeedLimit) {
+    globalOpts['max-overall-download-limit'] = dlVal || '0';
+    globalOpts['max-overall-upload-limit'] = ulVal || '0';
+  }
+
+  await withAbortBudget(
+    Math.min(HANDLER_BUDGET_MS, Math.max(REPAIR_MIN_MS, remaining())),
+    (signal) => rpc.changeGlobalOption(globalOpts, signal)
+  );
+
+  // 通知可能已打开的弹窗同步限速图标状态，消除 storage.onChanged 先于守护进程更新的竞态窗口。
+  if (applySpeedLimit && ext.runtime?.sendMessage) {
+    try {
+      const pending = ext.runtime.sendMessage({
+        type: 'globalSpeedLimitApplied',
+        maxDownloadLimit: dlVal,
+        maxUploadLimit: ulVal
+      });
+      pending?.catch?.(() => {});
+    } catch {}
+  }
+
+  if (!applyProxy) {
+    return {
+      applied: true,
+      updatedTasks: 0,
+      skippedTasks: 0,
+      failedTasks: 0,
+      unresumedTasks: 0,
+      unconfirmed: false,
+      truncated: false
+    };
+  }
+
+  const { rows, truncated } = await withAbortBudget(
+    Math.min(HANDLER_BUDGET_MS, Math.max(REPAIR_MIN_MS, remaining())),
+    (signal) => rpc.listAllLiveTasks(signal)
+  );
+  if (!rows.length) {
+    return {
+      applied: true,
+      updatedTasks: 0,
+      skippedTasks: 0,
+      failedTasks: 0,
+      unresumedTasks: 0,
+      unconfirmed: false,
+      truncated
+    };
+  }
+
+  const activeSet = new Set();
+  const allGids = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    allGids.push(row.gid);
+    if (row.status === 'active') activeSet.add(row.gid);
+  }
+
+  // 先批量探测现有代理，跳过与目标代理等价的任务，避免无谓打断活跃连接。
+  let toUpdate = allGids;
+  let skippedTasks = 0;
+  const targetId = proxyIdentity(proxyVal);
+  if (targetId !== null && remaining() > RESUME_BUDGET_MS + REPAIR_MIN_MS * 2) {
+    const optsMap = await withAbortBudget(
+      Math.min(HANDLER_BUDGET_MS, Math.max(REPAIR_MIN_MS, remaining() - RESUME_BUDGET_MS - REPAIR_MIN_MS)),
+      (signal) => rpc.getOptions(allGids, { signal }).catch(() => new Map())
+    );
+    if (optsMap.size) {
+      toUpdate = [];
+      for (let i = 0; i < allGids.length; i++) {
+        const gid = allGids[i];
+        const opt = optsMap.get(gid);
+        if (opt) {
+          const curId = proxyIdentity(typeof opt['all-proxy'] === 'string' ? opt['all-proxy'] : '');
+          if (curId !== null && curId === targetId) {
+            skippedTasks++;
+            continue;
+          }
+        }
+        toUpdate.push(gid);
+      }
+    }
+  }
+
+  if (!toUpdate.length) {
+    return {
+      applied: true,
+      updatedTasks: 0,
+      skippedTasks,
+      failedTasks: 0,
+      unresumedTasks: 0,
+      unconfirmed: false,
+      truncated
+    };
+  }
+
+  const changeBudget = Math.max(REPAIR_MIN_MS, remaining() - RESUME_BUDGET_MS);
+  const { updated, failed, unconfirmed, affectedGids } = await withAbortBudget(
+    changeBudget,
+    (signal) => rpc.changeOptions(toUpdate, { 'all-proxy': proxyVal }, { signal })
+  );
+
+  const affectedActive = [];
+  for (let i = 0; i < affectedGids.length; i++) {
+    if (activeSet.has(affectedGids[i])) affectedActive.push(affectedGids[i]);
+  }
+
+  let parkedCount = 0;
+  let unknownCount = 0;
+  if (affectedActive.length) {
+    ({ parkedCount, unknownCount } = await ensureResumedMany(
+      rpc,
+      affectedActive,
+      Date.now() + RESUME_BUDGET_MS
+    ));
+  }
+
+  return {
+    applied: true,
+    updatedTasks: updated,
+    skippedTasks,
+    failedTasks: failed,
+    unresumedTasks: parkedCount,
+    unconfirmed: unconfirmed || unknownCount > 0,
+    truncated
+  };
+}
+
 ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (sender?.id !== ext.runtime.id) return;
-  if (msg?.type !== 'applyTaskProxy') return;
-  handleApplyTaskProxy(msg).then(
+  let handler = null;
+  if (msg?.type === 'applyTaskProxy') handler = handleApplyTaskProxy;
+  else if (msg?.type === 'applyGlobalSettings') handler = handleApplyGlobalSettings;
+  if (!handler) return;
+  handler(msg).then(
     (res) => sendResponse({ ok: true, ...res }),
     (err) => sendResponse({ ok: false, error: getErrorMessage(err, t('errUnknown')) })
   );

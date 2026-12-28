@@ -41,14 +41,14 @@ npm run build # 打包并做静态校验
 
 - **自动接管**：按体积阈值和排除域名接管 HTTP / HTTPS / FTP / Magnet。最小体积填 `0` 接管全部，留空用默认值（10 MB）；排除域名支持裸域名、`*.example.com`、完整 URL 和 `#` 注释。
 - **快速添加**：弹窗任意位置 `Ctrl+V` / `Cmd+V` 粘贴（支持多行批量、忽略 `#` 注释，也支持省略 `magnet:?xt=urn:btih:` 的 40 位 Hex / 32 位 Base32 哈希）、拖入 `.torrent` 种子，或在网页右键投递链接/图片/音视频。
-- **代理与重试**：点击进行中任务的名称可临时修改它的 `all-proxy`（仅支持 `http://` / `https://`，Aria2 不支持 SOCKS）；失败任务可指定代理或直连重试，自动带上原 `dir`、`out` 和内存里记住的 `Referer` / `Cookie`。
-- **限速与状态**：点击弹窗限速图标一键开启/取消全局限速（格式如 `2M`、`500K`，`0` 或留空不限速）；鼠标悬停速度可查看 ETA；设置页支持 `Ctrl+S` / `Cmd+S` 和单行 `Enter` 保存。
+- **代理与重试**：设置页保存全局代理会立刻同步到 Aria2 并批量更新全部未结束任务（自动跳过已一致的任务避免无谓断流，并自动恢复被 Aria2 临时暂停的活跃任务）；也可在弹窗点击单任务名称临时热切 `all-proxy`（仅支持 `http://` / `https://`，Aria2 不支持 SOCKS）；失败任务可指定代理或直连重试，自动带上原 `dir`、`out` 和内存里记住的 `Referer` / `Cookie`。
+- **限速与状态**：设置页保存全局下载/上传限速后立刻对所有任务生效（格式如 `2M`、`500K`，`0` 或留空不限速），也可点击弹窗限速图标一键开关；鼠标悬停速度可查看 ETA；设置页支持 `Ctrl+S` / `Cmd+S` 和单行 `Enter` 保存。
 
 ## 代码地图
 
 ```text
 src/
-├── background.js      # 下载拦截（gid 对账 + 看门狗）、右键菜单、单任务热切代理
+├── background.js      # 下载拦截（gid 对账 + 看门狗）、右键菜单、单任务/全局代理与限速热生效
 ├── popup.js / *.html  # 弹窗：受控轮询、增量渲染、粘贴/种子添加、限速切换
 ├── options.js         # 设置页：Fail-Closed 读取、配置校验、cookies 按需申请
 ├── lib/rpc.js         # JSON-RPC 客户端：预设 gid、请求超时与轮询调度
@@ -66,5 +66,5 @@ scripts/build.mjs      # 零依赖双端打包 + i18n / ESM / CSP 静态校验
 
 - **Reliable handoff**: client-chosen 16-hex `gid` reconciliation plus a 5-second watchdog ensures downloads are never silently lost or duplicated; unreachable Aria2 falls back to the browser.
 - **Fail-closed & minimal permissions**: unreadable `storage.local` never falls back to default RPC settings; optional `cookies` permission is requested only when enabled, and retry headers stay in `storage.session`.
-- **Lean UI**: summary-only polling with on-demand file details, memoized task cards, one-click global speed-limit toggle, clipboard/torrent/right-click task entry, and per-task proxy hot-switching.
+- **Lean UI**: summary-only polling with on-demand file details, memoized task cards, instant global proxy & speed-limit apply across all live tasks, one-click speed-limit toggle, clipboard/torrent/right-click task entry, and per-task proxy hot-switching.
 - **Build**: Node.js >= 18 (no `npm install` needed). Run `npm test` and `npm run build`; load `dist/Aria2-Download-Chromium` or `dist/Aria2-Download-Firefox/manifest.json`. See [ARCHITECTURE.md](./ARCHITECTURE.md) for design details.

@@ -118,10 +118,12 @@ export function forgetTaskHeadersMany(gids) {
       }
       if (!rawCount) return true;
       const map = prune(rawMap, Date.now());
-      let changed = Object.keys(map).length !== rawCount;
-      for (let i = 0; i < targets.length; i++) {
+      let remaining = Object.keys(map).length;
+      let changed = remaining !== rawCount;
+      for (let i = 0; i < targets.length && remaining > 0; i++) {
         if (Object.hasOwn(map, targets[i])) {
           delete map[targets[i]];
+          remaining--;
           changed = true;
         }
       }

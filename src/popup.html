@@ -277,7 +277,7 @@
     }
     /* 尊重系统减弱动态效果偏好，避免每秒轮询触发连续过渡动画 */
     @media (prefers-reduced-motion: reduce) {
-      .fill, .name.editable, button { transition: none; }
+      .fill, .name.editable { transition: none; }
     }
     .fill.complete { background: var(--ok); }
     .fill.paused, .fill.waiting { background: var(--warn); }

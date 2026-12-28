@@ -35,6 +35,7 @@ const fields = [...singleLineFields, 'excludedDomains'];
 const checks = ['interceptEnabled', 'forwardCookies'];
 const allKeys = [...fields, ...checks];
 const CONFIG_READ_TIMEOUT_MS = 3000;
+const GLOBAL_APPLY_TIMEOUT_MS = 10000;
 
 const pageAbort = new AbortController();
 let msgEl = null;
@@ -123,6 +124,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   let saving = false;
   let testing = false;
   let cookiePromptOpen = false;
+  // 若上次保存写入了存储但向 Aria2 实时同步失败，记录待重放标记，允许用户恢复守护进程后直接再点“保存”重试生效。
+  let pendingApplyProxy = false;
+  let pendingApplySpeedLimit = false;
   const cookieCheck = els.forwardCookies;
   // 统一按钮禁用状态机：避免中止测试连接的 finally 在 saving/权限弹窗期间误把 testBtn 重新启用。
   const syncSaveEnabled = () => {
@@ -145,7 +149,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     cookiePermRevokedAtLoad = false;
     if (!cookieCheck.checked) {
       await revokeCookiePermission();
-      if (msgEl.textContent === t('optCookiePermDenied')) setMsg('');
+      if (!pageAbort.signal.aborted && msgEl.textContent === t('optCookiePermDenied')) setMsg('');
       return;
     }
     if (!ext.permissions?.request) {
@@ -230,9 +234,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       return setMsg(t('optSaveInvalidPollInterval'), true);
     }
 
-    const droppedRules = [];
-    parseExcludedDomains(next.excludedDomains, droppedRules);
-
     saving = true;
     syncSaveEnabled();
     try {
@@ -271,6 +272,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (k === 'forwardCookies' && cookiePermRevokedAtLoad) continue;
         if (next[k] !== loaded[k]) patch[k] = next[k];
       }
+      const droppedRules = [];
+      if (Object.hasOwn(patch, 'excludedDomains')) {
+        parseExcludedDomains(next.excludedDomains, droppedRules);
+      }
       const wrote = Object.keys(patch).length > 0;
       if (wrote) await saveConfig(patch);
       Object.assign(loaded, patch);
@@ -278,19 +283,76 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!next.forwardCookies && Object.hasOwn(patch, 'forwardCookies')) {
         await revokeCookiePermission();
       }
+
+      const applyProxy = Object.hasOwn(patch, 'globalProxy') || pendingApplyProxy;
+      const applySpeedLimit = Object.hasOwn(patch, 'maxDownloadLimit')
+        || Object.hasOwn(patch, 'maxUploadLimit')
+        || pendingApplySpeedLimit;
+      let liveSync = null;
+      if ((applyProxy || applySpeedLimit) && ext.runtime?.sendMessage) {
+        try {
+          const resp = await rejectAfterTimeout(
+            ext.runtime.sendMessage({
+              type: 'applyGlobalSettings',
+              applyProxy,
+              globalProxy: next.globalProxy,
+              applySpeedLimit,
+              maxDownloadLimit: next.maxDownloadLimit,
+              maxUploadLimit: next.maxUploadLimit
+            }),
+            GLOBAL_APPLY_TIMEOUT_MS,
+            t('errTimeout'),
+            pageAbort.signal
+          );
+          if (pageAbort.signal.aborted) return;
+          if (resp && typeof resp === 'object') {
+            liveSync = resp.ok
+              ? { ok: true, ...resp }
+              : { ok: false, error: resp.error || t('errUnknown') };
+          }
+        } catch (err) {
+          if (pageAbort.signal.aborted) return;
+          liveSync = { ok: false, error: getErrorMessage(err, t('errUnknown')) };
+        }
+      }
+      const partialLiveSync = Boolean(
+        liveSync?.ok
+        && (liveSync.failedTasks > 0 || liveSync.unresumedTasks > 0 || liveSync.unconfirmed || liveSync.truncated)
+      );
+      if (liveSync) {
+        if (liveSync.ok) {
+          if (applyProxy) pendingApplyProxy = partialLiveSync;
+          if (applySpeedLimit) pendingApplySpeedLimit = false;
+        } else {
+          if (applyProxy) pendingApplyProxy = true;
+          if (applySpeedLimit) pendingApplySpeedLimit = true;
+        }
+      }
+
+      if (pageAbort.signal.aborted) return;
       if (cookiePermMissing) {
         setMsg(t('optCookiePermDenied'), true);
+      } else if (liveSync && !liveSync.ok) {
+        setMsg(t('optSavedApplyFailed', liveSync.error), true);
       } else if (droppedRules.length) {
         const shown = droppedRules.slice(0, 5).join(' · ');
         const more = droppedRules.length > 5 ? ` (+${droppedRules.length - 5})` : '';
         setMsg(t('optExcludedDomainsDropped', `${shown}${more}`), true);
-      } else if (!wrote) {
+      } else if (!wrote && !liveSync) {
         setMsg(t('optNoChanges'));
+      } else if (liveSync) {
+        if (partialLiveSync) {
+          setMsg(t('optSavedApplyPartial', String(liveSync.updatedTasks || 0)), true);
+        } else if (liveSync.updatedTasks > 0) {
+          setMsg(t('optSavedAppliedTasks', String(liveSync.updatedTasks)));
+        } else {
+          setMsg(t('optSavedApplied'));
+        }
       } else {
         setMsg(t('optSaved'));
       }
     } catch (err) {
-      setMsg(getErrorMessage(err, t('errUnknown')), true);
+      if (!pageAbort.signal.aborted) setMsg(getErrorMessage(err, t('errUnknown')), true);
     } finally {
       saving = false;
       if (!pageAbort.signal.aborted) syncSaveEnabled();
@@ -337,7 +399,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         testAbort = null;
         testing = false;
       }
-      syncSaveEnabled();
+      if (!pageAbort.signal.aborted) syncSaveEnabled();
     }
   });
 

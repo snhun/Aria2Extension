@@ -534,6 +534,111 @@ const scenarios = {
       requests
     };
   },
+  applyGlobalProxyAndSpeed: async () => {
+    const taskOptions = {
+      'g-active-parked': { 'all-proxy': 'http://127.0.0.1:1080' },
+      'g-active-same': { 'all-proxy': 'http://127.0.0.1:7890' },
+      'g-paused': { 'all-proxy': '' },
+      'g-waiting': { 'all-proxy': 'http://127.0.0.1:1080' }
+    };
+    const taskStatus = {
+      'g-active-parked': 'active',
+      'g-active-same': 'active',
+      'g-paused': 'paused',
+      'g-waiting': 'waiting'
+    };
+    const changedGids = [];
+    const unpausedGids = [];
+    let statusPolls = 0;
+    let globalOptsApplied = null;
+    globalThis.fetch = async (url, init = {}) => {
+      const body = JSON.parse(String(init.body));
+      requests.push({ url: String(url), body });
+      if (body.method === 'aria2.changeGlobalOption') {
+        globalOptsApplied = body.params[0];
+        return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: body.id, result: 'OK' }) };
+      }
+      if (body.method === 'system.multicall') {
+        const calls = body.params[0];
+        const results = calls.map((c) => {
+          if (c.methodName === 'aria2.tellActive') {
+            return [[
+              { gid: 'g-active-parked', status: 'active' },
+              { gid: 'g-active-same', status: 'active' }
+            ]];
+          }
+          if (c.methodName === 'aria2.tellWaiting') {
+            return [[
+              { gid: 'g-paused', status: 'paused' },
+              { gid: 'g-waiting', status: 'waiting' }
+            ]];
+          }
+          const gid = c.params[0];
+          if (c.methodName === 'aria2.getOption') return [taskOptions[gid] || {}];
+          if (c.methodName === 'aria2.changeOption') {
+            changedGids.push(gid);
+            taskOptions[gid] = { ...taskOptions[gid], ...c.params[1] };
+            // Simulate Aria2 parking an active task when all-proxy changes.
+            if (gid === 'g-active-parked') taskStatus[gid] = 'paused';
+            return ['OK'];
+          }
+          if (c.methodName === 'aria2.tellStatus') {
+            statusPolls++;
+            return [{ status: taskStatus[gid] }];
+          }
+          if (c.methodName === 'aria2.unpause') {
+            unpausedGids.push(gid);
+            taskStatus[gid] = 'active';
+            return [gid];
+          }
+          return ['OK'];
+        });
+        return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: body.id, result: results }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: body.id, result: 'OK' }) };
+    };
+    const resp = await new Promise((resolve) => {
+      listeners.message[0]({
+        type: 'applyGlobalSettings',
+        applyProxy: true,
+        globalProxy: 'http://127.0.0.1:7890',
+        applySpeedLimit: true,
+        maxDownloadLimit: '2M',
+        maxUploadLimit: ''
+      }, { id: 'test-extension-id' }, resolve);
+    });
+    return { resp, globalOptsApplied, changedGids, unpausedGids, statusPolls, finalStatus: taskStatus };
+  },
+  applyGlobalSpeedOnly: async () => {
+    const methods = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const body = JSON.parse(String(init.body));
+      methods.push(body.method);
+      requests.push({ url: String(url), body });
+      return { ok: true, status: 200, json: async () => ({ jsonrpc: '2.0', id: body.id, result: 'OK' }) };
+    };
+    const resp = await new Promise((resolve) => {
+      listeners.message[0]({
+        type: 'applyGlobalSettings',
+        applyProxy: false,
+        applySpeedLimit: true,
+        maxDownloadLimit: '',
+        maxUploadLimit: ''
+      }, { id: 'test-extension-id' }, resolve);
+    });
+    return { resp, methods, requests };
+  },
+  applyGlobalInvalidRejected: async () => {
+    const resp = await new Promise((resolve) => {
+      listeners.message[0]({
+        type: 'applyGlobalSettings',
+        applyProxy: true,
+        globalProxy: 'socks5://127.0.0.1:1080',
+        applySpeedLimit: false
+      }, { id: 'test-extension-id' }, resolve);
+    });
+    return { resp, requests };
+  },
   firefoxPauseWatchdogRace: async () => {
     // Watchdog fires while Firefox downloads.pause() is still pending. Once pause()
     // resolves late, interceptDownload must issue a follow-up resume() and never
@@ -1133,6 +1238,44 @@ const methods = (requests) => requests.map((r) => r.body.method);
   assert.ok(pauseDoneIdx > 0, 'pause resolved after the watchdog fired');
   assert.ok(lastResumeIdx > pauseDoneIdx, 'a follow-up resume() runs after late pause() settles so the download cannot stay paused');
   assert.equal(r.requests.length, 0, 'released download is never dispatched to Aria2');
+}
+
+// ------------------------- saving global proxy + speed limit applies immediately to daemon & all live tasks
+{
+  const r = runScenario('applyGlobalProxyAndSpeed', { storage: { rpcUrl: 'http://127.0.0.1:6800/jsonrpc' } });
+  assert.equal(r.resp.ok, true, 'applyGlobalSettings succeeds');
+  assert.deepEqual(r.globalOptsApplied, {
+    'all-proxy': 'http://127.0.0.1:7890',
+    'max-overall-download-limit': '2M',
+    'max-overall-upload-limit': '0'
+  }, 'changeGlobalOption applies global proxy and speed limits in one RPC');
+  assert.deepEqual(r.changedGids, ['g-active-parked', 'g-paused', 'g-waiting'],
+    'all live tasks with a different proxy are updated while the already-matching active task is skipped');
+  assert.equal(r.resp.updatedTasks, 3, 'reports 3 updated tasks');
+  assert.equal(r.resp.skippedTasks, 1, 'reports 1 skipped task');
+  assert.deepEqual(r.unpausedGids, ['g-active-parked'],
+    'only the previously-active task parked by Aria2 is resumed; the deliberately paused task is untouched');
+  assert.equal(r.finalStatus['g-paused'], 'paused', 'deliberately paused task remains paused');
+  assert.equal(r.finalStatus['g-active-parked'], 'active', 'parked active task is restored to active');
+  assert.ok(r.statusPolls <= 15, `resume observation window stays bounded (~1.2s), got ${r.statusPolls} polls`);
+}
+
+// ------------------------- speed-limit-only save sends only changeGlobalOption (0 = unlimited)
+{
+  const r = runScenario('applyGlobalSpeedOnly', { storage: { rpcUrl: 'http://127.0.0.1:6800/jsonrpc' } });
+  assert.equal(r.resp.ok, true, 'speed-limit-only apply succeeds');
+  assert.deepEqual(r.methods, ['aria2.changeGlobalOption'], 'no task-listing RPCs when proxy did not change');
+  assert.deepEqual(r.requests[0].body.params[0], {
+    'max-overall-download-limit': '0',
+    'max-overall-upload-limit': '0'
+  }, 'empty speed limits clear daemon limits to 0');
+}
+
+// ------------------------- invalid proxy in applyGlobalSettings is refused before any RPC
+{
+  const r = runScenario('applyGlobalInvalidRejected', { storage: { rpcUrl: 'http://127.0.0.1:6800/jsonrpc' } });
+  assert.equal(r.resp.ok, false, 'SOCKS proxy is rejected');
+  assert.equal(r.requests.length, 0, 'no RPC is sent for an invalid proxy');
 }
 
 console.log('ALL TESTS PASSED: background (interception cancels and erases the browser download and preserves its filename as `out`, every fallback path — cancel failure, RPC failure, aria2 error response, unpausable download — hands the download back with no duplicate left in aria2, a timed-out addUri is reconciled through its client-chosen gid so a landed task is neither duplicated in the browser nor rolled back while a lost one still falls back, an unanswerable reconciliation and a stale same-URI task neither invent nor delete a gid, and a changeOption timeout is reported as unconfirmed rather than refused, size and excluded-host gates, unknown size still intercepts, interception-disabled short-circuit, repeated download ids dispatch once, a transient storage failure is retried instead of pinning DEFAULT_CONFIG while a permanent one fails closed, the referer is origin-only cross-origin, full same-origin and absent on an https->http downgrade, per-task proxy resume repairs a parked task but never revives a deliberately paused one (and never treats an unreadable status as evidence), cookie forwarding stays opt-in and follows the target rather than the referrer so CDN/subdomain and scheme-upgrade downloads keep working, \"Task added\" is announced only once ownership is settled so a fallback never claims success, an unreadable status is reported as unconfirmed rather than as a definite \"not resumed\", a non-string proxy in an applyTaskProxy message is refused instead of clearing the task\u2019s proxy, a watchdog release that races a winning cancel keeps the aria2 copy (the only one left) and announces it instead of deleting both, the proxy handler answering on its own config budget, a dropped changeOption reply still repairing a parked task, zero observations being reported as unconfirmed rather than as "not resumed", and a failed cleanup or an unreadable config being announced instead of silently leaving a duplicate)');

@@ -64,6 +64,12 @@ function clampCount(value, fallback) {
   return Math.min(1000, n);
 }
 
+function normalizeBatchArgs(gids, batchSize, fallback) {
+  const list = Array.isArray(gids) ? gids.filter((gid) => typeof gid === 'string' && gid) : [];
+  const size = Math.max(1, Math.round(Number(batchSize)) || fallback);
+  return { list, size };
+}
+
 /** 生成符合 Aria2 规范的 16 位小写十六进制 GID（64 bit）。 */
 function makeClientGid() {
   const bytes = new Uint8Array(8);
@@ -426,14 +432,208 @@ export class Aria2RPC {
     return { rows: out, truncated };
   }
 
+  /** 拉取全部未结束任务（首屏合并 tellActive + tellWaiting 为单次 multicall，按 gid 去重并受 20 页上限保护）。 */
+  async listAllLiveTasks(signal = null) {
+    const PAGE = 1000;
+    const MAX_PAGES = 20;
+    const out = [];
+    const seen = new Set();
+    const pushRows = (rows) => {
+      if (!Array.isArray(rows)) return;
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const gid = typeof row?.gid === 'string' ? row.gid : '';
+        if (!gid || seen.has(gid)) continue;
+        seen.add(gid);
+        out.push({ gid, status: typeof row.status === 'string' ? row.status : '' });
+      }
+    };
+
+    const initialCalls = [
+      { methodName: 'aria2.tellActive', params: this._withToken([GID_STATUS_KEYS]) },
+      { methodName: 'aria2.tellWaiting', params: this._withToken([0, PAGE, GID_STATUS_KEYS]) }
+    ];
+    const results = await this.call('system.multicall', [initialCalls], signal);
+    if (!Array.isArray(results) || results.length !== initialCalls.length) {
+      throw new RpcError(t('errBadRpcResponse'));
+    }
+    for (let i = 0; i < results.length; i++) {
+      const item = results[i];
+      if (item && !Array.isArray(item) && (item.code !== undefined || item.message)) {
+        throw toRpcError(formatRpcErrorDetail(item), { refusal: true });
+      }
+    }
+
+    pushRows(results[0]?.[0]);
+    const firstWaiting = Array.isArray(results[1]?.[0]) ? results[1][0] : [];
+    pushRows(firstWaiting);
+
+    let truncated = false;
+    if (firstWaiting.length >= PAGE) {
+      for (let page = 1; page < MAX_PAGES; page++) {
+        const rows = await this.call('aria2.tellWaiting', [page * PAGE, PAGE, GID_STATUS_KEYS], signal);
+        if (!Array.isArray(rows) || !rows.length) break;
+        pushRows(rows);
+        if (rows.length < PAGE) break;
+        if (page === MAX_PAGES - 1) truncated = true;
+      }
+    }
+    return { rows: out, truncated };
+  }
+
+  /** 分批读取多个任务的当前选项（`aria2.getOption`），单批失败时降级跳过而非中断整次操作。 */
+  async getOptions(gids, { batchSize = 200, signal = null } = {}) {
+    const { list, size } = normalizeBatchArgs(gids, batchSize, 200);
+    const out = new Map();
+    for (let i = 0; i < list.length; i += size) {
+      if (signal?.aborted) break;
+      const batch = list.slice(i, i + size);
+      const calls = batch.map((gid) => ({
+        methodName: 'aria2.getOption',
+        params: this._withToken([gid])
+      }));
+      let results;
+      try {
+        results = await this.call('system.multicall', [calls], signal);
+      } catch {
+        if (signal?.aborted) break;
+        continue;
+      }
+      if (!Array.isArray(results)) continue;
+      for (let k = 0; k < batch.length; k++) {
+        const row = results[k];
+        if (Array.isArray(row) && row[0] && typeof row[0] === 'object') {
+          out.set(batch[k], row[0]);
+        }
+      }
+    }
+    return out;
+  }
+
+  /** 分批修改多个任务的运行时选项（`aria2.changeOption`），区分明确拒绝与丢包未确认。 */
+  async changeOptions(gids, options, { batchSize = 100, signal = null } = {}) {
+    const { list, size } = normalizeBatchArgs(gids, batchSize, 100);
+    let updated = 0;
+    let failed = 0;
+    let unconfirmed = false;
+    const affectedGids = [];
+    for (let i = 0; i < list.length; i += size) {
+      if (signal?.aborted) {
+        unconfirmed = true;
+        break;
+      }
+      const batch = list.slice(i, i + size);
+      const calls = batch.map((gid) => ({
+        methodName: 'aria2.changeOption',
+        params: this._withToken([gid, options])
+      }));
+      let results;
+      try {
+        results = await this.call('system.multicall', [calls], signal);
+      } catch (err) {
+        if (err?.isRefusal || err?.isUnsent) {
+          failed += batch.length;
+        } else {
+          unconfirmed = true;
+          affectedGids.push(...batch);
+        }
+        if (signal?.aborted) break;
+        continue;
+      }
+      if (!Array.isArray(results)) {
+        unconfirmed = true;
+        affectedGids.push(...batch);
+        continue;
+      }
+      for (let k = 0; k < batch.length; k++) {
+        const row = results[k];
+        if (Array.isArray(row)) {
+          updated++;
+          affectedGids.push(batch[k]);
+        } else if (row && typeof row === 'object' && (row.code !== undefined || row.message)) {
+          failed++;
+        } else {
+          unconfirmed = true;
+          affectedGids.push(batch[k]);
+        }
+      }
+    }
+    return { updated, failed, unconfirmed, affectedGids };
+  }
+
+  /** 分批查询多个任务的实时状态（`gid -> status`）。 */
+  async getStatuses(gids, { batchSize = 200, signal = null } = {}) {
+    const { list, size } = normalizeBatchArgs(gids, batchSize, 200);
+    const out = new Map();
+    for (let i = 0; i < list.length; i += size) {
+      if (signal?.aborted) break;
+      const batch = list.slice(i, i + size);
+      const calls = batch.map((gid) => ({
+        methodName: 'aria2.tellStatus',
+        params: this._withToken([gid, TASK_STATUS_KEYS])
+      }));
+      let results;
+      try {
+        results = await this.call('system.multicall', [calls], signal);
+      } catch {
+        if (signal?.aborted) break;
+        continue;
+      }
+      if (!Array.isArray(results)) continue;
+      for (let k = 0; k < batch.length; k++) {
+        const row = results[k];
+        if (Array.isArray(row) && row[0] && typeof row[0].status === 'string') {
+          out.set(batch[k], row[0].status);
+        }
+      }
+    }
+    return out;
+  }
+
+  /** 分批恢复多个被意外卡在 paused 的任务（`aria2.unpause`）。 */
+  async unpauseMany(gids, { batchSize = 100, signal = null } = {}) {
+    const { list, size } = normalizeBatchArgs(gids, batchSize, 100);
+    let resumed = 0;
+    let failed = 0;
+    for (let i = 0; i < list.length; i += size) {
+      if (signal?.aborted) {
+        failed += list.length - i;
+        break;
+      }
+      const batch = list.slice(i, i + size);
+      const calls = batch.map((gid) => ({
+        methodName: 'aria2.unpause',
+        params: this._withToken([gid])
+      }));
+      let results;
+      try {
+        results = await this.call('system.multicall', [calls], signal);
+      } catch {
+        if (signal?.aborted) {
+          failed += list.length - i;
+          break;
+        }
+        failed += batch.length;
+        continue;
+      }
+      for (let k = 0; k < batch.length; k++) {
+        if (Array.isArray(results) && Array.isArray(results[k])) resumed++;
+        else failed++;
+      }
+    }
+    return { resumed, failed };
+  }
+
   /** 分批删除多条 stopped 记录，返回真实统计 `{ removed, failed }`。 */
   async removeResults(gids, { batchSize = 500, signal = null } = {}) {
-    const list = Array.isArray(gids) ? gids.filter((gid) => typeof gid === 'string' && gid) : [];
-    const size = Math.max(1, Math.round(Number(batchSize)) || 500);
+    const { list, size } = normalizeBatchArgs(gids, batchSize, 500);
     let removed = 0;
     let failed = 0;
     for (let i = 0; i < list.length; i += size) {
-      if (signal?.aborted) break;
+      if (signal?.aborted) {
+        failed += list.length - i;
+        break;
+      }
       const batch = list.slice(i, i + size);
       const calls = batch.map((gid) => ({
         methodName: 'aria2.removeDownloadResult',
@@ -443,7 +643,10 @@ export class Aria2RPC {
       try {
         results = await this.call('system.multicall', [calls], signal);
       } catch {
-        if (signal?.aborted) break;
+        if (signal?.aborted) {
+          failed += list.length - i;
+          break;
+        }
         failed += batch.length;
         continue;
       }

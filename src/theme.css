@@ -84,3 +84,7 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 
 /* 表单控件默认不继承 body 字体，统一显式继承以保持中英文字体栈一致 */
 button, input, textarea, select { font-family: inherit; }
+
+@media (prefers-reduced-motion: reduce) {
+  button, input, textarea { transition: none; }
+}

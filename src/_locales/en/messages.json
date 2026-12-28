@@ -510,7 +510,7 @@
     "message": "e.g. http://127.0.0.1:7890 (leave blank for direct)"
   },
   "optGlobalProxyHint": {
-    "message": "Note: Aria2 native all-proxy only supports HTTP/HTTPS proxies, not socks5://."
+    "message": "Note: Aria2 native all-proxy only supports HTTP/HTTPS proxies, not socks5://. Saving applies immediately to Aria2 and all current tasks."
   },
   "optMinSize": {
     "message": "Minimum Intercept File Size (MB, 0 = intercept all)"
@@ -660,7 +660,7 @@
     "message": "e.g. 2M, 500K (blank = unlimited)"
   },
   "optSpeedLimitHint": {
-    "message": "Preset for the popup speed-limit toggle. Integer bytes/s with optional K or M suffix (e.g. 500K, 2M); 0 or blank means unlimited."
+    "message": "Applies immediately to Aria2 on save and also serves as the popup toggle preset. Integer bytes/s with optional K or M suffix (e.g. 500K, 2M); 0 or blank means unlimited."
   },
   "errInvalidSpeedLimit": {
     "message": "Save failed: speed limit must be a non-negative integer with optional K or M suffix (e.g. 500K, 2M, or 0 for unlimited)."
@@ -703,5 +703,32 @@
   },
   "popupAddBtnTitle": {
     "message": "Add download link(s) to Aria2"
+  },
+  "optSavedApplied": {
+    "message": "Settings saved and applied immediately."
+  },
+  "optSavedAppliedTasks": {
+    "message": "Settings saved and applied immediately ($1 task(s) updated).",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optSavedApplyPartial": {
+    "message": "Settings saved and applied to Aria2 ($1 updated; some tasks could not be updated or auto-resumed — check the queue).",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optSavedApplyFailed": {
+    "message": "Settings saved, but failed to apply to Aria2 immediately: $1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
   }
 }

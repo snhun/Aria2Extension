@@ -32,7 +32,11 @@ const MESSAGES = {
   optCookiePermDenied: { message: 'Cookie permission was not granted.' },
   errInvalidProxy: { message: 'Invalid proxy' },
   errSocksProxyUnsupported: { message: 'SOCKS is not supported' },
-  errInvalidSpeedLimit: { message: 'Invalid speed limit' }
+  errInvalidSpeedLimit: { message: 'Invalid speed limit' },
+  optSavedApplied: { message: 'Settings saved and applied immediately.' },
+  optSavedAppliedTasks: { message: 'Settings saved and applied immediately ($1 task(s) updated).', placeholders: { 1: { content: '$1' } } },
+  optSavedApplyPartial: { message: 'Settings saved and applied ($1 updated; some could not be updated).', placeholders: { 1: { content: '$1' } } },
+  optSavedApplyFailed: { message: 'Settings saved, but apply failed: $1', placeholders: { 1: { content: '$1' } } }
 };
 
 const FIELDS = ['rpcUrl', 'rpcSecret', 'globalProxy', 'maxDownloadLimit', 'maxUploadLimit', 'minSizeMB', 'pollIntervalMs', 'excludedDomains'];
@@ -461,6 +465,111 @@ async function loadOptions({ cfg = {}, storageGet = null } = {}) {
   assert.equal(byId('saveBtn').disabled, false, 'Save unlocks once permission check and listener setup finish');
   assert.equal(byId('forwardCookies').checked, true, 'checkbox remains checked when permission is granted');
   env.teardown();
+}
+
+// ------------------- saving globalProxy or speed limits triggers immediate background apply
+{
+  const page = await loadOptions({ cfg: { rpcUrl: 'http://a:1/jsonrpc' } });
+  const sent = [];
+  page.env.chrome.api.runtime.sendMessage = async (msg) => {
+    sent.push(msg);
+    if (msg.applyProxy) return { ok: true, applied: true, updatedTasks: 2, skippedTasks: 0, failedTasks: 0, unresumedTasks: 0, unconfirmed: false };
+    return { ok: true, applied: true, updatedTasks: 0, skippedTasks: 0, failedTasks: 0, unresumedTasks: 0, unconfirmed: false };
+  };
+
+  // Unrelated edit does not trigger applyGlobalSettings.
+  page.byId('minSizeMB').value = '25';
+  page.click('saveBtn');
+  await settle(20);
+  assert.equal(sent.length, 0, 'changing minSizeMB alone does not call applyGlobalSettings');
+
+  // Changing globalProxy triggers applyGlobalSettings and reports updated task count.
+  page.byId('globalProxy').value = 'http://127.0.0.1:7890';
+  page.click('saveBtn');
+  await settle(20);
+  assert.equal(sent.length, 1, 'saving globalProxy sends applyGlobalSettings');
+  assert.deepEqual(sent[0], {
+    type: 'applyGlobalSettings',
+    applyProxy: true,
+    globalProxy: 'http://127.0.0.1:7890',
+    applySpeedLimit: false,
+    maxDownloadLimit: '',
+    maxUploadLimit: ''
+  });
+  assert.equal(page.byId('msg').textContent, 'Settings saved and applied immediately (2 task(s) updated).');
+
+  // Changing speed limit triggers applyGlobalSettings and reports immediate apply.
+  page.byId('maxDownloadLimit').value = '2M';
+  page.click('saveBtn');
+  await settle(20);
+  assert.equal(sent.length, 2, 'saving maxDownloadLimit sends applyGlobalSettings');
+  assert.equal(sent[1].applyProxy, false);
+  assert.equal(sent[1].applySpeedLimit, true);
+  assert.equal(sent[1].maxDownloadLimit, '2M');
+  assert.equal(page.byId('msg').textContent, 'Settings saved and applied immediately.');
+
+  // When Aria2 is offline, settings are still saved and the failure is surfaced honestly.
+  page.env.chrome.api.runtime.sendMessage = async () => ({ ok: false, error: 'Cannot connect' });
+  page.byId('maxUploadLimit').value = '500K';
+  page.click('saveBtn');
+  await settle(20);
+  assert.equal(page.env.chrome.store.maxUploadLimit, '500K', 'setting is persisted even when Aria2 is unreachable');
+  assert.equal(page.byId('msg').textContent, 'Settings saved, but apply failed: Cannot connect');
+
+  // Clicking Save again after Aria2 comes back online retries applyGlobalSettings without redundant storage writes.
+  const retryWrites = [];
+  const realSet = page.env.chrome.api.storage.local.set;
+  page.env.chrome.api.storage.local.set = async (p) => { retryWrites.push(p); return realSet(p); };
+  let retriedMsg = null;
+  page.env.chrome.api.runtime.sendMessage = async (msg) => {
+    retriedMsg = msg;
+    return { ok: true, applied: true, updatedTasks: 0, skippedTasks: 0, failedTasks: 0, unresumedTasks: 0, unconfirmed: false };
+  };
+  page.click('saveBtn');
+  await settle(20);
+  assert.deepEqual(retryWrites, [], 'retrying a failed live sync writes nothing redundant to storage');
+  assert.equal(retriedMsg?.type, 'applyGlobalSettings', 'Save retries the failed applyGlobalSettings call');
+  assert.equal(retriedMsg?.applySpeedLimit, true, 'retried call preserves the failed applySpeedLimit flag');
+  assert.equal(page.byId('msg').textContent, 'Settings saved and applied immediately.');
+
+  // Once live sync has succeeded, another untouched Save returns to "No changes to save."
+  retriedMsg = null;
+  page.click('saveBtn');
+  await settle(20);
+  assert.equal(retriedMsg, null, 'no further applyGlobalSettings call after sync succeeded');
+  assert.equal(page.byId('msg').textContent, 'No changes to save.');
+  page.close();
+}
+
+// ------------------- pre-existing invalid excludedDomains line never shadows liveSync status
+{
+  const page = await loadOptions({
+    cfg: { rpcUrl: 'http://a:1/jsonrpc', excludedDomains: 'ok.example\na.*.com' }
+  });
+  page.env.chrome.api.runtime.sendMessage = async () => ({
+    ok: true, applied: true, updatedTasks: 1, skippedTasks: 0, failedTasks: 0, unresumedTasks: 0, unconfirmed: false
+  });
+  page.byId('globalProxy').value = 'http://127.0.0.1:7890';
+  page.click('saveBtn');
+  await settle(20);
+  assert.equal(
+    page.byId('msg').textContent,
+    'Settings saved and applied immediately (1 task(s) updated).',
+    'untouched excludedDomains does not shadow liveSync confirmation'
+  );
+
+  // When both excludedDomains (invalid) and globalProxy are edited and Aria2 fails, apply failure takes precedence.
+  page.env.chrome.api.runtime.sendMessage = async () => ({ ok: false, error: 'RPC down' });
+  page.byId('excludedDomains').value = 'ok.example\nb.*.com';
+  page.byId('globalProxy').value = 'http://127.0.0.1:8080';
+  page.click('saveBtn');
+  await settle(20);
+  assert.equal(
+    page.byId('msg').textContent,
+    'Settings saved, but apply failed: RPC down',
+    'liveSync failure takes precedence over excluded-domain drop warnings'
+  );
+  page.close();
 }
 
 console.log('ALL TESTS PASSED: options (healthy load fills the form from stored settings and reports the manifest version, an unreadable config is surfaced and disables Save/Reset/fields instead of presenting the factory defaults as the stored values — the failure that would otherwise let a Save overwrite a real endpoint and secret, a transient read failure is retried and recovers the real configuration, Save rejects an invalid endpoint without writing, Reset only repopulates the form without persisting, a Save writes only the keys this page actually changed so a stale tab cannot revert the endpoint or secret set by another tab (including on a second Save in the same tab), a Save with no edits writes nothing, a cookie permission revoked elsewhere is not silently rewritten, the cookie box is locked while a Save is in flight, a zero or negative refresh interval is refused instead of being stored as the default, a missing permission API is reported as denied, and Test is withheld when the settings cannot be read)');

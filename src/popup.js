@@ -183,8 +183,8 @@ function hasSpeedLimitPreset() {
   return Boolean(getSafeSpeedLimit(currentCfg?.maxDownloadLimit) || getSafeSpeedLimit(currentCfg?.maxUploadLimit));
 }
 
-async function syncSpeedLimitState(activeRpc = rpc) {
-  if (isClosing || speedLimitBusy || !activeRpc || !configKnown || !hasSpeedLimitPreset()) return;
+async function syncSpeedLimitState(activeRpc = rpc, { force = false } = {}) {
+  if (isClosing || speedLimitBusy || !activeRpc || !configKnown || (!force && !hasSpeedLimitPreset())) return;
   abortSpeedLimitSync();
   const controller = new AbortController();
   speedLimitAbort = controller;
@@ -515,7 +515,11 @@ async function refreshOnce() {
       else if (st === 'paused') hasPausedTasks = true;
     }
     const hasRunningTasks = active.length > 0 || hasWaitingTasks;
-    hasActiveWork = hasWaitingTasks || active.some(item => !isSeeding(item, asString(item?.status)));
+    hasActiveWork = hasWaitingTasks;
+    for (let i = 0; i < active.length && !hasActiveWork; i++) {
+      const item = active[i];
+      if (!isSeeding(item, asString(item?.status))) hasActiveWork = true;
+    }
     setPauseAllMode(hasRunningTasks ? 'pause' : (hasPausedTasks ? 'resume' : 'idle'));
 
     const totalWaiting = Number(stat.numWaiting) || 0;
@@ -691,6 +695,17 @@ function resetTaskList() {
   dom?.list.replaceChildren();
 }
 
+function onRuntimeMessage(msg, sender) {
+  if (isClosing || speedLimitBusy || sender?.id !== ext.runtime.id) return;
+  if (msg?.type !== 'globalSpeedLimitApplied') return;
+  abortSpeedLimitSync();
+  const dl = getSafeSpeedLimit(msg.maxDownloadLimit);
+  const ul = getSafeSpeedLimit(msg.maxUploadLimit);
+  speedLimitActive = Boolean(dl || ul);
+  speedLimitSummary = speedLimitActive ? formatSpeedLimitSummary(dl, ul) : '';
+  renderSpeedLimitBtn();
+}
+
 function onStorageChanged(changes, area) {
   if (isClosing || area !== 'local' || !hasConfigChanges(changes)) return;
   if (!currentCfg) {
@@ -711,7 +726,7 @@ function onStorageChanged(changes, area) {
     syncSpeedLimitState(rpc);
   } else {
     if (changes.maxDownloadLimit || changes.maxUploadLimit) {
-      syncSpeedLimitState(rpc);
+      syncSpeedLimitState(rpc, { force: true });
     }
     if (changes.pollIntervalMs && !isPolling) {
       scheduleNext();
@@ -1094,10 +1109,13 @@ async function handlePurgeClick() {
   try {
     const { rows, truncated } = await activeRpc.listAllStopped(closeAbort.signal);
     if (isClosing) return;
-    const gids = rows
-      .filter((row) => (row?.status === 'complete' || row?.status === 'removed')
-        && typeof row.gid === 'string' && row.gid)
-      .map((row) => row.gid);
+    const gids = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if ((row?.status === 'complete' || row?.status === 'removed') && typeof row.gid === 'string' && row.gid) {
+        gids.push(row.gid);
+      }
+    }
     if (!gids.length) {
       showToast(t('toastNothingToPurge'));
       return;
@@ -1247,6 +1265,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   setBootControlsDisabled(true);
 
   ext.storage.onChanged.addListener(onStorageChanged);
+  ext.runtime?.onMessage?.addListener?.(onRuntimeMessage);
   let loadedCfg = null;
   for (let attempt = 0; attempt < 3 && !isClosing; attempt++) {
     storageChangedDuringInit = false;
@@ -1382,5 +1401,8 @@ window.addEventListener('pagehide', () => {
   flushRefreshWaiters();
   try {
     ext.storage.onChanged.removeListener(onStorageChanged);
+  } catch {}
+  try {
+    ext.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
   } catch {}
 });

@@ -510,7 +510,7 @@
     "message": "例如 http://127.0.0.1:7890（留空则直连）"
   },
   "optGlobalProxyHint": {
-    "message": "注：Aria2 原生 all-proxy 仅支持 HTTP/HTTPS 代理，不支持 socks5:// 协议。"
+    "message": "注：Aria2 原生 all-proxy 仅支持 HTTP/HTTPS 代理，不支持 socks5://。保存后将立即应用到 Aria2 及全部现有任务。"
   },
   "optMinSize": {
     "message": "最小拦截文件体积（MB，0 表示拦截全部）"
@@ -660,7 +660,7 @@
     "message": "例如 2M、500K（留空不限速）"
   },
   "optSpeedLimitHint": {
-    "message": "用于弹窗一键限速的预设值。支持非负整数及可选 K / M 后缀（如 500K、2M），0 或留空表示不限速。"
+    "message": "保存后将立即应用到 Aria2 全部任务，同时作为弹窗一键限速的预设值。支持非负整数及可选 K / M 后缀（如 500K、2M），0 或留空表示不限速。"
   },
   "errInvalidSpeedLimit": {
     "message": "保存失败：限速值必须是非负整数，可选 K 或 M 后缀（例如 500K、2M，0 表示不限速）。"
@@ -703,5 +703,32 @@
   },
   "popupAddBtnTitle": {
     "message": "添加下载链接到 Aria2"
+  },
+  "optSavedApplied": {
+    "message": "配置已保存并已立即生效"
+  },
+  "optSavedAppliedTasks": {
+    "message": "配置已保存并立即生效（已更新 $1 个任务）",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optSavedApplyPartial": {
+    "message": "配置已保存并已同步到 Aria2（已更新 $1 个任务，部分任务未能更新或自动恢复，请检查队列）",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
+  },
+  "optSavedApplyFailed": {
+    "message": "配置已保存，但未能立即应用到 Aria2：$1",
+    "placeholders": {
+      "1": {
+        "content": "$1"
+      }
+    }
   }
 }

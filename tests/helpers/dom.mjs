@@ -439,6 +439,7 @@ export function createChrome({ messages = {}, manifest = { version: '9.9.9' }, l
   // store in src/lib/headers.js. It never fires onChanged, exactly like the real one.
   const session = {};
   const changeListeners = new Set();
+  const messageListeners = new Set();
   const sentMessages = [];
   const notifications = [];
   let nextId = 0;
@@ -458,7 +459,10 @@ export function createChrome({ messages = {}, manifest = { version: '9.9.9' }, l
         sentMessages.push(msg);
         return { ok: true, proxy: msg.proxy, resumed: true };
       },
-      onMessage: { addListener() {}, removeListener() {} },
+      onMessage: {
+        addListener(fn) { messageListeners.add(fn); },
+        removeListener(fn) { messageListeners.delete(fn); }
+      },
       onInstalled: { addListener() {} },
       onStartup: { addListener() {} }
     },
@@ -549,6 +553,7 @@ export function createChrome({ messages = {}, manifest = { version: '9.9.9' }, l
       }
       fireChanged(changes);
     },
+    messageListeners,
     listenerCount: () => changeListeners.size
   };
 }

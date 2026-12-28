@@ -950,6 +950,117 @@ assert.match(String(captured[0].body.params[2].gid), /^[0-9a-f]{16}$/,
     { 'max-overall-download-limit': '2M', 'max-overall-upload-limit': '512K' }
   ], 'changeGlobalOption forwards token and option map');
 }
+{
+  // Batch live-task listing, option read/write, status polling, and batch unpause.
+  const client = new Aria2RPC(RPC_URL, 'tok', 1000);
+  let liveTaskRequests = 0;
+  let statusKeysRequested = null;
+  installFetch((entry) => {
+    if (entry.body.method === 'system.multicall') {
+      const calls = entry.body.params[0];
+      const first = calls[0]?.methodName;
+      if (first === 'aria2.tellActive') {
+        liveTaskRequests++;
+        return resultResponse([
+          [[
+            { gid: 'g-active', status: 'active' },
+            { gid: 'g-overlap', status: 'active' }
+          ]],
+          [[
+            { gid: 'g-overlap', status: 'waiting' },
+            { gid: 'g-paused', status: 'paused' }
+          ]]
+        ]);
+      }
+      if (first === 'aria2.getOption') {
+        return resultResponse([
+          [{ 'all-proxy': 'http://127.0.0.1:7890' }],
+          { code: 1, message: 'Not found' }
+        ]);
+      }
+      if (first === 'aria2.changeOption') {
+        return resultResponse([
+          ['OK'],
+          { code: 1, message: 'Cannot change option' }
+        ]);
+      }
+      if (first === 'aria2.tellStatus') {
+        statusKeysRequested = calls[0]?.params?.[2];
+        return resultResponse([
+          [{ status: 'paused' }],
+          [{ status: 'active' }]
+        ]);
+      }
+      if (first === 'aria2.unpause') {
+        return resultResponse([['g-active']]);
+      }
+    }
+    return resultResponse('OK');
+  });
+
+  const live = await client.listAllLiveTasks();
+  assert.equal(liveTaskRequests, 1, 'listAllLiveTasks fetches active + first waiting page in a single multicall');
+  assert.deepEqual(live, {
+    rows: [
+      { gid: 'g-active', status: 'active' },
+      { gid: 'g-overlap', status: 'active' },
+      { gid: 'g-paused', status: 'paused' }
+    ],
+    truncated: false
+  }, 'listAllLiveTasks merges tellActive + tellWaiting and deduplicates overlapping gids');
+
+  const opts = await client.getOptions(['g-active', 'g-paused']);
+  assert.equal(opts.size, 1, 'getOptions keeps valid option maps and ignores per-item errors');
+  assert.equal(opts.get('g-active')['all-proxy'], 'http://127.0.0.1:7890');
+
+  const changed = await client.changeOptions(['g-active', 'g-paused'], { 'all-proxy': 'http://127.0.0.1:8080' });
+  assert.deepEqual(changed, {
+    updated: 1,
+    failed: 1,
+    unconfirmed: false,
+    affectedGids: ['g-active']
+  }, 'changeOptions counts succeeded vs refused calls accurately');
+
+  const statuses = await client.getStatuses(['g-active', 'g-overlap']);
+  assert.deepEqual(statusKeysRequested, ['status'], 'getStatuses requests only the status key');
+  assert.equal(statuses.get('g-active'), 'paused');
+  assert.equal(statuses.get('g-overlap'), 'active');
+
+  const unpaused = await client.unpauseMany(['g-active']);
+  assert.deepEqual(unpaused, { resumed: 1, failed: 0 }, 'unpauseMany counts resumed tasks');
+
+  // Network error on changeOptions marks unconfirmed and includes batch in affectedGids for resume repair.
+  installFetch(() => Promise.reject(new TypeError('Failed to fetch')));
+  const lost = await client.changeOptions(['g1', 'g2'], { 'all-proxy': '' });
+  assert.deepEqual(lost, {
+    updated: 0,
+    failed: 0,
+    unconfirmed: true,
+    affectedGids: ['g1', 'g2']
+  }, 'dropped changeOptions batch marks unconfirmed and preserves affectedGids');
+
+  // Aborting unpauseMany / removeResults mid-way counts all unattempted items as failed.
+  const ac = new AbortController();
+  let batchSeen = 0;
+  installFetch(() => {
+    batchSeen++;
+    ac.abort();
+    return resultResponse([['g1']]);
+  });
+  const partialUnpause = await client.unpauseMany(['g1', 'g2', 'g3'], { batchSize: 1, signal: ac.signal });
+  assert.deepEqual(partialUnpause, { resumed: 1, failed: 2 },
+    'unpauseMany counts unattempted items as failed when aborted mid-way');
+  assert.equal(batchSeen, 1, 'unpauseMany stops issuing batches after abort');
+
+  const ac2 = new AbortController();
+  installFetch(() => {
+    ac2.abort();
+    return resultResponse([['OK']]);
+  });
+  const partialRemove = await client.removeResults(['r1', 'r2', 'r3'], { batchSize: 1, signal: ac2.signal });
+  assert.deepEqual(partialRemove, { removed: 1, failed: 2 },
+    'removeResults counts unattempted items as failed when aborted mid-way');
+}
 uninstallFetch();
 assert.equal(globalThis.fetch, realFetch, 'the global fetch is restored when the suite finishes');
 
